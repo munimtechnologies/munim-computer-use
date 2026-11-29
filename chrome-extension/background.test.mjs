@@ -1639,6 +1639,25 @@ test("fill says what a field holds when the page limited the text", async () => 
   }
 });
 
+test("fill succeeds, with a note, when the page replaced the field after the text reached it", async () => {
+  const tab = (await call("open_tab", { url: "https://notes.example/recording", sessionId: "fill5" })).tabId;
+  pageEval = (method, params) => {
+    const expression = params.expression ?? "";
+    if (expression.includes("__cuFillBefore = value()")) return { result: { value: { ok: true, tag: "span", label: "Recording title" } } };
+    if (expression.includes("const expected =")) return { result: { value: { ok: true, gone: true } } };
+    return { result: { value: {} } };
+  };
+  try {
+    const result = await callAndWait("fill", { tabId: tab, index: 65, text: "New title", sessionId: "fill5" });
+    assert.equal(result.filled, true);
+    assert.equal(result.matches, null);
+    assert.match(result.note, /replaced the element/);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "fill5" });
+  }
+});
+
 test("fill refuses an index that is not a plain number before anything reaches the page", async () => {
   const tab = (await call("open_tab", { url: "https://console.example/listing", sessionId: "fill3" })).tabId;
   const expressions = [];
