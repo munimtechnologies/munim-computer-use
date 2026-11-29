@@ -1580,7 +1580,8 @@ async function send(tabId, method, params = {}, session = undefined) {
     throw new Error(
       `${what}${state}. ` +
         "Whether the action took effect is unknown, so it was not retried: look at the page " +
-        "(browser_snapshot or browser_read) before doing it again. Many open tabs can starve " +
+        "before doing it again (browser_screenshot still takes a frame while the page does not answer; " +
+        "browser_snapshot and browser_read need it to answer). Many open tabs can starve " +
         "Chrome of memory; close finished ones. A JavaScript dialog that opened before the agent attached " +
         "to the tab also pauses the page without being reported; only the user can answer it in Chrome.",
     );
@@ -3636,9 +3637,15 @@ async function screenshot(tabId, { format = "png", quality, maxWidth } = {}) {
     throw new Error("max_width must be a whole number of pixels (0 keeps full resolution)");
   }
   const limit = Math.min(maxWidth ?? SCREENSHOT_MAX_WIDTH, 8000);
-  const view = (await evaluateValue(tabId,
-    "({ width: innerWidth, height: innerHeight, x: scrollX, y: scrollY, dpr: devicePixelRatio, shown: document.visibilityState === 'visible' })",
-    "could not measure the page"));
+  let view;
+  try {
+    view = await evaluateValue(tabId,
+      "({ width: innerWidth, height: innerHeight, x: scrollX, y: scrollY, dpr: devicePixelRatio, shown: document.visibilityState === 'visible' })",
+      "could not measure the page");
+  } catch (error) {
+    if (!/^Runtime\.evaluate (timed out|was stopped)/.test(error?.message || "")) throw error;
+    return screenshotUnanswered(tabId, { format, quality, limit });
+  }
   if (!(view.width > 0 && view.height > 0)) throw new Error("the page has no size to capture");
   // Chrome captures device pixels; scale so the image is at most `limit` wide.
   const deviceWidth = view.width * (view.dpr || 1);
@@ -3677,6 +3684,134 @@ async function screenshot(tabId, { format = "png", quality, maxWidth } = {}) {
     scrollY: Math.round(view.y),
     ...(view.shown ? {} : { note: NOT_DRAWN_NOTE }),
   };
+}
+
+/** How long copying the shown tab from its window may take. */
+const WINDOW_CAPTURE_TIMEOUT_MS = 3000;
+
+/**
+ * A screenshot of a page that does not answer (#100): its renderer is stuck
+ * in a script, or busy loading. It cannot be measured, but a picture is what
+ * tells a hung page from a dialog or a slow load, and snapshots and reads
+ * time out the same way, so this is the one look the agent gets. Nothing here
+ * runs in the page. When the tab is the one its window already shows, Chrome
+ * copies it from the window (captureVisibleTab never selects a tab or raises a
+ * window, and covers only the tab in front); otherwise, or when that fails,
+ * the tab is captured as usual but without the clip, which needs the page's
+ * measurements. The page's size then comes from Chrome's tab and zoom, and the
+ * image's from its own header.
+ */
+async function screenshotUnanswered(tabId, { format, quality, limit }) {
+  const tab = await withDeadline(chrome.tabs.get(tabId), "tab lookup").catch(() => null);
+  const state = tab
+    ? ` (Chrome reports the tab ${tab.discarded ? "discarded" : tab.frozen ? "frozen" : tab.status || "open"})`
+    : "";
+  const options = { format, ...(format === "jpeg" ? { quality: quality ?? SCREENSHOT_QUALITY } : {}) };
+  const failures = [];
+  let data = null;
+  let via = "";
+  if (tab?.active) {
+    try {
+      const url = await withDeadline(chrome.tabs.captureVisibleTab(tab.windowId, options), "copying it from its window",
+        WINDOW_CAPTURE_TIMEOUT_MS);
+      data = String(url || "").replace(/^data:[^,]*,/, "") || null;
+      via = "copied from its Chrome window";
+      if (!data) failures.push("its window gave no image");
+    } catch (error) {
+      failures.push(error?.message || "copying it from its window failed");
+    }
+  } else {
+    failures.push("it is not the tab its window shows, so it cannot be copied from the window without selecting it");
+  }
+  if (!data) {
+    const cast = await send(tabId, "Page.startScreencast", SCREENCAST_HOLD).then(() => true, () => false);
+    try {
+      data = (await send(tabId, "Page.captureScreenshot", options))?.data || null;
+      via = "the last frame Chrome drew of it";
+      if (!data) failures.push("Chrome had no frame of it");
+    } catch (error) {
+      failures.push(/^Page\.captureScreenshot timed out/.test(error?.message || "")
+        ? `Chrome handed back no frame within ${DEBUGGER_TIMEOUT_MS / 1000} s`
+        : (error?.message || "Chrome could not capture it").split(". ")[0]);
+    } finally {
+      // Not awaited: a page that does not answer may hold this up too.
+      if (cast) send(tabId, "Page.stopScreencast").catch(() => {});
+    }
+  }
+  if (!data) {
+    throw new Error(
+      `The page in tab ${tabId} is not answering: it ran no script within ${DEBUGGER_TIMEOUT_MS / 1000} s${state}, ` +
+        `and no picture of it could be taken either (${failures.join("; ")}). browser_snapshot, browser_read and ` +
+        "anything that acts on the page need it to answer, so they time out the same way until it does. Its renderer " +
+        "may be stuck in a script or still starting a load. browser_list_tabs and browser_page_errors read Chrome's " +
+        "side and still work. Wait and try again, or open the address in a new tab; tabs of one site can share a stuck " +
+        "renderer, which closing them frees. A JavaScript dialog that opened before the agent attached to the tab also " +
+        "stops the page; only the user can answer it in Chrome.",
+    );
+  }
+  const mimeType = format === "jpeg" ? "image/jpeg" : "image/png";
+  let size = imageSize(data);
+  if (limit > 0 && size && size.width > limit) {
+    const scaled = await scaleImage(data, mimeType, limit / size.width, options.quality).catch(() => null);
+    if (scaled) ({ data, size } = scaled);
+  }
+  const zoom = (await withDeadline(chrome.tabs.getZoom(tabId), "zoom lookup").catch(() => 1)) || 1;
+  const page = tab?.width > 0 && tab?.height > 0 ? { cssWidth: tab.width / zoom, cssHeight: tab.height / zoom } : {};
+  return {
+    data,
+    mimeType,
+    ...(size ? { width: size.width, height: size.height } : {}),
+    ...page,
+    note:
+      `the page did not answer within ${DEBUGGER_TIMEOUT_MS / 1000} s${state}, so this picture is ${via}, taken ` +
+      "without it: the page size is Chrome's size for the tab and the scroll position is unknown. browser_snapshot, " +
+      "browser_read and anything that acts on the page need it to answer and will time out until it does.",
+  };
+}
+
+/// An image's size in pixels from its PNG or JPEG header, or null.
+function imageSize(base64) {
+  let bytes;
+  try {
+    bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  } catch {
+    return null;
+  }
+  const at = (i) => (bytes[i] << 8) | bytes[i + 1];
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes.length >= 24) {
+    const word = (i) => ((bytes[i] << 24) >>> 0) + (at(i + 1) << 8) + bytes[i + 3];
+    return { width: word(16), height: word(20) };
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let i = 2; i + 9 < bytes.length;) {
+      if (bytes[i] !== 0xff) return null;
+      const marker = bytes[i + 1];
+      if (marker === 0xff) { i += 1; continue; }
+      // Start-of-frame markers carry the size; C4, C8 and CC are not frames.
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: at(i + 7), height: at(i + 5) };
+      }
+      i += 2 + at(i + 2);
+    }
+  }
+  return null;
+}
+
+/// The image scaled by `factor`, where the worker can draw (OffscreenCanvas);
+/// null where it cannot, and the caller keeps the full image.
+async function scaleImage(base64, mimeType, factor, quality) {
+  if (typeof OffscreenCanvas !== "function" || typeof createImageBitmap !== "function") return null;
+  const source = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))], { type: mimeType }));
+  const width = Math.max(1, Math.round(source.width * factor));
+  const height = Math.max(1, Math.round(source.height * factor));
+  const canvas = new OffscreenCanvas(width, height);
+  canvas.getContext("2d").drawImage(source, 0, 0, width, height);
+  source.close?.();
+  const blob = await canvas.convertToBlob({ type: mimeType, ...(mimeType === "image/jpeg" ? { quality: (quality ?? SCREENSHOT_QUALITY) / 100 } : {}) });
+  const out = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < out.length; i += 0x8000) binary += String.fromCharCode(...out.subarray(i, i + 0x8000));
+  return { data: btoa(binary), size: { width, height } };
 }
 
 // ── attaching files ─────────────────────────────────────────────────────────
