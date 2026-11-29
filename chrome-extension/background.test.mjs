@@ -2587,6 +2587,156 @@ test("a screenshot that times out names the cause and ends its screencast", asyn
   }
 });
 
+// #100: a page that does not answer still gets a picture, taken without
+// running anything in it, and a failure that does not send the agent back to
+// tools that time out the same way.
+const PNG_1920x1080 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+  0, 0, 0x07, 0x80, 0, 0, 0x04, 0x38, 8, 2, 0, 0, 0]).toString("base64");
+const JPEG_800x600 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0x02, 0x58, 0x03, 0x20, 3, 0, 0, 0]).toString("base64");
+
+/// Run `body` with the 6 s DevTools deadlines held, and `fire` to expire the
+/// ones pending once `ready()` is true.
+async function withHeldDeadlines(body) {
+  const realSet = extensionContext.setTimeout;
+  const realClear = extensionContext.clearTimeout;
+  const deadlines = new Set();
+  extensionContext.setTimeout = (fn, ms, ...rest) => {
+    if (ms !== 6000) return realSet(fn, ms, ...rest);
+    const timer = { fn };
+    deadlines.add(timer);
+    return timer;
+  };
+  extensionContext.clearTimeout = (timer) => { if (!deadlines.delete(timer)) realClear(timer); };
+  const fire = async (ready) => {
+    for (let n = 0; n < 200 && !ready(); n++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(ready(), "the call is waiting on the page");
+    for (const timer of [...deadlines]) timer.fn();
+  };
+  try {
+    await body(fire);
+  } finally {
+    extensionContext.setTimeout = realSet;
+    extensionContext.clearTimeout = realClear;
+    pageEval = () => ({ result: { value: {} } });
+  }
+}
+
+test("a page that does not answer is copied from its window when it is the tab shown", async () => {
+  const tab = (await call("open_tab", { url: "https://search.example/console", sessionId: "shot3" })).tabId;
+  await call("snapshot", { tabId: tab, sessionId: "shot3" });
+  Object.assign(tabs.get(tab), { active: true, status: "loading", width: 1280, height: 720 });
+  const captures = [];
+  chrome.tabs.captureVisibleTab = async (windowId, options) => {
+    captures.push([windowId, options]);
+    return `data:image/png;base64,${PNG_1920x1080}`;
+  };
+  chrome.tabs.getZoom = async () => 1.5;
+  const sent = [];
+  let measuring = false;
+  try {
+    await withHeldDeadlines(async (fire) => {
+      pageEval = (method, params) => {
+        sent.push(method);
+        if ((params.expression ?? "").includes("devicePixelRatio")) {
+          measuring = true;
+          return new Promise(() => {});
+        }
+        return { result: { value: {} } };
+      };
+      const shot = call("screenshot", { tabId: tab, maxWidth: 0, sessionId: "shot3" });
+      await fire(() => measuring);
+      const result = await shot;
+      assert.equal(result.data, PNG_1920x1080);
+      assert.equal(result.mimeType, "image/png");
+      assert.equal(result.width, 1920);
+      assert.equal(result.height, 1080);
+      assert.equal(result.cssWidth, 1280 / 1.5, "Chrome's tab size, in the page's zoomed CSS pixels");
+      assert.equal(result.cssHeight, 720 / 1.5);
+      assert.match(result.note, /did not answer within 6 s \(Chrome reports the tab loading\)/);
+      assert.match(result.note, /copied from its Chrome window/);
+      assert.equal(JSON.stringify(captures), JSON.stringify([[1, { format: "png" }]]));
+      assert.ok(!sent.includes("Page.captureScreenshot"), "the window copy was enough");
+    });
+  } finally {
+    delete chrome.tabs.captureVisibleTab;
+    delete chrome.tabs.getZoom;
+    await call("close_all_tabs", { sessionId: "shot3" });
+  }
+});
+
+test("a background page that does not answer is captured without the clip that needs it", async () => {
+  const tab = (await call("open_tab", { url: "https://search.example/report", sessionId: "shot4" })).tabId;
+  await call("snapshot", { tabId: tab, sessionId: "shot4" });
+  Object.assign(tabs.get(tab), { status: "loading", width: 1000, height: 700 });
+  chrome.tabs.captureVisibleTab = async () => { throw new Error("must not copy a tab its window does not show"); };
+  chrome.tabs.getZoom = async () => 1;
+  const sent = [];
+  let measuring = false;
+  try {
+    await withHeldDeadlines(async (fire) => {
+      pageEval = (method, params) => {
+        sent.push([method, params]);
+        if ((params.expression ?? "").includes("devicePixelRatio")) {
+          measuring = true;
+          return new Promise(() => {});
+        }
+        if (method === "Page.captureScreenshot") return { data: JPEG_800x600 };
+        return { result: { value: {} } };
+      };
+      const shot = call("screenshot", { tabId: tab, format: "jpeg", sessionId: "shot4" });
+      await fire(() => measuring);
+      const result = await shot;
+      assert.equal(result.data, JPEG_800x600);
+      assert.equal(result.width, 800);
+      assert.equal(result.height, 600);
+      assert.equal(result.cssWidth, 1000);
+      assert.match(result.note, /the last frame Chrome drew of it/);
+      const capture = sent.find(([method]) => method === "Page.captureScreenshot")[1];
+      assert.equal(JSON.stringify(capture), JSON.stringify({ format: "jpeg", quality: 55 }));
+      assert.ok(sent.some(([method]) => method === "Page.startScreencast"), "the tab is held drawn");
+    });
+  } finally {
+    delete chrome.tabs.captureVisibleTab;
+    delete chrome.tabs.getZoom;
+    await call("close_all_tabs", { sessionId: "shot4" });
+  }
+});
+
+test("a page that does not answer and gives no frame says so without pointing at tools that time out too", async () => {
+  const tab = (await call("open_tab", { url: "https://search.example/stuck", sessionId: "shot5" })).tabId;
+  await call("snapshot", { tabId: tab, sessionId: "shot5" });
+  Object.assign(tabs.get(tab), { status: "loading" });
+  let measuring = false;
+  let capturing = false;
+  try {
+    await withHeldDeadlines(async (fire) => {
+      pageEval = (method, params) => {
+        if ((params.expression ?? "").includes("devicePixelRatio")) {
+          measuring = true;
+          return new Promise(() => {});
+        }
+        if (method === "Page.captureScreenshot") {
+          capturing = true;
+          return new Promise(() => {});
+        }
+        return { result: { value: {} } };
+      };
+      const failure = refuses("screenshot", { tabId: tab, sessionId: "shot5" });
+      await fire(() => measuring);
+      await fire(() => capturing);
+      const message = await failure;
+      assert.match(message, /The page in tab \d+ is not answering: it ran no script within 6 s \(Chrome reports the tab loading\)/);
+      assert.match(message, /not the tab its window shows/);
+      assert.match(message, /Chrome handed back no frame within 6 s/);
+      assert.match(message, /browser_snapshot, browser_read and anything that acts on the page need it to answer/);
+      assert.doesNotMatch(message, /need no frame and still work/);
+      assert.doesNotMatch(message, /Whether the action took effect is unknown/);
+    });
+  } finally {
+    await call("close_all_tabs", { sessionId: "shot5" });
+  }
+});
+
 // ── runner ──────────────────────────────────────────────────────────────────
 
 let failed = 0;
