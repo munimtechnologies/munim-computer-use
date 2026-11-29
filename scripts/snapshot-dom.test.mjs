@@ -17,7 +17,7 @@ const option = (name) => {
   return at >= 0 ? process.argv[at + 1] : undefined;
 };
 const suite = option("--suite") || "all";
-assert.ok(["all", "snapshot", "readiness", "shadow", "background", "audit-r1", "audit-r2", "audit-r3"].includes(suite), "invalid --suite");
+assert.ok(["all", "snapshot", "readiness", "shadow", "background", "audit-r1", "audit-r2", "audit-r3", "fill"].includes(suite), "invalid --suite");
 const chromePath = option("--chrome");
 if (!chromePath) throw new Error("provide --chrome <Chrome for Testing binary>");
 if (suite === "all" || suite === "audit-r3") {
@@ -516,6 +516,51 @@ try {
     assert.equal((await snapshot()).scope, "page", "a fully transparent dialog is not a visible modal");
     assert.equal((await ready("#transparent-dialog")).met, false, "a transparent container must not satisfy visible readiness");
     console.log("PASS transparent native inputs stay indexed/clickable/ready while transparent containers stay hidden");
+  }
+
+  if (suite === "all" || suite === "fill") {
+    // #97: an inline title editor (Fathom's recording title) is a
+    // contenteditable span that turns back into a plain span once it gets
+    // input. The text went in, but the check looked the index up again, found
+    // no text field and reported "not a text field".
+    const fillCode = source.slice(source.indexOf("function fillTargetInPage("), source.indexOf("\n/// Replace a field's whole value"));
+    const fill = vm.runInNewContext(domDeclaration + fillCode + "; ({ prepare: FILL_PREPARE_JS, check: FILL_CHECK_JS })");
+    await command("Emulation.setFocusEmulationEnabled", { enabled: true });
+    const fillIndex = async (label, text) => {
+      const index = (await snapshot()).elements.find((el) => el.label === label)?.i;
+      assert.ok(Number.isInteger(index), `no element "${label}" in the snapshot`);
+      const prepared = await evaluate(fill.prepare(index));
+      assert.equal(prepared.ok, true, JSON.stringify(prepared));
+      await command("Input.insertText", { text });
+      return evaluate(fill.check(index, text, true));
+    };
+    const inlineTitle = (onInput) => set(`<h1><span id="title" contenteditable="true" aria-label="Recording title">Old title</span></h1>`)
+      .then(() => evaluate(`document.getElementById('title').addEventListener('input', ${onInput}); true`));
+
+    await inlineTitle("(e) => e.target.removeAttribute('contenteditable')");
+    const settled = await fillIndex("Recording title", "New title");
+    assert.equal(settled.ok, true, `a fill that took was reported as failed: ${settled.reason}`);
+    assert.equal(settled.matches, true);
+    assert.equal(settled.fallback, false);
+    assert.equal(await evaluate("document.getElementById('title').innerText"), "New title");
+    console.log("PASS fill reads back an inline editor that stops being editable once it gets input");
+
+    // A page that swaps the editor for a fresh element after the input.
+    await inlineTitle("(e) => e.target.replaceWith(Object.assign(document.createElement('span'), { textContent: e.target.textContent }))");
+    const replaced = await fillIndex("Recording title", "Swapped");
+    assert.equal(replaced.ok, true, `a fill the page took was reported as failed: ${replaced.reason}`);
+    assert.equal(replaced.gone, true);
+    console.log("PASS fill reports a taken input when the page replaces the element");
+
+    // A span that was never editable still fails, and nothing is written into it.
+    await set('<span id="plain" tabindex="0" role="textbox" aria-label="Plain">Keep</span>');
+    const plainIndex = (await snapshot()).elements.find((el) => el.label === "Plain")?.i;
+    if (Number.isInteger(plainIndex)) {
+      assert.equal((await evaluate(fill.prepare(plainIndex))).ok, false);
+      assert.equal(await evaluate("document.getElementById('plain').innerText"), "Keep");
+    }
+    console.log("PASS fill still refuses an element that is not a text field");
+    await command("Emulation.setFocusEmulationEnabled", { enabled: false });
   }
 
   if (suite === "all" || suite === "readiness") {

@@ -3274,6 +3274,10 @@ const FILL_PREPARE_JS = (index) => `(() => {
   if (active !== el && !(el.contains(active))) return { ok: false, reason: 'element ${index} would not take focus' };
   const value = () => field ? el.value : el.innerText;
   el.__cuFillBefore = value();
+  // The check reads this element back rather than looking the index up again:
+  // an inline editor (a title that turns back into a plain span once it gets
+  // input) no longer resolves as a text field, though the text is in it.
+  globalThis.__cuFillTarget = { index: ${index}, el, field };
   // Whether Chrome's input reaches the field at all. A page that receives it
   // and refuses or reshapes it has decided; one it never reached has not.
   el.__cuFillSeen?.done();
@@ -3307,21 +3311,33 @@ const FILL_PREPARE_JS = (index) => `(() => {
 /// got the input and refused or reshaped it is left as it decided. Only a non-secret value comes back, and only
 /// when it differs from what was asked for.
 const FILL_CHECK_JS = (index, expected, force) => `(() => {
-  const dom = (${pageDomInPage.toString()})();
-  const target = (${fillTargetInPage.toString()})(${index}, dom);
-  if (!target.el) return { ok: false, reason: target.reason };
+  const saved = globalThis.__cuFillTarget;
+  delete globalThis.__cuFillTarget;
+  let target = saved?.index === ${index} && saved.el.isConnected ? saved : null;
+  if (!target) {
+    const dom = (${pageDomInPage.toString()})();
+    target = (${fillTargetInPage.toString()})(${index}, dom);
+  }
+  const prepared = saved?.el || target.el;
+  const seen = prepared?.__cuFillSeen;
+  const reached = seen?.reached === true;
+  const before = prepared?.__cuFillBefore;
+  seen?.done();
+  if (prepared) {
+    delete prepared.__cuFillSeen;
+    delete prepared.__cuFillBefore;
+  }
+  // The page replaced the element after the text reached it: that is input
+  // taken, not a failure, though what the field holds now cannot be read.
+  if (!target.el) return reached ? { ok: true, gone: true } : { ok: false, reason: target.reason };
   const { el, field } = target;
   const expected = ${JSON.stringify(expected)};
   const value = () => field ? el.value : el.innerText;
   // innerText renders block breaks and trailing newlines its own way.
   const norm = (text) => field ? text : text.replace(/\\s+/g, ' ').trim();
-  const before = el.__cuFillBefore;
-  const reached = el.__cuFillSeen?.reached === true;
-  el.__cuFillSeen?.done();
-  delete el.__cuFillSeen;
-  delete el.__cuFillBefore;
   let fallback = false;
-  if (${force} && norm(value()) !== norm(expected) && value() === before && !reached) {
+  const editable = field || el.isContentEditable;
+  if (${force} && editable && norm(value()) !== norm(expected) && value() === before && !reached) {
     if (field) {
       const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
       if (setter) setter.call(el, expected); else el.value = expected;
@@ -3366,6 +3382,16 @@ async function fillElement(tabId, index, text, access) {
   const check = await evaluateValue(tabId, FILL_CHECK_JS(index, text, true), "fill failed", frame);
   if (!check.ok) throw new Error(check.reason || "fill failed");
   await markTab(tabId);
+  if (check.gone) {
+    return {
+      filled: true,
+      target: describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : ""),
+      length: [...text].length,
+      matches: null,
+      note: "the text reached the field, then the page replaced the element, so its value could not be read back — " +
+        "call browser_snapshot to see what it shows before filling again",
+    };
+  }
   return {
     filled: true,
     target: describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : ""),
