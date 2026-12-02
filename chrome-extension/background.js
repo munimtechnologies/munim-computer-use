@@ -4586,7 +4586,7 @@ async function checkSite(clientId, url, rules, action) {
     throw new Error(`${origin} is blocked by the user's Computer Use policy — do not try to reach it another way`);
   }
   if (approvedOrigins.get(clientId)?.has(origin)) return;
-  const answer = await askUser({ kind: "approve", origin, action });
+  const answer = await askUser({ kind: "approve", origin, action }, PROMPT_TIMEOUT_MS, clientId);
   if (answer.approved !== true) {
     throw new Error(
       answer.timedOut
@@ -4636,8 +4636,12 @@ function finishPrompt(id, answer) {
   entry.resolve(answer);
 }
 
-async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS) {
+async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS, clientId = undefined) {
   const id = String(nextPromptId++);
+  // While the user has the prompt, the task's queue is held on purpose; mark
+  // the running command so a call queued behind it can say so (#103).
+  const holder = clientId === undefined ? undefined : running.get(clientId);
+  if (holder) holder.promptSince = Date.now();
   const answer = new Promise((resolve) => {
     prompts.set(id, { spec, resolve, windowId: null, timer: null });
   });
@@ -4658,7 +4662,7 @@ async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS) {
   } catch (error) {
     finishPrompt(id, { failed: String(error?.message ?? error) });
   }
-  return answer;
+  return holder ? answer.finally(() => { delete holder.promptSince; }) : answer;
 }
 
 chrome.windows?.onRemoved?.addListener((windowId) => {
@@ -4790,7 +4794,7 @@ async function requestCredentials(clientId, p) {
     Math.max(Number.isFinite(p.timeoutMs) ? p.timeoutMs : CREDENTIAL_TIMEOUT_MS, 10000),
     CREDENTIAL_MAX_TIMEOUT_MS,
   );
-  const answer = await askUser(spec, timeout);
+  const answer = await askUser(spec, timeout, clientId);
   if (answer.approved !== true) {
     return {
       origin: spec.origin,
@@ -5022,6 +5026,15 @@ async function handleCommand(msg, replyPort) {
     // turn, minutes of identical timeouts with no cause given (#56). Say which
     // command holds the task instead, at once.
     const busy = running.get(clientId);
+    // Behind a prompt the user has not answered yet, this call would wait for
+    // the user and then time out with no cause given (#103).
+    if (busy?.promptSince !== undefined) {
+      throw new Error(
+        `not started: this task's earlier ${busy.command} is waiting for the user to answer its prompt in ` +
+          `Chrome (open ${Math.round((Date.now() - busy.promptSince) / 1000)} s), and the task's calls run in ` +
+          "order. Wait for that call to return, or use another session_id for other work meanwhile",
+      );
+    }
     if (busy && Date.now() - busy.since > STUCK_COMMAND_MS && prompts.size === 0) {
       throw new Error(
         `not started: this task's earlier ${busy.command} has been waiting on Chrome for ` +
