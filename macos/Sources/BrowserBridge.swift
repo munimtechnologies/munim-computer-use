@@ -594,7 +594,9 @@ final class BrowserBridge {
             params["clientId"] = minted
             peerClientIds.insert(minted)
         }
-        let outcome = performDirectCall(command, params)
+        // A peer says how long its call may take: a credential prompt waits
+        // minutes for the user, not the 20 s of a click (#103).
+        let outcome = performDirectCall(command, params, timeout: peerTimeout(object))
         switch outcome {
         case .success(let result):
             return (try? JSONSerialization.data(withJSONObject: [
@@ -779,7 +781,11 @@ final class BrowserBridge {
         lock.lock()
         rpcNextID += 1
         let id = rpcNextID
-        let payload: [String: Any] = ["id": id, "command": command, "params": params]
+        // The owner waits this long for the extension on our behalf; we wait a
+        // little longer, so its error, which says what went wrong, reaches us.
+        let payload: [String: Any] = [
+            "id": id, "command": command, "params": params, "timeoutMs": Int(timeout * 1000),
+        ]
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else {
             lock.unlock()
             return .failure("could not encode the command")
@@ -791,7 +797,7 @@ final class BrowserBridge {
         }
         lock.unlock()
 
-        let writeDeadline = DispatchTime.now() + timeout
+        let writeDeadline = DispatchTime.now() + timeout + 5
         rpcWriteLock.lock()
         lock.lock()
         let stillConnected = rpcClientFD == fd
@@ -809,7 +815,7 @@ final class BrowserBridge {
         }
         if semaphore.wait(timeout: writeDeadline) == .timedOut {
             lock.lock(); rpcPending.removeValue(forKey: id); lock.unlock()
-            return .failure("the extension did not respond in \(Int(timeout))s")
+            return .failure(browserTimeoutMessage(command, timeout))
         }
         return outcome
     }
@@ -879,10 +885,40 @@ final class BrowserBridge {
 
         if semaphore.wait(timeout: writeDeadline) == .timedOut {
             lock.lock(); pending.removeValue(forKey: id); lock.unlock()
-            return .failure("the extension did not respond in \(Int(timeout))s")
+            return .failure(browserTimeoutMessage(command, timeout))
         }
         return outcome
     }
+}
+
+/// The longest any browser call waits: a credential prompt at its cap, plus
+/// the headroom `browserCallTimeout` adds, with room to spare.
+let maxPeerTimeout: TimeInterval = 600 + 120
+
+/// How long an owner waits for the extension on a peer's behalf: what the peer
+/// asked for, within bounds. Older peers send nothing and get the plain
+/// command time.
+func peerTimeout(_ request: [String: Any]) -> TimeInterval {
+    guard let ms = (request["timeoutMs"] as? NSNumber)?.doubleValue, ms.isFinite else { return 20 }
+    return min(max(ms / 1000, 20), maxPeerTimeout)
+}
+
+/// A call the extension took but did not answer in time. The link to Chrome was
+/// up when it was sent, so this is not a disconnect; say so, say what it means
+/// for a prompt, and say what to do (#103).
+func browserTimeoutMessage(_ command: String, _ waited: TimeInterval) -> String {
+    var message = "browser_\(command) got no reply from Chrome's extension within \(Int(waited)) s. The link to "
+        + "Chrome was up when the call was sent, so the extension, or the page it was working on, did not answer in time"
+    if command == "request_credentials" {
+        message += ". This is not the user's answer: a user who does not answer within timeout_seconds gets a reply "
+            + "that says so. The prompt may have been shown and may still be open in Chrome, and if the user fills "
+            + "it the fields are still filled, so check the page with browser_snapshot before asking again"
+    }
+    message += ".\nnext: calls with the same session_id run in order in the extension and wait behind this one, so "
+        + "use another session_id for other work meanwhile. Retry once; browser_list_tabs shows whether the extension "
+        + "answers at all. If browser calls keep timing out, reload the extension at chrome://extensions or "
+        + "restart Chrome."
+    return message
 }
 
 /// `12s`, `4m`, `3h`: precise enough to tell a fresh disconnect from a stale one.

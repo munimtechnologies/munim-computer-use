@@ -1140,6 +1140,29 @@ test("closing the sign-in window cancels without filling", async () => {
   pageEval = () => ({ result: { value: {} } });
 });
 
+// #103: a call behind the task's open credential prompt says so at once,
+// instead of waiting on the user and timing out with no cause given.
+test("a call behind an open credential prompt fails fast and says the user has the prompt", async () => {
+  pageEval = (method, params) =>
+    (params.expression ?? "").includes("describeFieldsInPage")
+      ? { result: { value: [{ index: 2, found: true, editable: true, type: "password", label: "" }] } }
+      : { result: { value: {} } };
+  const before = openedWindows.length;
+  const result = await callAndWait("request_credentials", { tabId: pageTab, fields: [{ index: 2 }] }, async () => {
+    await nextPrompt(before + 1);
+    const error = await refuses("select_tab", { tabId: pageTab });
+    assert.match(error, /not started: this task's earlier request_credentials is waiting for the user to answer its prompt/);
+    assert.match(error, /another session_id/);
+    // Another task is not held up.
+    assert.ok(Array.isArray((await call("list_tabs", { sessionId: "elsewhere" })).tabs));
+    windowRemovedListener(openedWindows[before].id);
+  });
+  assert.equal(result.cancelled, true);
+  // Once the prompt is answered, the task takes calls again.
+  assert.ok(Array.isArray((await callAndWait("list_tabs", {})).tabs));
+  pageEval = () => ({ result: { value: {} } });
+});
+
 test("credentials refuse an index that is not a text field", async () => {
   pageEval = (method, params) =>
     (params.expression ?? "").includes("describeFieldsInPage")

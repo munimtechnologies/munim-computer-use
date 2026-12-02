@@ -272,7 +272,7 @@ impl Hub {
             // The owner applies its own timeout first; wait a little longer so
             // its error, which says what actually went wrong, reaches us.
             return self.send(&self.rpc, &self.rpc_pending, command, params, timeout + Duration::from_secs(5),
-                Link::OwnerGone);
+                Some(timeout), Link::OwnerGone);
         }
         self.direct_call(command, params, timeout)
     }
@@ -285,12 +285,15 @@ impl Hub {
             let waited = wait_until(STARTUP_WAIT.min(timeout / 2), || lock(&self.extension).is_some());
             timeout = timeout.saturating_sub(waited);
         }
-        self.send(&self.extension, &self.pending, command, params, timeout, Link::NoHost)
+        self.send(&self.extension, &self.pending, command, params, timeout, None, Link::NoHost)
     }
 
     /// Write one request to `writer` and wait for the reply routed to its id.
     /// Readers clear the writer before failing `pending`, so a request either
     /// sees no writer or is failed by the drain; it is never stranded.
+    /// `owner_wait` goes to a bridge owner with a peer's request: how long the
+    /// owner should wait for the extension on the peer's behalf (#103).
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         writer: &Mutex<Option<SendHalf>>,
@@ -298,12 +301,16 @@ impl Hub {
         command: &str,
         params: Value,
         timeout: Duration,
+        owner_wait: Option<Duration>,
         gone: Link,
     ) -> Result<Value, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (waiter, reply) = sync_channel(1);
         lock(pending).insert(id, waiter);
-        let request = json!({ "id": id, "command": command, "params": params });
+        let mut request = json!({ "id": id, "command": command, "params": params });
+        if let Some(wait) = owner_wait {
+            request["timeoutMs"] = json!(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        }
         let written = {
             let mut guard = lock(writer);
             match guard.as_mut() {
@@ -321,7 +328,7 @@ impl Hub {
             Ok(outcome) => outcome,
             Err(_) => {
                 lock(pending).remove(&id);
-                Err(CallError::Timeout(format!("browser_{command} timed out waiting for the extension")))
+                Err(CallError::Timeout(timeout_message(command, timeout)))
             }
         }
     }
@@ -1152,7 +1159,9 @@ fn serve_peer(hub: &Hub, stream: Stream) {
                 };
                 params["clientId"] = json!(client_id);
                 client_ids.insert(client_id);
-                match hub.direct_call(command, params, CALL_TIMEOUT) {
+                // A peer says how long its call may take: a credential prompt
+                // waits minutes for the user, not the 20 s of a click (#103).
+                match hub.direct_call(command, params, peer_timeout(&request)) {
                     Ok(result) => json!({ "id": id, "ok": true, "result": result }),
                     // Say which link failed and who we are, so the peer can tell
                     // the user which server to look at (#28).
@@ -1176,6 +1185,45 @@ fn serve_peer(hub: &Hub, stream: Stream) {
     for client_id in client_ids {
         let _ = hub.direct_call("close_client_tabs", json!({ "clientId": client_id }), Duration::from_secs(2));
     }
+}
+
+/// How long an owner waits for the extension on a peer's behalf: what the peer
+/// asked for, within bounds. Older peers send nothing and get the plain
+/// command time.
+fn peer_timeout(request: &Value) -> Duration {
+    request
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .map_or(CALL_TIMEOUT, |ms| Duration::from_millis(ms).clamp(CALL_TIMEOUT, MAX_PEER_TIMEOUT))
+}
+
+/// The longest any browser call waits: a credential prompt at its cap, plus
+/// the headroom `call_timeout` adds, with room to spare.
+const MAX_PEER_TIMEOUT: Duration = Duration::from_secs(CREDENTIAL_MAX_WAIT_SECS + 120);
+
+/// A call the extension took but did not answer in time. The link to Chrome was
+/// up when it was sent, so this is not a disconnect; say so, say what it means
+/// for a prompt, and say what to do (#103).
+fn timeout_message(command: &str, waited: Duration) -> String {
+    let mut message = format!(
+        "browser_{command} got no reply from Chrome's extension within {} s. The link to Chrome was up when the \
+         call was sent, so the extension, or the page it was working on, did not answer in time",
+        waited.as_secs()
+    );
+    if command == "request_credentials" {
+        message.push_str(
+            ". This is not the user's answer: a user who does not answer within timeout_seconds gets a reply \
+             that says so. The prompt may have been shown and may still be open in Chrome, and if the user fills \
+             it the fields are still filled, so check the page with browser_snapshot before asking again",
+        );
+    }
+    message.push_str(
+        ".\nnext: calls with the same session_id run in order in the extension and wait behind this one, so use \
+         another session_id for other work meanwhile. Retry once; browser_list_tabs shows whether the extension \
+         answers at all. If browser calls keep timing out, reload the extension at chrome://extensions or \
+         restart Chrome.",
+    );
+    message
 }
 
 /// Default wait for a user answering browser_request_credentials, and the cap.
@@ -2136,7 +2184,7 @@ pub fn run_native_host() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnerRecord, VERSION, bridge_diag};
+    use super::{CALL_TIMEOUT, MAX_PEER_TIMEOUT, OwnerRecord, VERSION, bridge_diag, peer_timeout, timeout_message};
     use super::{BrowserBridge, CallError, Hub, Link, call_timeout, denied_step, check_upload_paths, describe, describe_browser_screenshot, describe_snapshot, describe_tabs, drop_connection, normalise, route};
     use std::time::Instant;
     use serde_json::json;
@@ -2285,6 +2333,31 @@ mod tests {
         assert!(call_timeout("request_credentials", &json!({ "timeout_seconds": 300 }), false) > Duration::from_secs(300));
         assert!(call_timeout("click", &json!({}), true) > Duration::from_secs(120));
         assert!(call_timeout("navigate", &json!({ "return_state": true }), false) > Duration::from_secs(20));
+    }
+
+    // #103: an owner waited only 20 s on a peer's credential prompt, so the
+    // agent was told it timed out while the prompt was still open.
+    #[test]
+    fn an_owner_waits_as_long_as_the_peer_asked() {
+        let longest = call_timeout("request_credentials", &json!({ "timeout_seconds": 600, "return_state": true }), true);
+        let asked = json!({ "id": 1, "command": "request_credentials", "timeoutMs": longest.as_millis() as u64 });
+        assert_eq!(peer_timeout(&asked), longest);
+        assert!(longest <= MAX_PEER_TIMEOUT);
+        assert_eq!(peer_timeout(&json!({ "id": 1, "command": "click" })), CALL_TIMEOUT);
+        assert_eq!(peer_timeout(&json!({ "timeoutMs": 5 })), CALL_TIMEOUT);
+        assert_eq!(peer_timeout(&json!({ "timeoutMs": u64::MAX })), MAX_PEER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_timeout_says_it_was_not_the_users_answer_and_what_to_do() {
+        let credentials = timeout_message("request_credentials", Duration::from_secs(615));
+        assert!(credentials.contains("within 615 s"), "{credentials}");
+        assert!(credentials.contains("not the user's answer"), "{credentials}");
+        assert!(credentials.contains("may still be open in Chrome"), "{credentials}");
+        assert!(credentials.contains("chrome://extensions"), "{credentials}");
+        let click = timeout_message("click", Duration::from_secs(20));
+        assert!(!click.contains("user's answer"), "{click}");
+        assert!(click.contains("another session_id"), "{click}");
     }
 
     #[test]
