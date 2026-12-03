@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://munimtech.com/munim-computer-use",
-  "version": "0.16.3",
+  "version": "0.16.4",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "munim-computer-use",
-      "version": "0.16.3",
+      "version": "0.16.4",
       "transport": {
         "type": "stdio"
       },
