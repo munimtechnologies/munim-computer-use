@@ -66,8 +66,10 @@ windows = { version = "0.62.2", features = [
   "Win32_System_RemoteDesktop",
   "Win32_System_StationsAndDesktops",
   "Win32_System_Pipes",
-  # return_state settles on the app's WinEvents (settle.rs).
+  # return_state settles on the app's WinEvents (settle.rs), and the
+  # CUIAutomation8 client (platform/windows.rs).
   "Win32_UI_Accessibility",
+  "Win32_System_Com",
   # On-screen text for apps that expose little to UI Automation (platform/ocr.rs).
   "Foundation",
   "Graphics_Imaging",
