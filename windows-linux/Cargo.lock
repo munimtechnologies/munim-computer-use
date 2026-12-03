@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "munim-computer-use-native"
-version = "0.16.4"
+version = "0.16.5"
 dependencies = [
  "arboard",
  "atspi",
