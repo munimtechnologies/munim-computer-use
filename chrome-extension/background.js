@@ -274,11 +274,36 @@ function describeClosed(entry) {
   return `${how}, ${closedAgo(entry.at)} ago`;
 }
 
-/// Why a tab id names none of this agent's tabs: the closure, when one was logged.
-function notOwnedError(tabId) {
+/// Why a tab id names none of this agent's tabs: held under this task's
+/// session_id by another server process, or the closure, when one was logged.
+function notOwnedError(tabId, clientId = undefined) {
+  const twin = clientId === undefined ? null : sameSessionHolder(clientId, tabId);
+  if (twin) {
+    return new Error(
+      `tab ${tabId} is not one of this agent's tabs — it is held by ${closerName(twin.state)}, another MCP ` +
+        "server process with this same session_id (a server was restarted, or a call to it was interrupted and " +
+        `a new server started). browser_use_tab with tab_id ${tabId} takes it over for this server`,
+    );
+  }
   const entry = closedLog.findLast((logged) => logged.tabId === tabId);
   const why = entry ? ` — it was ${describeClosed(entry)}` : "";
   return new Error(`tab ${tabId} is not one of this agent's tabs${why}`);
+}
+
+/// The client holding a tab for the same task in another MCP server process:
+/// same session_id, another process id. An MCP server that is restarted (an
+/// interrupted tool call, a harness reload) comes back with a new process id
+/// and the same session_id, and its tabs are still held under the old id,
+/// which may never send anything again (#106). Without a session_id there is
+/// nothing to tell the task by, so only explicit sessions match.
+function sameSessionHolder(clientId, tabId) {
+  const holder = tabOwner.get(tabId);
+  if (holder === undefined || holder === clientId) return null;
+  const mine = clients.get(clientId);
+  const theirs = clients.get(holder);
+  if (!mine?.sessionId || !theirs?.sessionId || theirs.sessionId !== mine.sessionId) return null;
+  if ((theirs.processId ?? holder) === (mine.processId ?? clientId)) return null;
+  return { holder, state: theirs };
 }
 
 /// The most recent closures, newest first, as list_tabs reports them.
@@ -559,6 +584,8 @@ async function listTabs(clientId, all = false) {
         adopted: state.adopted.has(tab.id),
         // A tab held by a peer MCP client is not ours to take.
         otherAgent: owner !== undefined && owner !== clientId,
+        // ...unless that client is this task in another server process (#106).
+        sameSession: sameSessionHolder(clientId, tab.id) !== null,
         attachable: isAttachable(tab.url),
       });
     }
@@ -621,8 +648,26 @@ async function adoptTab(clientId, tabId) {
     throw new Error(`Chrome does not allow automating ${tab.url || "that page"}`);
   }
   const owner = tabOwner.get(tabId);
+  let takenFrom = null;
   if (owner !== undefined && owner !== clientId) {
-    throw new Error(`tab ${tabId} is already being used by another agent`);
+    const twin = sameSessionHolder(clientId, tabId);
+    if (!twin) {
+      const holder = clients.get(owner);
+      const who = holder ? ` (${closerName(holder)})` : "";
+      throw new Error(`tab ${tabId} is already being used by another agent${who}`);
+    }
+    // A server with this session_id that is still mid-command is alive and
+    // driving the tab; taking it now would put two drivers on one page.
+    const busy = running.get(owner);
+    if (busy) {
+      throw new Error(
+        `tab ${tabId} is held by ${closerName(twin.state)}, another MCP server process with this session_id, ` +
+          `and its ${busy.command} is still running (${Math.round((Date.now() - busy.since) / 1000)} s). ` +
+          "Call browser_use_tab again once that call returns or times out",
+      );
+    }
+    takenFrom = closerName(twin.state);
+    await takeOver(clientId, owner, tabId);
   }
   const state = clientState(clientId);
   const alreadyOwned = state.tabs.has(tabId);
@@ -642,7 +687,36 @@ async function adoptTab(clientId, tabId) {
     windowId: tab.windowId,
     adopted: state.adopted.has(tabId),
     clientId,
+    ...(takenFrom ? { takenBack: true, from: takenFrom } : {}),
   };
+}
+
+/// Move one tab from another process's client for the same task to this one
+/// (#106). A tab that was the user's stays the user's (released on cleanup,
+/// never closed); one an agent opened joins this client's group and closes
+/// with its cleanup. The previous holder's cleanup no longer touches it.
+async function takeOver(clientId, previousId, tabId) {
+  const previous = clients.get(previousId);
+  const wasAdopted = previous?.adopted.has(tabId) ?? false;
+  previous?.tabs.delete(tabId);
+  previous?.adopted.delete(tabId);
+  const state = clientState(clientId);
+  state.tabs.add(tabId);
+  if (wasAdopted) state.adopted.add(tabId);
+  tabOwner.set(tabId, clientId);
+  if (previous && previous.tabs.size === 0) {
+    // Its group empties as the tab moves, and Chrome drops an empty group.
+    if (!wasAdopted) previous.groupId = null;
+    if (previous.groupId === null) clients.delete(previousId);
+  }
+  if (!wasAdopted) {
+    try {
+      await ensureGroup(clientId, tabId);
+    } catch {
+      // A window that refuses groups (#59): the tab is still this task's.
+    }
+  }
+  await persistOwnedState();
 }
 
 /// Hand one of the agent's tabs to the user: detach the debugger, clear the
@@ -652,7 +726,7 @@ async function adoptTab(clientId, tabId) {
 /// cleanup closes it, not even the one that runs when the MCP server exits.
 async function releaseTab(clientId, tabId) {
   const state = clientState(clientId);
-  if (!state.tabs.has(tabId)) throw notOwnedError(tabId);
+  if (!state.tabs.has(tabId)) throw notOwnedError(tabId, clientId);
   const handedOff = !state.adopted.has(tabId);
   await hideCursor(tabId);
   await detachTab(tabId);
@@ -732,7 +806,7 @@ async function closeAllTabs(clientId, reason = "close_all_tabs") {
 }
 
 function assertOwned(clientId, tabId) {
-  if (tabOwner.get(tabId) !== clientId) throw notOwnedError(tabId);
+  if (tabOwner.get(tabId) !== clientId) throw notOwnedError(tabId, clientId);
 }
 
 // ── DevTools protocol ───────────────────────────────────────────────────────

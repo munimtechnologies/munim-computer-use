@@ -4296,6 +4296,14 @@ func toolBrowserUseTab(_ args: [String: Any]) -> String {
         let title = payload["title"] as? String ?? ""
         let url = payload["url"] as? String ?? ""
         let adopted = payload["adopted"] as? Bool ?? false
+        // #106: held under this session_id by another server process.
+        if payload["takenBack"] as? Bool == true {
+            let from = payload["from"] as? String ?? "another MCP server process"
+            let then = adopted
+                ? "It is still the user's tab: call browser_release_tab when done, and never browser_close_tab it."
+                : "It is this server's own tab again, in its tab group."
+            return "took tab \(tabId) back from \(from), an earlier server with this session_id — \(title)  [\(url)]. \(then)"
+        }
         if !adopted {
             return "tab \(tabId) was already the agent's — nothing to take over"
         }
@@ -4353,6 +4361,8 @@ func describeOpenTabs(_ payload: [String: Any]) -> String {
                 line += "  (agent is driving this — the user's tab)"
             } else if tab["owned"] as? Bool == true {
                 line += "  (agent's own tab)"
+            } else if tab["sameSession"] as? Bool == true {
+                line += "  (held by another server process with this session_id — browser_use_tab takes it back)"
             } else if tab["otherAgent"] as? Bool == true {
                 line += "  (another agent's tab)"
             } else if tab["attachable"] as? Bool == false {
@@ -5076,7 +5086,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_use_tab",
-        "description": "Take over a tab the user already has open, instead of opening a new one. Use this when the page is already signed in or mid-flow — a checkout, a draft, a dashboard behind SSO — and re-opening the URL would lose that state. Find the tab_id with browser_list_tabs all=true. The tab stays exactly where it is in the user's window; it is not moved into the agent's group, not activated, and not reloaded. It is never closed by cleanup — call browser_release_tab to hand it back. Ask the user before taking over a tab they are actively working in.",
+        "description": "Take over a tab the user already has open, instead of opening a new one. Use this when the page is already signed in or mid-flow — a checkout, a draft, a dashboard behind SSO — and re-opening the URL would lose that state. Find the tab_id with browser_list_tabs all=true. The tab stays exactly where it is in the user's window; it is not moved into the agent's group, not activated, and not reloaded. It is never closed by cleanup — call browser_release_tab to hand it back. Ask the user before taking over a tab they are actively working in. It also takes back a tab still held under the same session_id by an earlier MCP server process, for instance after an interrupted call restarted this server.",
         "inputSchema": [
             "type": "object",
             "properties": [

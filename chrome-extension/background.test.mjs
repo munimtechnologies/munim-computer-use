@@ -452,6 +452,73 @@ test("process cleanup closes all of its sessions and none of a peer's", async ()
   assert.ok(!tabs.has(b1.tabId));
 });
 
+// #106: an interrupted call can leave the task's MCP server replaced by a new
+// process with the same session_id, while the old one never cleans up.
+test("a restarted server with the same session_id takes its tabs back with use_tab", async () => {
+  const old = { clientId: "mcp-1764300000000000000-1111", sessionId: "s106" };
+  const fresh = { clientId: "mcp-1764300000000000001-2222", sessionId: "s106" };
+  const own = await call("open_tab", { url: "https://own.example", ...old });
+  const user = makeTab({ url: "https://user.example" });
+  await call("use_tab", { tabId: user.id, ...old });
+  // The old process is gone without its cleanup; the new one says who has the tab and how to get it.
+  const error = await refuses("snapshot", { tabId: user.id, ...fresh });
+  assert.match(error, /held by MCP server pid 1111, session_id "s106", another MCP server process with this same session_id/);
+  assert.match(error, new RegExp(`browser_use_tab with tab_id ${user.id}`));
+  const listed = await call("list_tabs", { all: true, ...fresh });
+  const row = listed.tabs.find((tab) => tab.tabId === user.id);
+  assert.equal(row.sameSession, true);
+  assert.equal(row.owned, false);
+  // Taking the user's tab back keeps it the user's: released on cleanup, never closed.
+  const back = await call("use_tab", { tabId: user.id, ...fresh });
+  assert.equal(back.takenBack, true);
+  assert.equal(back.adopted, true);
+  assert.match(back.from, /pid 1111/);
+  await call("snapshot", { tabId: user.id, ...fresh });
+  // The tab the old server opened comes back as this server's own, in its group.
+  const mine = await call("use_tab", { tabId: own.tabId, ...fresh });
+  assert.equal(mine.takenBack, true);
+  assert.equal(mine.adopted, false);
+  const group = tabs.get(own.tabId).groupId;
+  assert.notEqual(group, -1);
+  assert.equal(groups.get(group).title, "MT Code · s106");
+  // The old process's late cleanup no longer touches either tab.
+  await call("close_client_tabs", { clientId: old.clientId });
+  assert.ok(tabs.has(own.tabId));
+  assert.ok(tabs.has(user.id));
+  // The new server's cleanup closes the one it now owns and hands the user's back.
+  const cleaned = await call("close_client_tabs", { clientId: fresh.clientId });
+  assert.equal(cleaned.closed, 1);
+  assert.equal(cleaned.released, 1);
+  assert.ok(!tabs.has(own.tabId));
+  assert.ok(tabs.has(user.id));
+});
+
+test("another session's tab, or a same-session tab without a session_id, is still not taken", async () => {
+  const held = await call("open_tab", { url: "https://held.example", clientId: "procE", sessionId: "e1" });
+  const other = await refuses("use_tab", { tabId: held.tabId, clientId: "procF", sessionId: "e2" });
+  assert.match(other, /already being used by another agent \(MCP client procE, session_id "e1"\)/);
+  assert.match(await refuses("use_tab", { tabId: held.tabId, clientId: "procF" }), /another agent/);
+  const listed = await call("list_tabs", { all: true, clientId: "procF", sessionId: "e2" });
+  assert.equal(listed.tabs.find((tab) => tab.tabId === held.tabId).sameSession, false);
+  await call("close_client_tabs", { clientId: "procE" });
+});
+
+test("a same-session tab whose holder is mid-command is not taken from under it", async () => {
+  const held = await call("open_tab", { url: "https://busy.example", clientId: "procG", sessionId: "g" });
+  const hold = { command: "click", since: Date.now() - 3000 };
+  vm.runInContext("running", extensionContext).set(JSON.stringify(["procG", "g"]), hold);
+  try {
+    const error = await refuses("use_tab", { tabId: held.tabId, clientId: "procH", sessionId: "g" });
+    assert.match(error, /its click is still running \(3 s\)/);
+  } finally {
+    vm.runInContext("running", extensionContext).delete(JSON.stringify(["procG", "g"]));
+  }
+  const back = await call("use_tab", { tabId: held.tabId, clientId: "procH", sessionId: "g" });
+  assert.equal(back.takenBack, true);
+  await call("close_client_tabs", { clientId: "procH" });
+  assert.ok(!tabs.has(held.tabId));
+});
+
 test("process cleanup also catches an open still waiting in its queue", async () => {
   const before = new Set(tabs.keys());
   const [opened, cleaned] = await callAll([

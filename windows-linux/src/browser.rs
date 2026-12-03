@@ -1350,6 +1350,20 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
                 .and_then(Value::as_i64)
                 .or_else(|| args.get("tab_id").and_then(Value::as_i64))
                 .unwrap_or(-1);
+            // #106: held under this session_id by another server process.
+            if result.get("takenBack").and_then(Value::as_bool) == Some(true) {
+                let from = result.get("from").and_then(Value::as_str).unwrap_or("another MCP server process");
+                let then = if result.get("adopted").and_then(Value::as_bool) == Some(true) {
+                    "It is still the user's tab: call browser_release_tab when done, and never browser_close_tab it."
+                } else {
+                    "It is this server's own tab again, in its tab group."
+                };
+                return format!(
+                    "took tab {tab} back from {from}, an earlier server with this session_id — {}  [{}]. {then}",
+                    result.get("title").and_then(Value::as_str).unwrap_or(""),
+                    result.get("url").and_then(Value::as_str).unwrap_or("")
+                );
+            }
             if result.get("adopted").and_then(Value::as_bool) != Some(true) {
                 return format!("tab {tab} was already the agent's — nothing to take over");
             }
@@ -1902,6 +1916,8 @@ fn describe_open_tabs(result: &Value) -> String {
                 "  (agent is driving this — the user's tab)"
             } else if flag("owned") == Some(true) {
                 "  (agent's own tab)"
+            } else if flag("sameSession") == Some(true) {
+                "  (held by another server process with this session_id — browser_use_tab takes it back)"
             } else if flag("otherAgent") == Some(true) {
                 "  (another agent's tab)"
             } else if flag("attachable") == Some(false) {
@@ -2590,10 +2606,16 @@ mod tests {
                 { "tabId": 3, "title": "Checkout", "url": "https://shop", "owned": true,
                   "adopted": true, "otherAgent": false, "attachable": true },
                 { "tabId": 4, "title": "Settings", "url": "chrome://settings", "owned": false,
-                  "adopted": false, "otherAgent": false, "attachable": false }
+                  "adopted": false, "otherAgent": false, "attachable": false },
+                { "tabId": 5, "title": "Mail", "url": "https://mail2", "owned": false,
+                  "adopted": false, "otherAgent": true, "sameSession": true, "attachable": true },
+                { "tabId": 6, "title": "Bank", "url": "https://bank", "owned": false,
+                  "adopted": false, "otherAgent": true, "sameSession": false, "attachable": true }
             ]
         }));
-        assert!(rendered.contains("every Chrome tab (4 tabs)"), "{rendered}");
+        assert!(rendered.contains("every Chrome tab (6 tabs)"), "{rendered}");
+        assert!(rendered.contains("tab_id=5  Mail  [https://mail2]  (held by another server process with this session_id"), "{rendered}");
+        assert!(rendered.contains("tab_id=6  Bank  [https://bank]  (another agent's tab)"), "{rendered}");
         assert!(rendered.contains("browser_use_tab to drive it"), "{rendered}");
         assert!(rendered.contains("(agent's own tab)"), "{rendered}");
         assert!(rendered.contains("agent is driving this"), "{rendered}");
@@ -2659,6 +2681,25 @@ mod tests {
         assert!(rendered.contains("now driving the user's tab 9"), "{rendered}");
         assert!(rendered.contains("browser_release_tab"), "{rendered}");
         assert!(rendered.contains("never browser_close_tab"), "{rendered}");
+    }
+
+    // #106: a restarted server takes its session's tabs back.
+    #[test]
+    fn taking_a_tab_back_from_an_earlier_server_says_whose_it_is_now() {
+        let rendered = describe(
+            "use_tab",
+            &json!({ "tabId": 9, "title": "Checkout", "url": "https://shop", "adopted": true,
+                     "takenBack": true, "from": "MCP server pid 1111, session_id \"s1\"" }),
+            &json!({ "tab_id": 9 }),
+        );
+        assert!(rendered.contains("took tab 9 back from MCP server pid 1111"), "{rendered}");
+        assert!(rendered.contains("never browser_close_tab"), "{rendered}");
+        let rendered = describe(
+            "use_tab",
+            &json!({ "tabId": 9, "adopted": false, "takenBack": true, "from": "MCP server pid 1111" }),
+            &json!({ "tab_id": 9 }),
+        );
+        assert!(rendered.contains("this server's own tab again"), "{rendered}");
     }
 
     #[test]
