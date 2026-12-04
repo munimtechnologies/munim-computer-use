@@ -9,7 +9,7 @@ import path from "node:path";
 import os from "node:os";
 import vm from "node:vm";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const option = (name) => {
@@ -17,7 +17,7 @@ const option = (name) => {
   return at >= 0 ? process.argv[at + 1] : undefined;
 };
 const suite = option("--suite") || "all";
-assert.ok(["all", "snapshot", "readiness", "shadow", "background", "audit-r1", "audit-r2", "audit-r3", "fill"].includes(suite), "invalid --suite");
+assert.ok(["all", "snapshot", "readiness", "shadow", "background", "audit-r1", "audit-r2", "audit-r3", "fill", "prompt"].includes(suite), "invalid --suite");
 const chromePath = option("--chrome");
 if (!chromePath) throw new Error("provide --chrome <Chrome for Testing binary>");
 if (suite === "all" || suite === "audit-r3") {
@@ -120,6 +120,72 @@ try {
   const snapshot = (options = {}) => evaluate(expression.slice(0, -2) + `(${JSON.stringify(options)})`);
   const set = (html) => evaluate(`document.body.innerHTML = ${JSON.stringify(html)}; true`);
   const buttons = (count, prefix = "Background") => Array.from({ length: count }, (_, i) => `<button>${prefix} ${i}</button>`).join("");
+  if (suite === "all" || suite === "prompt") {
+    // Delay the worker reply to exercise the parsed text Chrome classifies.
+    // Load the actual HTML and JS, with no real credentials or user profile.
+    const promptRoot = option("--prompt-source") || path.join(root, "chrome-extension");
+    await command("Page.enable");
+    const hook = await command("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.promptAnswers = [];
+      window.close = () => { window.promptClosed = true; };
+      window.chrome = {
+        runtime: { sendMessage: (message) => message.type === 'cu-prompt-init'
+          ? new Promise((resolve, reject) => { window.replyToPrompt = resolve; window.failPrompt = reject; })
+          : (window.promptAnswers.push(message), Promise.resolve()) },
+        windows: { getCurrent: async () => ({ id: 1, height: innerHeight }), update: async () => {} }
+      };
+    ` });
+    const capture = async (name) => {
+      const dir = option("--evidence-dir");
+      if (!dir) return;
+      fs.mkdirSync(dir, { recursive: true });
+      const result = await command("Page.captureScreenshot", { captureBeyondViewport: true });
+      fs.writeFileSync(path.join(dir, name + ".png"), Buffer.from(result.data, "base64"));
+    };
+    const openPrompt = async () => {
+      await command("Page.navigate", { url: "about:blank" });
+      await command("Page.navigate", { url: pathToFileURL(path.join(promptRoot, "prompt.html")).href + "#test" });
+      for (let n = 0; n < 100; n++) {
+        if (await evaluate("typeof window.replyToPrompt === 'function'")) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error("prompt.js did not request its specification: " + await evaluate("JSON.stringify({url:location.href,text:document.body.innerText,chrome:typeof chrome})"));
+    };
+    await command("Emulation.setDeviceMetricsOverride", { width: 440, height: 520, deviceScaleFactor: 1, mobile: false });
+    await openPrompt();
+    const initial = await evaluate("document.body.innerText");
+    console.log("Initial prompt text: " + JSON.stringify(initial));
+    await capture("loading");
+    assert.match(initial, /Please wait while the extension loads your request\./);
+    assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
+    const credentials = { kind: "credentials", origin: "https://accounts.google.com", secure: true,
+      reason: "Google wants your password again before changing your account settings.",
+      fields: [{ index: 7, kind: "password", label: "Enter your password" }] };
+    await evaluate(`window.replyToPrompt(${JSON.stringify(credentials)}); true`);
+    await evaluate("new Promise(requestAnimationFrame)");
+    assert.equal(await evaluate("document.title"), "Sign in to accounts.google.com");
+    assert.equal(await evaluate("document.getElementById('status').hidden"), true);
+    assert.equal(await evaluate("document.activeElement.id"), "f7");
+    await capture("credentials");
+    await evaluate("document.getElementById('f7').value = 'synthetic-test-value'; document.getElementById('form').requestSubmit(); true");
+    assert.deepEqual(await evaluate("window.promptAnswers"), [{ type: "cu-prompt-answer", id: "test", approved: true, values: { 7: "synthetic-test-value" } }]);
+    await openPrompt();
+    await evaluate("window.replyToPrompt({kind:'permission',origin:'https://example.com',action:'read'}); true");
+    assert.equal(await evaluate("document.getElementById('ok').textContent"), "Allow");
+    assert.equal(await evaluate("document.activeElement.id"), "ok");
+    await capture("permission");
+    await evaluate("document.getElementById('cancel').click(); true");
+    assert.equal(await evaluate("window.promptAnswers[0].approved"), false);
+    for (const reply of ["window.replyToPrompt(null)", "window.failPrompt(new Error('Worker unavailable'))"]) {
+      await openPrompt();
+      await evaluate(reply + "; true");
+      assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
+      assert.match(await evaluate("document.body.innerText"), /expired|could not be loaded/);
+    }
+    await command("Page.removeScriptToEvaluateOnNewDocument", { identifier: hook.identifier });
+    await command("Emulation.clearDeviceMetricsOverride");
+    console.log("PASS English loading state before worker reply; credentials, approval, expiry and worker failure");
+  }
   if (suite === "all" || suite === "snapshot") {
     await set(`<main aria-hidden="true">${buttons(260)}</main><div role="dialog" aria-modal="true" style="position:fixed;inset:0;background:white"><input aria-label="Domain"><button>Next</button><button>Verify</button></div>`);
     const modal = await snapshot();
