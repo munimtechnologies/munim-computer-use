@@ -149,6 +149,7 @@ try {
     const initial = await evaluate("document.body.innerText");
     console.log("Initial prompt text: " + JSON.stringify(initial));
     assert.match(initial, /Please wait while Computer Use loads the request details\./);
+    assert.equal(await evaluate("document.documentElement.lang"), "en");
     assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
     const dismiss = async () => {
       await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'})); true");
@@ -165,20 +166,28 @@ try {
     assert.equal(await evaluate("document.title"), "Sign in to accounts.google.com");
     assert.equal(await evaluate("document.getElementById('status').hidden"), true);
     assert.equal(await evaluate("document.activeElement.id"), "f7");
+    assert.equal(await evaluate("document.getElementById('reason-line').hidden"), false);
+    assert.equal(await evaluate("document.getElementById('reason').textContent"), credentials.reason);
     await evaluate("document.getElementById('f7').value = 'synthetic-test-value'; document.getElementById('form').requestSubmit(); true");
     assert.deepEqual(await evaluate("window.promptAnswers"), [{ type: "cu-prompt-answer", id: "test", approved: true, values: { 7: "synthetic-test-value" } }]);
+    assert.equal(await evaluate("window.promptClosed"), true);
     await openPrompt();
-    await evaluate("window.replyToPrompt({kind:'permission',origin:'https://example.com',action:'read'}); true");
+    await evaluate("window.replyToPrompt({kind:'approve',origin:'https://example.com',action:'read'}); true");
     await evaluate("new Promise(requestAnimationFrame)");
     assert.equal(await evaluate("document.getElementById('ok').textContent"), "Allow");
     assert.equal(await evaluate("document.activeElement.id"), "ok");
     await evaluate("document.getElementById('cancel').click(); true");
     assert.equal(await evaluate("window.promptAnswers[0].approved"), false);
-    for (const reply of ["window.replyToPrompt(null)", "window.failPrompt(new Error('Worker unavailable'))"]) {
+    assert.equal(await evaluate("window.promptClosed"), true);
+    for (const [reply, title] of [
+      ["window.replyToPrompt(null)", "This request has expired."],
+      ["window.failPrompt(new Error('Worker unavailable'))", "This request could not be loaded."],
+    ]) {
       await openPrompt();
       await evaluate(reply + "; true");
       assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
-      assert.match(await evaluate("document.body.innerText"), /expired|could not be loaded/);
+      assert.equal(await evaluate("document.title"), title);
+      assert.equal(await evaluate("document.getElementById('status').textContent"), "Ask the agent to try again.");
       await dismiss();
     }
     await command("Page.removeScriptToEvaluateOnNewDocument", { identifier: hook.identifier });
