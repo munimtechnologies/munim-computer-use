@@ -19,6 +19,7 @@ const option = (name) => {
 const suite = option("--suite") || "all";
 assert.ok(["all", "snapshot", "readiness", "shadow", "background", "audit-r1", "audit-r2", "audit-r3", "fill", "prompt"].includes(suite), "invalid --suite");
 const chromePath = option("--chrome");
+const languageModel = option("--language-model");
 if (!chromePath) throw new Error("provide --chrome <Chrome for Testing binary>");
 if (suite === "all" || suite === "audit-r3") {
   // Exercise the actual profile-root declaration without creating a profile or
@@ -43,6 +44,7 @@ const chrome = spawn(chromePath, [
   "--headless=new",
   "--remote-debugging-port=0",
   "--no-first-run",
+  ...(languageModel ? [`--optimization-guide-model-override=OPTIMIZATION_TARGET_LANGUAGE_DETECTION${process.platform === "win32" ? "|" : ":"}${path.resolve(languageModel)}`] : []),
   ...(process.platform === "linux" ? ["--no-sandbox"] : []),
   "about:blank",
 ], { detached: process.platform !== "win32", stdio: ["ignore", "ignore", "pipe"] });
@@ -98,8 +100,8 @@ try {
     assert.ok(!reply.error, JSON.stringify(reply));
     return reply.result;
   }
-  async function evaluate(expression) {
-    const result = await command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+  async function evaluate(expression, userGesture = false) {
+    const result = await command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, ...(userGesture ? { userGesture } : {}) });
     assert.ok(!result.exceptionDetails, JSON.stringify(result));
     return result.result.value;
   }
@@ -144,10 +146,24 @@ try {
       }
       throw new Error("prompt.js did not request its specification: " + await evaluate("JSON.stringify({url:location.href,text:document.body.innerText,chrome:typeof chrome})"));
     };
+    const assertEnglishPrompt = async () => {
+      if (!languageModel) return;
+      // This API uses Chrome's downloaded TFLite model, unlike chrome.i18n.
+      const [prediction] = await evaluate(`(async () => {
+        const detector = await LanguageDetector.create();
+        const result = await detector.detect(document.body.innerText);
+        detector.destroy();
+        return result;
+      })()`, true);
+      console.log("Prompt model prediction: " + JSON.stringify(prediction));
+      assert.equal(prediction.detectedLanguage, "en");
+      assert.ok(prediction.confidence > 0.7, "English prediction must be reliable");
+    };
     await command("Emulation.setDeviceMetricsOverride", { width: 440, height: 520, deviceScaleFactor: 1, mobile: false });
     await openPrompt();
     const initial = await evaluate("document.body.innerText");
     console.log("Initial prompt text: " + JSON.stringify(initial));
+    await assertEnglishPrompt();
     assert.match(initial, /Please wait while Computer Use loads the request details\./);
     assert.equal(await evaluate("document.documentElement.lang"), "en");
     assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
@@ -168,6 +184,7 @@ try {
     assert.equal(await evaluate("document.activeElement.id"), "f7");
     assert.equal(await evaluate("document.getElementById('reason-line').hidden"), false);
     assert.equal(await evaluate("document.getElementById('reason').textContent"), credentials.reason);
+    await assertEnglishPrompt();
     await evaluate("document.getElementById('f7').value = 'synthetic-test-value'; document.getElementById('form').requestSubmit(); true");
     assert.deepEqual(await evaluate("window.promptAnswers"), [{ type: "cu-prompt-answer", id: "test", approved: true, values: { 7: "synthetic-test-value" } }]);
     assert.equal(await evaluate("window.promptClosed"), true);
@@ -176,6 +193,7 @@ try {
     await evaluate("new Promise(requestAnimationFrame)");
     assert.equal(await evaluate("document.getElementById('ok').textContent"), "Allow");
     assert.equal(await evaluate("document.activeElement.id"), "ok");
+    await assertEnglishPrompt();
     await evaluate("document.getElementById('cancel').click(); true");
     assert.equal(await evaluate("window.promptAnswers[0].approved"), false);
     assert.equal(await evaluate("window.promptClosed"), true);
