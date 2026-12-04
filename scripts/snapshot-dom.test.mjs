@@ -135,13 +135,6 @@ try {
         windows: { getCurrent: async () => ({ id: 1, height: innerHeight }), update: async () => {} }
       };
     ` });
-    const capture = async (name) => {
-      const dir = option("--evidence-dir");
-      if (!dir) return;
-      fs.mkdirSync(dir, { recursive: true });
-      const result = await command("Page.captureScreenshot", { captureBeyondViewport: true });
-      fs.writeFileSync(path.join(dir, name + ".png"), Buffer.from(result.data, "base64"));
-    };
     const openPrompt = async () => {
       await command("Page.navigate", { url: "about:blank" });
       await command("Page.navigate", { url: pathToFileURL(path.join(promptRoot, "prompt.html")).href + "#test" });
@@ -155,9 +148,15 @@ try {
     await openPrompt();
     const initial = await evaluate("document.body.innerText");
     console.log("Initial prompt text: " + JSON.stringify(initial));
-    await capture("loading");
-    assert.match(initial, /Please wait while the extension loads your request\./);
+    assert.match(initial, /Please wait while Computer Use loads the request details\./);
     assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
+    const dismiss = async () => {
+      await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'})); true");
+      assert.equal(await evaluate("window.promptClosed"), true);
+      assert.equal(await evaluate("window.promptAnswers[0].approved"), false);
+    };
+    await dismiss();
+    await openPrompt();
     const credentials = { kind: "credentials", origin: "https://accounts.google.com", secure: true,
       reason: "Google wants your password again before changing your account settings.",
       fields: [{ index: 7, kind: "password", label: "Enter your password" }] };
@@ -166,14 +165,13 @@ try {
     assert.equal(await evaluate("document.title"), "Sign in to accounts.google.com");
     assert.equal(await evaluate("document.getElementById('status').hidden"), true);
     assert.equal(await evaluate("document.activeElement.id"), "f7");
-    await capture("credentials");
     await evaluate("document.getElementById('f7').value = 'synthetic-test-value'; document.getElementById('form').requestSubmit(); true");
     assert.deepEqual(await evaluate("window.promptAnswers"), [{ type: "cu-prompt-answer", id: "test", approved: true, values: { 7: "synthetic-test-value" } }]);
     await openPrompt();
     await evaluate("window.replyToPrompt({kind:'permission',origin:'https://example.com',action:'read'}); true");
+    await evaluate("new Promise(requestAnimationFrame)");
     assert.equal(await evaluate("document.getElementById('ok').textContent"), "Allow");
     assert.equal(await evaluate("document.activeElement.id"), "ok");
-    await capture("permission");
     await evaluate("document.getElementById('cancel').click(); true");
     assert.equal(await evaluate("window.promptAnswers[0].approved"), false);
     for (const reply of ["window.replyToPrompt(null)", "window.failPrompt(new Error('Worker unavailable'))"]) {
@@ -181,9 +179,13 @@ try {
       await evaluate(reply + "; true");
       assert.equal(await evaluate("document.getElementById('form').getClientRects().length"), 0);
       assert.match(await evaluate("document.body.innerText"), /expired|could not be loaded/);
+      await dismiss();
     }
     await command("Page.removeScriptToEvaluateOnNewDocument", { identifier: hook.identifier });
     await command("Emulation.clearDeviceMetricsOverride");
+    await command("Page.navigate", { url: "about:blank" });
+    assert.equal(await evaluate("document.head.children.length + document.body.children.length"), 0,
+      "prompt styles, handlers and test globals must not leak into subsequent suites");
     console.log("PASS English loading state before worker reply; credentials, approval, expiry and worker failure");
   }
   if (suite === "all" || suite === "snapshot") {

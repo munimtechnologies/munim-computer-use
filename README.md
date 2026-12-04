@@ -492,20 +492,12 @@ node chrome-extension/background.test.mjs       # extension, against a fake Chro
 node scripts/check-tool-parity.mjs              # Swift and Rust tool lists match
 # Snapshot and SPA readiness regressions (dependency-free CDP, isolated profile):
 node scripts/snapshot-dom.test.mjs --chrome <Chrome for Testing binary>
-# Prompt loading, credentials, site approval, expiry and worker failure only:
-node scripts/snapshot-dom.test.mjs --chrome <Chrome for Testing binary> --suite prompt
 # The browser tools end to end, in a throwaway Chrome for Testing profile that
 # never touches your own Chrome (npx playwright install chromium to get one):
 node scripts/e2e-browser.mjs --server <munim-computer-use binary> --chrome <Chrome for Testing binary>
 ```
 
 ### Chrome extension (optional)
-
-The shared sign-in and site-approval dialog renders an English loading message
-before requesting its contents from the worker. Keep that initial HTML meaningful:
-Chrome can detect its language before the asynchronous request finishes. The
-controls appear after their contents and handlers are ready; browser translation
-remains available.
 
 1. `chrome://extensions` → Developer mode → **Load unpacked** → select `chrome-extension/`.
 2. Register the native messaging host: `munim-computer-use install-native-host` (for example `npx -y munim-computer-use install-native-host`), or from a checkout `sh chrome-extension/install.sh` (macOS/Linux) / `powershell -File chrome-extension/install.ps1` (Windows), which find the build and run the same command. Point `COMPUTER_USE_PATH` at the binary if it is not in the default build location.

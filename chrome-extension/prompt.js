@@ -13,6 +13,10 @@ function answer(approved, values) {
   chrome.runtime.sendMessage({ type: "cu-prompt-answer", id, approved, values }).finally(() => window.close());
 }
 
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") answer(false);
+});
+
 const INPUT_TYPES = { password: "password", email: "email", code: "text", username: "text", text: "text" };
 const AUTOCOMPLETE = { password: "current-password", email: "email", code: "one-time-code", username: "username", text: "off" };
 const KIND_LABEL = { password: "Password", email: "Email", code: "Verification code", username: "Username", text: "Text" };
@@ -81,9 +85,6 @@ chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
     answer(true, values);
   });
   $("cancel").addEventListener("click", () => answer(false));
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") answer(false);
-  });
   // Keep a complete English loading message in the initial HTML: Chrome can
   // detect the language before this asynchronous worker reply arrives.
   $("status").hidden = true;
