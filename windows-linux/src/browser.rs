@@ -2309,7 +2309,7 @@ pub fn run_native_host() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{CALL_TIMEOUT, MAX_PEER_TIMEOUT, OwnerRecord, VERSION, bridge_diag, peer_timeout, timeout_message};
-    use super::{BrowserBridge, CallError, Hub, Link, call_timeout, denied_step, check_upload_paths, describe, describe_browser_screenshot, describe_snapshot, describe_tabs, drop_connection, normalise, route};
+    use super::{BrowserBridge, CallError, Hub, Link, call_timeout, denied_step, check_upload_paths, credential_fields, describe, describe_browser_screenshot, describe_snapshot, describe_tabs, drop_connection, normalise, route};
     use std::time::Instant;
     use serde_json::json;
     use std::time::Duration;
