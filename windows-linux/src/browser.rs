@@ -795,6 +795,12 @@ impl BrowserBridge {
     /// for select_tab / close_tab when `tab_id` was omitted.
     fn params_for(&mut self, command: &str, args: &Value) -> Result<Value, String> {
         let mut params = normalise(command, args);
+        if command == "request_credentials" {
+            let fields = credential_fields(args, &crate::identity::get().secret_file_dirs)?;
+            if let Some(map) = params.as_object_mut() {
+                map.insert("fields".into(), fields);
+            }
+        }
         if matches!(command, "select_tab" | "close_tab") {
             let needs_tab = params
                 .get("tabId")
@@ -1824,6 +1830,99 @@ fn describe_read(result: &Value) -> String {
     out
 }
 
+/// Largest value_file read: a secret, not a document.
+const SECRET_FILE_MAX_BYTES: u64 = 8192;
+
+/// The request_credentials fields as the extension gets them: rebuilt rather
+/// than passed through, so only a value read here from an allowed secret file
+/// ever reaches the extension as a field's value.
+fn credential_fields(args: &Value, allowed: &[std::path::PathBuf]) -> Result<Value, String> {
+    let Some(given) = args.get("fields").and_then(Value::as_array) else {
+        return Ok(args.get("fields").cloned().unwrap_or(Value::Null));
+    };
+    let with_file = given.iter().filter(|field| field.get("value_file").is_some()).count();
+    if with_file != 0 && with_file != given.len() {
+        return Err("give value_file on every field or on none; the rest would need Chrome's prompt as well".into());
+    }
+    let mut out = Vec::new();
+    for field in given {
+        let mut entry = serde_json::Map::new();
+        for key in ["index", "kind"] {
+            if let Some(value) = field.get(key) {
+                entry.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(file) = field.get("value_file") {
+            let path = file.as_str().ok_or("value_file must be a string path")?;
+            entry.insert("value".into(), Value::String(read_secret_file(path, allowed)?));
+        }
+        out.push(Value::Object(entry));
+    }
+    Ok(Value::Array(out))
+}
+
+/// Read a field's value_file, only from inside the identity's secretFileDirs.
+/// Errors name the path, never anything read from it.
+fn read_secret_file(path: &str, allowed: &[std::path::PathBuf]) -> Result<String, String> {
+    if allowed.is_empty() {
+        return Err("value_file is not available: the host app did not give this server a folder of secret files \
+                    (secretFileDirs). Omit value_file to ask the user in Chrome's prompt"
+            .into());
+    }
+    let given = std::path::Path::new(path);
+    if !given.is_absolute() {
+        return Err(format!("value_file must be an absolute path: {path}"));
+    }
+    let resolved = std::fs::canonicalize(given)
+        .map_err(|_| format!("value_file {path} does not exist or is not a regular file (it may have expired)"))?;
+    let inside = allowed
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|root| resolved.starts_with(&root) && resolved != root);
+    if !inside {
+        return Err(format!(
+            "value_file {path} is outside the folders the host app allows for secrets; only files its own secret prompt wrote can be used"
+        ));
+    }
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|_| format!("value_file {path} does not exist or is not a regular file (it may have expired)"))?;
+    if !meta.is_file() {
+        return Err(format!("value_file {path} does not exist or is not a regular file (it may have expired)"));
+    }
+    if meta.len() > SECRET_FILE_MAX_BYTES {
+        return Err(format!("value_file {path} is larger than {SECRET_FILE_MAX_BYTES} bytes; it is not a secret value"));
+    }
+    let bytes = std::fs::read(&resolved).map_err(|_| format!("value_file {path} could not be read"))?;
+    let mut value = String::from_utf8(bytes).map_err(|_| format!("value_file {path} could not be read as text"))?;
+    if value.ends_with("\r\n") {
+        value.truncate(value.len() - 2);
+    } else if value.ends_with('\n') {
+        value.truncate(value.len() - 1);
+    }
+    Ok(value)
+}
+
+/// The prompt closed without an answer because the page made it moot.
+fn describe_moot_credentials(moot: &str, origin: &str, tab: i64) -> String {
+    let what = match moot {
+        "filled-on-page" => format!(
+            "the user filled the fields on the page in tab {tab} themselves (or a password manager did), so the prompt closed"
+        ),
+        "navigated" => format!(
+            "the page in tab {tab} moved on while the prompt was open (the user may have signed in themselves), so the prompt closed"
+        ),
+        "fields-gone" => format!("the fields left the page in tab {tab} while the prompt was open, so the prompt closed"),
+        "tab-closed" => {
+            return format!("tab {tab} was closed while the sign-in prompt for {origin} was open; nothing was filled")
+        }
+        _ => "the sign-in prompt closed without an answer".to_string(),
+    };
+    format!(
+        "{what} on {origin}; the values are not shown to you. Do not ask again for these fields: call browser_snapshot \
+         to see where the page is, and submit the form yourself only if it is still waiting."
+    )
+}
+
 /// browser_request_credentials: what happened, never what was typed.
 fn describe_credentials(result: &Value, args: &Value) -> String {
     let origin = result.get("origin").and_then(Value::as_str).unwrap_or("the site");
@@ -1836,6 +1935,10 @@ fn describe_credentials(result: &Value, args: &Value) -> String {
     if let Some(reason) = result.get("failed").and_then(Value::as_str) {
         return format!("error: could not show the sign-in prompt: {reason}");
     }
+    if let Some(moot) = result.get("moot").and_then(Value::as_str) {
+        let tab = args.get("tab_id").and_then(Value::as_i64).unwrap_or(-1);
+        return describe_moot_credentials(moot, origin, tab);
+    }
     let ids = |key: &str| -> Vec<String> {
         result
             .get(key)
@@ -1845,8 +1948,13 @@ fn describe_credentials(result: &Value, args: &Value) -> String {
     };
     let (filled, missing) = (ids("filled"), ids("missing"));
     let tab = args.get("tab_id").and_then(Value::as_i64).unwrap_or(-1);
+    let who = if result.get("fromHost").and_then(Value::as_bool) == Some(true) {
+        "the host app's secret prompt filled"
+    } else {
+        "the user filled"
+    };
     let mut line = format!(
-        "the user filled {} field{} on {origin} in tab {tab} (index {}); the values are not shown to you. Submit the form yourself, for example by clicking its sign-in button.",
+        "{who} {} field{} on {origin} in tab {tab} (index {}); the values are not shown to you. Submit the form yourself, for example by clicking its sign-in button.",
         filled.len(),
         if filled.len() == 1 { "" } else { "s" },
         filled.join(", ")
@@ -2270,6 +2378,47 @@ mod tests {
         assert!(cancelled.contains("cancelled"), "{cancelled}");
         let timed_out = describe("request_credentials", &json!({ "origin": "https://a.example", "timedOut": true }), &args);
         assert!(timed_out.contains("did not answer"), "{timed_out}");
+        // The user typed into the page instead: the prompt closed, don't ask again.
+        let moot = describe("request_credentials", &json!({ "origin": "https://a.example", "moot": "filled-on-page" }), &args);
+        assert!(moot.contains("filled the fields on the page"), "{moot}");
+        assert!(moot.contains("Do not ask again"), "{moot}");
+        let host = describe("request_credentials", &json!({ "origin": "https://a.example", "filled": [2], "missing": [], "fromHost": true }), &args);
+        assert!(host.starts_with("the host app's secret prompt filled 1 field"), "{host}");
+    }
+
+    #[test]
+    fn value_file_reads_only_inside_the_host_secret_folders() {
+        let root = std::env::temp_dir().join(format!("cu-secret-files-{}", std::process::id()));
+        let allowed = root.join("files");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good = allowed.join("code");
+        std::fs::write(&good, "481516\n").unwrap();
+        let stray = outside.join("id_rsa");
+        std::fs::write(&stray, "PRIVATE").unwrap();
+        let dirs = vec![allowed.clone()];
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+        let fields = credential_fields(&json!({ "fields": [{ "index": 3, "value_file": path(&good), "extra": 1 }] }), &dirs).unwrap();
+        assert_eq!(fields, json!([{ "index": 3, "value": "481516" }]), "trailing newline dropped, unknown keys not passed on");
+
+        let refused = credential_fields(&json!({ "fields": [{ "index": 3, "value_file": path(&stray) }] }), &dirs).unwrap_err();
+        assert!(refused.contains("outside the folders"), "{refused}");
+        assert!(!refused.contains("PRIVATE"));
+        // A `..` escape resolves outside too.
+        let dotdot = allowed.join("..").join("elsewhere").join("id_rsa");
+        assert!(credential_fields(&json!({ "fields": [{ "index": 3, "value_file": path(&dotdot) }] }), &dirs).is_err());
+        // No folders configured: no file is read at all.
+        let none = credential_fields(&json!({ "fields": [{ "index": 3, "value_file": path(&good) }] }), &[]).unwrap_err();
+        assert!(none.contains("not available"), "{none}");
+        // All or none.
+        let mixed = credential_fields(&json!({ "fields": [{ "index": 1 }, { "index": 3, "value_file": path(&good) }] }), &dirs).unwrap_err();
+        assert!(mixed.contains("every field or on none"), "{mixed}");
+        // Without value_file the model cannot smuggle a value of its own through.
+        let plain = credential_fields(&json!({ "fields": [{ "index": 1, "kind": "code", "value": "x" }] }), &dirs).unwrap();
+        assert_eq!(plain, json!([{ "index": 1, "kind": "code" }]));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub const DEFAULT_NATIVE_HOST_NAMES: [&str; 2] =
 pub const DEFAULT_EXTENSION_IDS: [&str; 1] = ["kgdolgnijopbghhomnblabjkmjhnoage"];
 pub const DEFAULT_NATIVE_HOST_DESCRIPTION: &str = "Munim Computer Use browser bridge";
 
-const KNOWN_KEYS: [&str; 10] = [
+const KNOWN_KEYS: [&str; 11] = [
     "name",
     "supportDir",
     "bridgeSocket",
@@ -52,6 +52,7 @@ const KNOWN_KEYS: [&str; 10] = [
     "nativeHostNames",
     "extensionIds",
     "nativeHostDescription",
+    "secretFileDirs",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +69,10 @@ pub struct Identity {
     pub native_host_names: Vec<String>,
     pub extension_ids: Vec<String>,
     pub native_host_description: String,
+    /// Folders browser_request_credentials may read a field's value_file from:
+    /// where the host app's own private secret prompt writes answers. Empty by
+    /// default, and then no file is read.
+    pub secret_file_dirs: Vec<PathBuf>,
     /// The profile fields that were actually set, so a native-host wrapper can
     /// hand exactly this identity to the relay Chrome starts.
     overrides: Map<String, Value>,
@@ -86,6 +91,7 @@ impl Default for Identity {
             native_host_names: DEFAULT_NATIVE_HOST_NAMES.iter().map(|s| s.to_string()).collect(),
             extension_ids: DEFAULT_EXTENSION_IDS.iter().map(|s| s.to_string()).collect(),
             native_host_description: DEFAULT_NATIVE_HOST_DESCRIPTION.into(),
+            secret_file_dirs: Vec::new(),
             overrides: Map::new(),
         }
     }
@@ -202,6 +208,14 @@ impl Identity {
                 fields.insert(key.into(), Value::String(value));
             }
         }
+        // A path list, split the platform's way (';' on Windows, ':' elsewhere).
+        if let Some(value) = env("COMPUTER_USE_SECRET_FILE_DIRS").filter(|v| !v.is_empty()) {
+            let dirs: Vec<Value> = std::env::split_paths(&value)
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| Value::String(path.to_string_lossy().into_owned()))
+                .collect();
+            fields.insert("secretFileDirs".into(), Value::Array(dirs));
+        }
         Self::from_fields(fields)
     }
 
@@ -215,6 +229,20 @@ impl Identity {
                 continue;
             }
             match key.as_str() {
+                "secretFileDirs" => {
+                    let Some(items) = value.as_array() else {
+                        return Err("profile key \"secretFileDirs\" must be an array of folder paths".into());
+                    };
+                    let mut dirs = Vec::new();
+                    for item in items {
+                        let path = item.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+                        match path {
+                            Some(path) if path.is_absolute() => dirs.push(path),
+                            _ => return Err("profile key \"secretFileDirs\" must list absolute paths".into()),
+                        }
+                    }
+                    identity.secret_file_dirs = dirs;
+                }
                 "nativeHostNames" | "extensionIds" => {
                     let list = string_list(key, value)?;
                     if key == "nativeHostNames" {
@@ -356,6 +384,7 @@ impl Identity {
             "nativeHostNames": self.native_host_names,
             "extensionIds": self.extension_ids,
             "nativeHostDescription": self.native_host_description,
+            "secretFileDirs": self.secret_file_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         })
     }
 }

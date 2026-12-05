@@ -1358,7 +1358,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "browser_request_credentials",
-            "description": "Ask the user to sign in on the page in one of the agent's tabs without the values passing through you. Chrome shows the user a small window naming the site's real origin, with one field per input you list; what they type goes straight into those inputs and is never returned to you. Use it for passwords, verification codes and any secret instead of browser_type, and never ask the user to paste a secret into the conversation. Take the input indices from browser_snapshot (password inputs show as input[password]), then click the page's sign-in button yourself. Waits until the user answers, cancels, or the time runs out.",
+            "description": "Ask the user to sign in on the page in one of the agent's tabs without the values passing through you. Chrome shows the user a small window naming the site's real origin, with one field per input you list; what they type goes straight into those inputs and is never returned to you. Use it for passwords, verification codes and any secret instead of browser_type, and never ask the user to paste a secret into the conversation. Take the input indices from browser_snapshot (password inputs show as input[password]), then click the page's sign-in button yourself. Waits until the user answers, cancels, or the time runs out; if the user types into the page's own fields instead, or the page moves on, the window closes by itself and the reply says so, so do not ask again for the same fields. If your host app has its own private secret prompt that writes the answer to a file (MT Code's request_secret with delivery file, for example), ask there and pass each file as value_file instead: the server reads it and fills the field with no window in Chrome, and the value still never reaches you.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1386,6 +1386,10 @@ fn all_tool_defs() -> Value {
                                     "type": "string",
                                     "enum": ["username", "email", "password", "code", "text"],
                                     "description": "What the user is asked for; inferred from the input's type when omitted"
+                                },
+                                "value_file": {
+                                    "type": "string",
+                                    "description": "Absolute path of a file holding this field's value, written by the host app's own secret prompt. Read by the server and never shown to you; accepted only inside the folders the host app allows, so a path from anywhere else is refused. Give it on every field or on none."
                                 }
                             },
                             "required": ["index"]
