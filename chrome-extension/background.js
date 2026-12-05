@@ -4706,11 +4706,22 @@ function finishPrompt(id, answer) {
   if (!entry) return;
   prompts.delete(id);
   clearTimeout(entry.timer);
+  clearInterval(entry.watcher);
   if (entry.windowId !== null) chrome.windows?.remove(entry.windowId).catch(() => {});
   entry.resolve(answer);
 }
 
-async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS, clientId = undefined) {
+/** How often an open prompt checks whether the page has made it moot. */
+const PROMPT_WATCH_MS = 1000;
+
+/**
+ * Show a prompt and wait for the user. `watch`, when given, runs about once a
+ * second while the prompt is open; an answer it returns closes the window and
+ * settles the prompt, so a prompt the user has made moot some other way (they
+ * typed into the page itself, or the page moved on) does not hang on screen
+ * and hold the task until it times out.
+ */
+async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS, clientId = undefined, watch = undefined) {
   const id = String(nextPromptId++);
   // While the user has the prompt, the task's queue is held on purpose; mark
   // the running command so a call queued behind it can say so (#103).
@@ -4721,6 +4732,21 @@ async function askUser(spec, timeoutMs = PROMPT_TIMEOUT_MS, clientId = undefined
   });
   const entry = prompts.get(id);
   entry.timer = setTimeout(() => finishPrompt(id, { timedOut: true }), timeoutMs);
+  if (typeof watch === "function") {
+    let busy = false;
+    entry.watcher = setInterval(async () => {
+      if (busy || !prompts.has(id)) return;
+      busy = true;
+      try {
+        const settled = await watch();
+        if (settled) finishPrompt(id, settled);
+      } catch {
+        // A failed check is not an answer; the next tick tries again.
+      } finally {
+        busy = false;
+      }
+    }, PROMPT_WATCH_MS);
+  }
   try {
     // A first guess; the page grows its window to fit once it has rendered.
     const height = spec.kind === "credentials" ? 330 + 64 * (spec.fields?.length ?? 1) : 300;
@@ -4815,6 +4841,73 @@ function fillFieldsInPage(entries, dom) {
   return { filled, missing };
 }
 
+/**
+ * A fingerprint of each snapshot element's current value, inside the page:
+ * "" for empty, otherwise its length and a hash, so the worker can tell that a
+ * field changed without the value itself ever leaving the page. null when the
+ * element is gone.
+ */
+function fieldMarksInPage(indices, dom) {
+  return indices.map((index) => {
+    const el = dom.byIndex(index);
+    if (!el || !el.isConnected) return null;
+    const value = el.tagName === "INPUT" || el.tagName === "TEXTAREA" ? el.value : el.textContent ?? "";
+    if (!value) return "";
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 0x01000193) >>> 0;
+    return `${value.length}:${hash.toString(36)}`;
+  });
+}
+
+async function fieldMarks(tabId, indices) {
+  const res = await send(tabId, "Runtime.evaluate", {
+    expression: `(${fieldMarksInPage.toString()})(${JSON.stringify(indices)}, (${pageDomInPage.toString()})())`,
+    returnByValue: true,
+  });
+  if (res?.exceptionDetails || !Array.isArray(res?.result?.value)) throw new Error("could not read the fields");
+  return res.result.value;
+}
+
+const withoutHash = (url) => String(url || "").split("#")[0];
+
+/**
+ * Whether an open sign-in prompt has become moot without the user answering
+ * it: they typed into the page's own fields instead (or a password manager
+ * did), the page moved on (signed in, or went somewhere else), or the tab is
+ * gone. Each field must hold a value and at least one must differ from when
+ * the prompt opened, so a field the site prefilled does not count as the
+ * user's answer.
+ */
+function credentialWatch(tabId, indices, baseline, startUrl) {
+  return async () => {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      return { moot: "tab-closed" };
+    }
+    if (withoutHash(tab.url) !== withoutHash(startUrl)) return { moot: "navigated" };
+    const marks = await fieldMarks(tabId, indices);
+    if (marks.every((mark) => mark === null)) return { moot: "fields-gone" };
+    const filled = marks.every((mark) => typeof mark === "string" && mark !== "");
+    if (filled && marks.some((mark, i) => mark !== baseline[i])) return { moot: "filled-on-page" };
+    return null;
+  };
+}
+
+/** Fill sign-in fields with values the model never sees, and report which landed. */
+async function fillCredentialFields(tabId, origin, entries) {
+  const res = await send(tabId, "Runtime.evaluate", {
+    expression: `(${fillFieldsInPage.toString()})(${JSON.stringify(entries)}, (${pageDomInPage.toString()})())`,
+    returnByValue: true,
+    userGesture: true,
+  });
+  if (res?.exceptionDetails) throw new Error("could not fill the fields");
+  await markTab(tabId);
+  const outcome = res.result.value || { filled: [], missing: [] };
+  return { origin, filled: outcome.filled, missing: outcome.missing };
+}
+
 const CREDENTIAL_KINDS = ["username", "email", "password", "code", "text"];
 const CREDENTIAL_TIMEOUT_MS = 180000;
 const CREDENTIAL_MAX_TIMEOUT_MS = 600000;
@@ -4864,11 +4957,31 @@ async function requestCredentials(clientId, p) {
       return { index: field.index, kind, label: page.label, pageType: page.type };
     }),
   };
+  // The host app already asked the user in its own private prompt (MT Code's
+  // in-thread secret card, say) and the server read the answers from the files
+  // it wrote. Asking again in Chrome would show the user a second prompt.
+  const given = fields.filter((field) => typeof field.value === "string");
+  if (given.length) {
+    if (given.length !== fields.length) {
+      throw new Error("give value_file on every field or on none; the rest would need Chrome's prompt as well");
+    }
+    const entries = fields.map((field) => ({ index: field.index, value: field.value }));
+    return { ...(await fillCredentialFields(p.tabId, spec.origin, entries)), fromHost: true };
+  }
   const timeout = Math.min(
     Math.max(Number.isFinite(p.timeoutMs) ? p.timeoutMs : CREDENTIAL_TIMEOUT_MS, 10000),
     CREDENTIAL_MAX_TIMEOUT_MS,
   );
-  const answer = await askUser(spec, timeout, clientId);
+  // If the user types into the page instead of the prompt, or the page moves
+  // on, the prompt closes itself rather than waiting out the timeout.
+  let watch;
+  try {
+    watch = credentialWatch(p.tabId, indices, await fieldMarks(p.tabId, indices), url);
+  } catch {
+    watch = undefined;
+  }
+  const answer = await askUser(spec, timeout, clientId, watch);
+  if (typeof answer.moot === "string") return { origin: spec.origin, moot: answer.moot };
   if (answer.approved !== true) {
     return {
       origin: spec.origin,
@@ -4885,15 +4998,7 @@ async function requestCredentials(clientId, p) {
   const entries = spec.fields
     .filter((field) => typeof answer.values[field.index] === "string")
     .map((field) => ({ index: field.index, value: answer.values[field.index] }));
-  const res = await send(p.tabId, "Runtime.evaluate", {
-    expression: `(${fillFieldsInPage.toString()})(${JSON.stringify(entries)}, (${pageDomInPage.toString()})())`,
-    returnByValue: true,
-    userGesture: true,
-  });
-  if (res?.exceptionDetails) throw new Error("could not fill the fields");
-  await markTab(p.tabId);
-  const outcome = res.result.value || { filled: [], missing: [] };
-  return { origin: spec.origin, filled: outcome.filled, missing: outcome.missing };
+  return fillCredentialFields(p.tabId, spec.origin, entries);
 }
 
 // ── dispatch ────────────────────────────────────────────────────────────────

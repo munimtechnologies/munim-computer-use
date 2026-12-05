@@ -3946,9 +3946,11 @@ func describeCredentials(_ payload: [String: Any], tabId: Int) -> String {
         return "the user cancelled the sign-in prompt for \(origin); nothing was filled"
     }
     if let reason = payload["failed"] as? String { return "error: could not show the sign-in prompt: \(reason)" }
+    if let moot = payload["moot"] as? String { return describeMootCredentials(moot, origin: origin, tabId: tabId) }
     let filled = (payload["filled"] as? [Int] ?? []).map(String.init)
     let missing = (payload["missing"] as? [Int] ?? []).map(String.init)
-    var line = "the user filled \(filled.count) field\(filled.count == 1 ? "" : "s") on \(origin) in tab \(tabId) "
+    let who = payload["fromHost"] as? Bool == true ? "the host app's secret prompt filled" : "the user filled"
+    var line = "\(who) \(filled.count) field\(filled.count == 1 ? "" : "s") on \(origin) in tab \(tabId) "
         + "(index \(filled.joined(separator: ", "))); the values are not shown to you. "
         + "Submit the form yourself, for example by clicking its sign-in button."
     if !missing.isEmpty {
@@ -3957,10 +3959,81 @@ func describeCredentials(_ payload: [String: Any], tabId: Int) -> String {
     return line
 }
 
+/// The prompt closed without an answer because the page made it moot.
+func describeMootCredentials(_ moot: String, origin: String, tabId: Int) -> String {
+    let what: String
+    switch moot {
+    case "filled-on-page":
+        what = "the user filled the fields on the page in tab \(tabId) themselves (or a password manager did), so the prompt closed"
+    case "navigated":
+        what = "the page in tab \(tabId) moved on while the prompt was open (the user may have signed in themselves), so the prompt closed"
+    case "fields-gone":
+        what = "the fields left the page in tab \(tabId) while the prompt was open, so the prompt closed"
+    case "tab-closed":
+        return "tab \(tabId) was closed while the sign-in prompt for \(origin) was open; nothing was filled"
+    default:
+        what = "the sign-in prompt closed without an answer"
+    }
+    return "\(what) on \(origin); the values are not shown to you. Do not ask again for these fields: "
+        + "call browser_snapshot to see where the page is, and submit the form yourself only if it is still waiting."
+}
+
+/// Largest value_file read: a secret, not a document.
+let secretFileMaxBytes = 8192
+
+/// Read a field's value_file, only from inside the identity's secretFileDirs.
+/// Errors name the path, never anything read from it.
+func readSecretFile(_ path: String, allowed: [String]) -> Result<String, String> {
+    guard !allowed.isEmpty else {
+        return .failure("value_file is not available: the host app did not give this server a folder of secret files (secretFileDirs). Omit value_file to ask the user in Chrome's prompt")
+    }
+    guard path.hasPrefix("/") else { return .failure("value_file must be an absolute path: \(path)") }
+    let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    let inside = allowed.contains { dir in
+        let root = URL(fileURLWithPath: dir).resolvingSymlinksInPath().standardizedFileURL.path
+        return resolved.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+    guard inside else {
+        return .failure("value_file \(path) is outside the folders the host app allows for secrets; only files its own secret prompt wrote can be used")
+    }
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved),
+          attributes[.type] as? FileAttributeType == .typeRegular
+    else { return .failure("value_file \(path) does not exist or is not a regular file (it may have expired)") }
+    if let size = attributes[.size] as? Int, size > secretFileMaxBytes {
+        return .failure("value_file \(path) is larger than \(secretFileMaxBytes) bytes; it is not a secret value")
+    }
+    guard let data = FileManager.default.contents(atPath: resolved), let text = String(data: data, encoding: .utf8) else {
+        return .failure("value_file \(path) could not be read as text")
+    }
+    var value = text
+    if value.hasSuffix("\r\n") { value.removeLast(2) } else if value.hasSuffix("\n") { value.removeLast() }
+    return .success(value)
+}
+
 func toolBrowserRequestCredentials(_ args: [String: Any]) -> String {
     guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
-    guard let fields = args["fields"] as? [[String: Any]] else {
+    guard let given = args["fields"] as? [[String: Any]] else {
         return "error: missing required argument 'fields' — list the inputs by browser_snapshot index"
+    }
+    // Rebuilt rather than passed through, so only a value read here from an
+    // allowed secret file ever reaches the extension as a field's value.
+    let withFile = given.filter { $0["value_file"] != nil }.count
+    if withFile != 0 && withFile != given.count {
+        return "error: give value_file on every field or on none; the rest would need Chrome's prompt as well"
+    }
+    var fields: [[String: Any]] = []
+    for field in given {
+        var out: [String: Any] = [:]
+        if let index = field["index"] { out["index"] = index }
+        if let kind = field["kind"] { out["kind"] = kind }
+        if let file = field["value_file"] {
+            guard let path = file as? String else { return "error: value_file must be a string path" }
+            switch readSecretFile(path, allowed: Identity.current.secretFileDirs) {
+            case .success(let value): out["value"] = value
+            case .failure(let message): return "error: \(message)"
+            }
+        }
+        fields.append(out)
     }
     var params: [String: Any] = ["tabId": tabId, "fields": fields]
     if let reason = args["reason"] as? String { params["reason"] = reason }
@@ -5687,7 +5760,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "browser_request_credentials",
-        "description": "Ask the user to sign in on the page in one of the agent's tabs without the values passing through you. Chrome shows the user a small window naming the site's real origin, with one field per input you list; what they type goes straight into those inputs and is never returned to you. Use it for passwords, verification codes and any secret instead of browser_type, and never ask the user to paste a secret into the conversation. Take the input indices from browser_snapshot (password inputs show as input[password]), then click the page's sign-in button yourself. Waits until the user answers, cancels, or the time runs out.",
+        "description": "Ask the user to sign in on the page in one of the agent's tabs without the values passing through you. Chrome shows the user a small window naming the site's real origin, with one field per input you list; what they type goes straight into those inputs and is never returned to you. Use it for passwords, verification codes and any secret instead of browser_type, and never ask the user to paste a secret into the conversation. Take the input indices from browser_snapshot (password inputs show as input[password]), then click the page's sign-in button yourself. Waits until the user answers, cancels, or the time runs out; if the user types into the page's own fields instead, or the page moves on, the window closes by itself and the reply says so, so do not ask again for the same fields. If your host app has its own private secret prompt that writes the answer to a file (MT Code's request_secret with delivery file, for example), ask there and pass each file as value_file instead: the server reads it and fills the field with no window in Chrome, and the value still never reaches you.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -5715,6 +5788,10 @@ let toolDefs: [[String: Any]] = [
                                 "type": "string",
                                 "enum": ["username", "email", "password", "code", "text"],
                                 "description": "What the user is asked for; inferred from the input's type when omitted",
+                            ],
+                            "value_file": [
+                                "type": "string",
+                                "description": "Absolute path of a file holding this field's value, written by the host app's own secret prompt. Read by the server and never shown to you; accepted only inside the folders the host app allows, so a path from anywhere else is refused. Give it on every field or on none.",
                             ],
                         ],
                         "required": ["index"],

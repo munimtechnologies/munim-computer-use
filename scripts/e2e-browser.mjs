@@ -693,6 +693,21 @@ check("closing the sign-in window reports a cancel and fills nothing", async () 
   assert.match(result.text, /cancelled/);
 });
 
+check("typing into the page itself closes the sign-in window and says not to ask again", async () => {
+  await evaluateIn((url) => url.startsWith(`${base}/login`), "(email.value = '', true)");
+  const snapshot = await ok("browser_snapshot", { tab_id: tab });
+  const email = Number(/\[(\d+)\] input\[email\]/.exec(snapshot)[1]);
+  const pending = tool("browser_request_credentials", { tab_id: tab, fields: [{ index: email }] });
+  await evaluateInLive(isPrompt, "document.querySelector('input') ? true : null");
+  // The person ignores the window and types into the site.
+  await evaluateIn((url) => url.startsWith(`${base}/login`), "(email.value = 'typed@example.com', email.dispatchEvent(new Event('input', { bubbles: true })), true)");
+  const result = await pending;
+  assert.equal(result.isError, false, result.text);
+  assert.match(result.text, /filled the fields on the page/);
+  assert.match(result.text, /Do not ask again/);
+  assert.ok(!result.text.includes("typed@example.com"));
+});
+
 check("a blocked site is refused", async () => {
   fs.writeFileSync(policyPath, JSON.stringify({ sites: { localhost: "block" } }));
   const result = await tool("browser_navigate", { tab_id: tab, url: `${otherBase}/article` });

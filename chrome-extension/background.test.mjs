@@ -1230,6 +1230,105 @@ test("a call behind an open credential prompt fails fast and says the user has t
   pageEval = () => ({ result: { value: {} } });
 });
 
+// The user typed the code into the page itself instead of the prompt: the
+// prompt closes on its own and the call returns, instead of hanging on screen
+// and holding the task until it times out.
+test("a sign-in prompt closes itself when the user fills the page's own field", async () => {
+  let marks = [""];
+  pageEval = (method, params) => {
+    const expression = params.expression ?? "";
+    if (expression.includes("describeFieldsInPage")) {
+      return { result: { value: [{ index: 2, found: true, editable: true, type: "text", label: "Code" }] } };
+    }
+    if (expression.includes("fieldMarksInPage")) return { result: { value: marks } };
+    if (expression.includes("fillFieldsInPage")) throw new Error("nothing may be filled");
+    return { result: { value: {} } };
+  };
+  const before = openedWindows.length;
+  const closedBefore = closedWindows.length;
+  const result = await callAndWait("request_credentials", { tabId: pageTab, fields: [{ index: 2, kind: "code" }] }, async () => {
+    await nextPrompt(before + 1);
+    await new Promise((resume) => setTimeout(resume, 1200));
+    assert.equal(closedWindows.length, closedBefore, "an untouched field keeps the prompt open");
+    marks = ["6:abc"];
+  });
+  assert.equal(result.moot, "filled-on-page");
+  assert.equal(result.filled, undefined);
+  assert.ok(closedWindows.includes(openedWindows[before].id), "the prompt window was closed");
+  // The task takes calls again at once.
+  assert.ok(Array.isArray((await callAndWait("list_tabs", {})).tabs));
+  pageEval = () => ({ result: { value: {} } });
+});
+
+test("a sign-in prompt closes itself when the page moves on, but not for a prefilled field", async () => {
+  // Email prefilled by the site, password empty: neither alone answers it.
+  pageEval = (method, params) => {
+    const expression = params.expression ?? "";
+    if (expression.includes("describeFieldsInPage")) {
+      return { result: { value: [
+        { index: 1, found: true, editable: true, type: "email", label: "Email" },
+        { index: 2, found: true, editable: true, type: "password", label: "Password" },
+      ] } };
+    }
+    if (expression.includes("fieldMarksInPage")) return { result: { value: ["9:x", ""] } };
+    return { result: { value: {} } };
+  };
+  const tab = await chrome.tabs.get(pageTab);
+  const startUrl = tab.url;
+  const before = openedWindows.length;
+  const result = await callAndWait("request_credentials", { tabId: pageTab, fields: [{ index: 1 }, { index: 2 }] }, async () => {
+    await nextPrompt(before + 1);
+    await new Promise((resume) => setTimeout(resume, 1200));
+    assert.ok(!closedWindows.includes(openedWindows[before].id), "a prefilled field is not the user's answer");
+    tab.url = startUrl + "#step"; // a hash change is not leaving the page
+    await new Promise((resume) => setTimeout(resume, 1100));
+    assert.ok(!closedWindows.includes(openedWindows[before].id));
+    tab.url = "https://shop.example/account";
+  });
+  tab.url = startUrl;
+  assert.equal(result.moot, "navigated");
+  pageEval = () => ({ result: { value: {} } });
+});
+
+// Hosts with their own private secret prompt (MT Code's in-thread card) pass
+// the answers the server read from their files: no second prompt in Chrome.
+test("credentials the host already collected fill the page without a prompt", async () => {
+  const secret = "481516";
+  let filledExpression = "";
+  pageEval = (method, params) => {
+    const expression = params.expression ?? "";
+    if (expression.includes("describeFieldsInPage")) {
+      return { result: { value: [{ index: 2, found: true, editable: true, type: "text", label: "Code" }] } };
+    }
+    if (expression.includes("fillFieldsInPage")) {
+      filledExpression = expression;
+      return { result: { value: { filled: [2], missing: [] } } };
+    }
+    return { result: { value: {} } };
+  };
+  const before = openedWindows.length;
+  const result = await callAndWait("request_credentials", { tabId: pageTab, fields: [{ index: 2, value: secret }] });
+  assert.equal(openedWindows.length, before, "no prompt window");
+  assert.equal(result.fromHost, true);
+  assert.deepEqual([...result.filled], [2]);
+  assert.ok(filledExpression.includes(secret));
+  assert.ok(!JSON.stringify(result).includes(secret), "the value did not come back");
+  pageEval = () => ({ result: { value: {} } });
+});
+
+test("credentials refuse host values on only some fields", async () => {
+  pageEval = (method, params) =>
+    (params.expression ?? "").includes("describeFieldsInPage")
+      ? { result: { value: [
+          { index: 1, found: true, editable: true, type: "email", label: "" },
+          { index: 2, found: true, editable: true, type: "password", label: "" },
+        ] } }
+      : { result: { value: {} } };
+  const error = await refuses("request_credentials", { tabId: pageTab, fields: [{ index: 1, value: "a@b" }, { index: 2 }] });
+  assert.match(error, /every field or on none/);
+  pageEval = () => ({ result: { value: {} } });
+});
+
 test("credentials refuse an index that is not a text field", async () => {
   pageEval = (method, params) =>
     (params.expression ?? "").includes("describeFieldsInPage")

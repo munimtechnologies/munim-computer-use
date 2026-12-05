@@ -12,11 +12,15 @@ import Foundation
 //   with any of the keys below, inline or as a file path.
 //   COMPUTER_USE_SUPPORT_DIR, COMPUTER_USE_BRIDGE_SOCKET, COMPUTER_USE_ENV_PREFIX,
 //   COMPUTER_USE_AGENT_CURSOR_NAME, COMPUTER_USE_AGENT_CURSOR_BUNDLE_ID,
-//   COMPUTER_USE_HISTORY_DIR: per-field overrides, which win over the profile.
+//   COMPUTER_USE_HISTORY_DIR, COMPUTER_USE_SECRET_FILE_DIRS (':'-separated):
+//   per-field overrides, which win over the profile.
 //
 // Profile keys: name, supportDir, bridgeSocket, envPrefix, agentCursorName,
 // agentCursorBundleId, historyDir, nativeHostNames, extensionIds,
-// nativeHostDescription. `name` alone moves every default path under that name.
+// nativeHostDescription, secretFileDirs. `name` alone moves every default path
+// under that name. `secretFileDirs` lists the folders where the host app's own
+// private secret prompt writes answers; browser_request_credentials reads a
+// field's value_file only from inside them, and with none it reads no files.
 //
 // The Rust server (windows-linux/src/identity.rs) reads the same keys.
 
@@ -42,7 +46,7 @@ struct Identity {
     static let knownKeys: Set<String> = [
         "name", "supportDir", "bridgeSocket", "envPrefix", "agentCursorName",
         "agentCursorBundleId", "historyDir", "nativeHostNames", "extensionIds",
-        "nativeHostDescription",
+        "nativeHostDescription", "secretFileDirs",
     ]
 
     var name: String?
@@ -55,6 +59,8 @@ struct Identity {
     var nativeHostNames = Identity.defaultNativeHostNames
     var extensionIds = Identity.defaultExtensionIds
     var nativeHostDescription = Identity.defaultNativeHostDescription
+    /// Folders browser_request_credentials may read value_file from; none by default.
+    var secretFileDirs: [String] = []
     /// The fields actually set, so a native-host wrapper can replay them.
     var overrides: [String: Any] = [:]
 
@@ -131,6 +137,9 @@ struct Identity {
         for (key, variable) in overrides {
             if let value = env[variable], !value.isEmpty { fields[key] = value }
         }
+        if let value = env["COMPUTER_USE_SECRET_FILE_DIRS"], !value.isEmpty {
+            fields["secretFileDirs"] = value.split(separator: ":").map(String.init).filter { !$0.isEmpty }
+        }
         return try Identity(fields: fields)
     }
 
@@ -144,6 +153,14 @@ struct Identity {
                 continue
             }
             switch key {
+            case "secretFileDirs":
+                guard let list = value as? [String], !list.contains(where: \.isEmpty) else {
+                    throw IdentityError("profile key \"secretFileDirs\" must be an array of folder paths")
+                }
+                guard list.allSatisfy({ $0.hasPrefix("/") }) else {
+                    throw IdentityError("profile key \"secretFileDirs\" must list absolute paths")
+                }
+                secretFileDirs = list
             case "nativeHostNames", "extensionIds":
                 guard let list = value as? [String], !list.isEmpty, !list.contains(where: \.isEmpty) else {
                     throw IdentityError("profile key \"\(key)\" must be a non-empty array of strings")
@@ -274,6 +291,7 @@ struct Identity {
         out["name"] = name ?? NSNull()
         out["envPrefix"] = envPrefix ?? NSNull()
         out["historyDir"] = historyDir ?? NSNull()
+        out["secretFileDirs"] = secretFileDirs
         return out
     }
 }
