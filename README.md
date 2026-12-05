@@ -497,6 +497,9 @@ node scripts/snapshot-dom.test.mjs --chrome <Chrome for Testing binary>
 node scripts/e2e-browser.mjs --server <munim-computer-use binary> --chrome <Chrome for Testing binary>
 ```
 
+The prompt suite optionally accepts `--language-model <model.tflite>` to check
+Chrome's actual classifier. See the [Italian detection investigation](docs/troubleshooting/prompt-language-detection.md).
+
 ### Chrome extension (optional)
 
 1. `chrome://extensions` → Developer mode → **Load unpacked** → select `chrome-extension/`.

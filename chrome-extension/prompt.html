@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Computer Use</title>
+<title>Loading request details</title>
 <meta name="color-scheme" content="light dark">
 <style>
   :root { --fg: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --bg: #fff; --field: #f5f5f7; --accent: #0a66ff; --warn: #b3261e; }
@@ -29,18 +29,21 @@
 </style>
 </head>
 <body>
-  <h1 id="title">Computer Use</h1>
-  <div class="origin"><span aria-hidden="true" id="lock">🔒</span><span><span id="host"></span><small id="origin"></small></span></div>
-  <p class="warn" id="insecure" hidden>This page is not using HTTPS. Anything you type here can be read on the network.</p>
-  <p class="reason" id="reason-line" hidden>The agent says: <q id="reason"></q></p>
-  <form id="form">
-    <div id="fields"></div>
-    <p class="note" id="note"></p>
-    <div class="buttons">
-      <button type="button" id="cancel">Cancel</button>
-      <button type="submit" class="primary" id="ok">Continue</button>
-    </div>
-  </form>
+  <h1 id="title">Loading request details</h1>
+  <p class="note" id="status" role="status">Please wait while Computer Use loads the request details.</p>
+  <main id="request" hidden>
+    <div class="origin"><span aria-hidden="true" id="lock">🔒</span><span><span id="host"></span><small id="origin"></small></span></div>
+    <p class="warn" id="insecure" hidden>This page is not using HTTPS. Anything you type here can be read on the network.</p>
+    <p class="reason" id="reason-line" hidden>The agent says: <q id="reason"></q></p>
+    <form id="form">
+      <div id="fields"></div>
+      <p class="note" id="note"></p>
+      <div class="buttons">
+        <button type="button" id="cancel">Cancel</button>
+        <button type="submit" class="primary" id="ok">Continue</button>
+      </div>
+    </form>
+  </main>
   <script src="prompt.js"></script>
 </body>
 </html>

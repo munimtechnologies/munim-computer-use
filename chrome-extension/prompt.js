@@ -13,6 +13,10 @@ function answer(approved, values) {
   chrome.runtime.sendMessage({ type: "cu-prompt-answer", id, approved, values }).finally(() => window.close());
 }
 
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") answer(false);
+});
+
 const INPUT_TYPES = { password: "password", email: "email", code: "text", username: "text", text: "text" };
 const AUTOCOMPLETE = { password: "current-password", email: "email", code: "one-time-code", username: "username", text: "off" };
 const KIND_LABEL = { password: "Password", email: "Email", code: "Verification code", username: "Username", text: "Text" };
@@ -28,8 +32,8 @@ async function fitWindow() {
 
 chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
   if (!spec) {
-    $("title").textContent = "This request has expired.";
-    $("form").hidden = true;
+    document.title = $("title").textContent = "This request has expired.";
+    $("status").textContent = "Ask the agent to try again.";
     return;
   }
   let host = spec.origin;
@@ -63,7 +67,6 @@ chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
       label.textContent = field.label || KIND_LABEL[field.kind];
       $("fields").append(label, input);
     }
-    $("fields").querySelector("input")?.focus();
   } else {
     const action = spec.action || "use";
     document.title = `Allow ${host}?`;
@@ -72,10 +75,7 @@ chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
     $("note").textContent = "Your Computer Use policy asks before the agent uses this site. Allowing it lasts until this agent task ends.";
     $("ok").textContent = "Allow";
     $("cancel").textContent = "Don't allow";
-    $("ok").focus();
   }
-
-  void fitWindow();
 
   $("form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -85,7 +85,13 @@ chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
     answer(true, values);
   });
   $("cancel").addEventListener("click", () => answer(false));
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") answer(false);
-  });
+  // Keep a complete English loading message in the initial HTML: Chrome can
+  // detect the language before this asynchronous worker reply arrives.
+  $("status").hidden = true;
+  $("request").hidden = false;
+  ($("fields").querySelector("input") || $("ok")).focus();
+  void fitWindow();
+}).catch(() => {
+  document.title = $("title").textContent = "This request could not be loaded.";
+  $("status").textContent = "Ask the agent to try again.";
 });

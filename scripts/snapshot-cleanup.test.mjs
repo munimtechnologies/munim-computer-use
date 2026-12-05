@@ -31,6 +31,7 @@ for (const platform of ["linux", "darwin"]) {
     chrome.kill = () => { exit(); return true; }; // Parent-only kill leaves writer.
     const context = {
       chromePath: "fixture-only-chrome", profile: "fixture-only-profile",
+      languageModel: undefined,
       socket: { close() {} },
       spawn(_executable, _args, options) { launchOptions = options; return chrome; },
       process: {
