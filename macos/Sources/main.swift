@@ -6001,7 +6001,7 @@ func advertisedToolDefs() -> [[String: Any]] {
 
 // MARK: - Server identity
 
-let serverVersion = "0.17.0"
+let serverVersion = "0.17.1"
 /// Who this server is, as `initialize` and every modern result say it.
 let serverInfo: [String: Any] = [
     "name": "mt-desktop",
