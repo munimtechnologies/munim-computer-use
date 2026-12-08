@@ -234,11 +234,10 @@ pub struct Server {
 pub fn running_servers() -> Vec<Server> {
     let me = std::process::id();
     let all = processes();
-    let name_of = |pid: u32| all.iter().find(|process| process.pid == pid).map(|process| process.name.as_str());
     let mut servers: Vec<Server> = all
         .iter()
         .filter(|process| process.pid != me && is_server_image(&process.name))
-        .filter(|process| !name_of(process.parent).is_some_and(is_browser_image))
+        .filter(|process| !started_by_browser(&all, process))
         .map(|process| Server {
             pid: process.pid,
             exe: process_exe(process.pid).map_or_else(|| process.name.clone(), |path| path.to_string_lossy().into_owned()),
@@ -246,6 +245,22 @@ pub fn running_servers() -> Vec<Server> {
         .collect();
     servers.sort_by_key(|server| server.pid);
     servers
+}
+
+/// Whether a browser started `process`: a relay Chrome runs for its extension,
+/// not an MCP server. On Windows Chrome runs the host through
+/// `cmd.exe /d /s /c "native-host.cmd …"`, so the relay's parent is cmd and
+/// its grandparent the browser; counting those as servers listed every relay
+/// as a possible bridge owner (#116).
+fn started_by_browser(all: &[Process], process: &Process) -> bool {
+    let find = |pid: u32| all.iter().find(|candidate| candidate.pid == pid);
+    let Some(parent) = find(process.parent) else { return false };
+    if is_browser_image(&parent.name) {
+        return true;
+    }
+    parent.name.eq_ignore_ascii_case("cmd.exe")
+        && parent.parent != parent.pid
+        && find(parent.parent).is_some_and(|grandparent| is_browser_image(&grandparent.name))
 }
 
 fn is_server_image(name: &str) -> bool {
@@ -482,6 +497,29 @@ fn user_data_dirs() -> Vec<(&'static str, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #116: on Windows Chrome runs its relay through cmd.exe, and the relays
+    // were listed as servers that might own the bridge.
+    #[test]
+    fn relays_chrome_starts_are_not_servers_even_through_cmd() {
+        let process = |pid: u32, parent: u32, name: &str| Process { pid, parent, name: name.into() };
+        let all = vec![
+            process(1, 0, "chrome.exe"),
+            process(2, 1, "munim-computer-use.exe"),
+            process(3, 1, "cmd.exe"),
+            process(4, 3, "munim-computer-use.exe"),
+            process(5, 0, "claude.exe"),
+            process(6, 5, "munim-computer-use.exe"),
+            process(7, 5, "cmd.exe"),
+            process(8, 7, "munim-computer-use.exe"),
+            // A cmd.exe whose recorded parent is itself (a reused pid).
+            process(9, 9, "cmd.exe"),
+            process(10, 9, "munim-computer-use.exe"),
+        ];
+        let browser_started: Vec<u32> =
+            all.iter().filter(|p| started_by_browser(&all, p)).map(|p| p.pid).collect();
+        assert_eq!(browser_started, vec![2, 3, 4]);
+    }
 
     #[test]
     fn an_owner_record_round_trips_and_reads_at_a_glance() {

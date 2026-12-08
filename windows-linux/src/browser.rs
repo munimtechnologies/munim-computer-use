@@ -222,6 +222,14 @@ struct Hub {
     /// When this server started its owner election; never for a hub that
     /// runs none (tests), which has no link to wait for.
     started: Mutex<Option<Instant>>,
+    /// Peer: the owner it reaches Chrome through, when its record said.
+    owner_pid: Mutex<Option<u32>>,
+    /// Peer: when its owner exited, and which pid that was, until this server
+    /// joins the next owner or takes the bridge itself (#116).
+    owner_left: Mutex<Option<(Instant, Option<u32>)>>,
+    /// Counts the links to Chrome this server has had, so a call can wait for
+    /// a new one rather than the one that just failed it.
+    links: AtomicU64,
 }
 
 impl Hub {
@@ -237,7 +245,20 @@ impl Hub {
             peer_endpoint: AtomicBool::new(false),
             join_error: Mutex::new(None),
             started: Mutex::new(None),
+            owner_pid: Mutex::new(None),
+            owner_left: Mutex::new(None),
+            links: AtomicU64::new(0),
         })
+    }
+
+    /// Peer: the owner it reached Chrome through exited this long ago (and
+    /// which pid that was), and this server has neither joined the next owner
+    /// nor taken the bridge yet. Survivors re-elect within a second and Chrome
+    /// reconnects within seconds more, so nothing is wrong in this window.
+    fn handing_over(&self) -> Option<(Duration, Option<u32>)> {
+        let (at, pid) = (*lock(&self.owner_left))?;
+        let since = at.elapsed();
+        (since < STARTUP_GRACE && !self.connected()).then_some((since, pid))
     }
 
     /// Owner: how long ago it took the bridge, while Chrome has not connected
@@ -251,11 +272,13 @@ impl Hub {
     /// A call that finds no link while this server is starting up waits a
     /// little for one, so the first call after a restart does not fail on a
     /// connection that is a few seconds away.
+    /// The same holds right after the owner exits: a call made while the
+    /// bridge changes hands waits for the next owner instead of failing (#116).
     fn await_startup(&self) {
         let fresh = if self.owns_bridge() {
             self.starting_up().is_some()
         } else {
-            lock(&self.started).is_some_and(|at| at.elapsed() < STARTUP_GRACE)
+            lock(&self.started).is_some_and(|at| at.elapsed() < STARTUP_GRACE) || self.handing_over().is_some()
         };
         if fresh {
             wait_until(STARTUP_WAIT, || self.connected());
@@ -267,14 +290,64 @@ impl Hub {
             || self.extension.lock().is_ok_and(|guard| guard.is_some())
     }
 
+    fn has_rpc(&self) -> bool {
+        self.rpc.lock().is_ok_and(|guard| guard.is_some())
+    }
+
+    /// A new link to Chrome is up: this peer joined an owner, or Chrome's
+    /// native host connected to this owner.
+    fn link_up(&self) {
+        self.links.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn call(&self, command: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
-        if self.rpc.lock().is_ok_and(|guard| guard.is_some()) {
-            // The owner applies its own timeout first; wait a little longer so
-            // its error, which says what actually went wrong, reaches us.
-            return self.send(&self.rpc, &self.rpc_pending, command, params, timeout + Duration::from_secs(5),
-                Some(timeout), Link::OwnerGone);
+        if !self.has_rpc() {
+            return self.direct_call(command, params, timeout);
+        }
+        let link = self.links.load(Ordering::Relaxed);
+        match self.call_owner(command, params.clone(), timeout) {
+            // The owner never got the request: it had exited, or its end was
+            // closing. Nothing ran, so send it on to the next owner (#116).
+            Err(_undelivered) => {
+                self.await_new_link(link);
+                self.call_after_handover(command, params, timeout)
+            }
+            // The owner took the request and exited before answering, so it
+            // may have reached Chrome. A call that only looks is sent again
+            // once the bridge is back; anything else is reported, but only
+            // after the bridge is back, so the check it asks for works (#116).
+            Ok(Err(CallError::Link(Link::OwnerGone))) => {
+                self.await_new_link(link);
+                if safe_to_repeat(command) && self.connected() {
+                    return self.call_after_handover(command, params, timeout);
+                }
+                Err(CallError::Link(Link::OwnerGone))
+            }
+            Ok(outcome) => outcome,
+        }
+    }
+
+    /// Peer: one request to the owner, or the link error if it was never sent.
+    fn call_owner(&self, command: &str, params: Value, timeout: Duration) -> Result<Result<Value, CallError>, Link> {
+        // The owner applies its own timeout first; wait a little longer so
+        // its error, which says what actually went wrong, reaches us.
+        self.try_send(&self.rpc, &self.rpc_pending, command, params, timeout + Duration::from_secs(5),
+            Some(timeout), Link::OwnerGone)
+    }
+
+    /// A call sent again after the owner left: through whichever link this
+    /// server has now, once, with no further retry.
+    fn call_after_handover(&self, command: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
+        if self.has_rpc() {
+            return self.call_owner(command, params, timeout).unwrap_or_else(|link| Err(CallError::Link(link)));
         }
         self.direct_call(command, params, timeout)
+    }
+
+    /// Wait, within STARTUP_WAIT, for a link other than the one numbered
+    /// `before` to come up.
+    fn await_new_link(&self, before: u64) {
+        wait_until(STARTUP_WAIT, || self.connected() && self.links.load(Ordering::Relaxed) != before);
     }
 
     fn direct_call(&self, command: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
@@ -304,6 +377,23 @@ impl Hub {
         owner_wait: Option<Duration>,
         gone: Link,
     ) -> Result<Value, CallError> {
+        self.try_send(writer, pending, command, params, timeout, owner_wait, gone)
+            .unwrap_or_else(|link| Err(CallError::Link(link)))
+    }
+
+    /// `send`, with a request that was never written kept apart (the outer
+    /// error): only that one is certain not to have reached Chrome.
+    #[allow(clippy::too_many_arguments)]
+    fn try_send(
+        &self,
+        writer: &Mutex<Option<SendHalf>>,
+        pending: &Mutex<HashMap<u64, Waiter>>,
+        command: &str,
+        params: Value,
+        timeout: Duration,
+        owner_wait: Option<Duration>,
+        gone: Link,
+    ) -> Result<Result<Value, CallError>, Link> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (waiter, reply) = sync_channel(1);
         lock(pending).insert(id, waiter);
@@ -322,15 +412,15 @@ impl Hub {
         };
         if let Err(link) = written {
             lock(pending).remove(&id);
-            return Err(CallError::Link(link));
+            return Err(link);
         }
-        match reply.recv_timeout(timeout) {
+        Ok(match reply.recv_timeout(timeout) {
             Ok(outcome) => outcome,
             Err(_) => {
                 lock(pending).remove(&id);
                 Err(CallError::Timeout(timeout_message(command, timeout)))
             }
-        }
+        })
     }
 
     fn owns_bridge(&self) -> bool {
@@ -421,7 +511,22 @@ impl Hub {
                 };
                 (what, next)
             }
-            Link::NoHost => self.not_joined(),
+            Link::NoHost => match self.handing_over() {
+                Some((since, left)) => (
+                    format!(
+                        "this MCP server (pid {me}) reached Chrome through another MCP server{} that owned the \
+                         browser bridge, and that server exited {} ago. The bridge is changing hands: the MCP \
+                         servers still running elect a new owner, and Chrome's extension reconnects to it",
+                        left.map(|pid| format!(" (pid {pid})")).unwrap_or_default(),
+                        ago(since)
+                    ),
+                    format!(
+                        "this is expected and settles on its own within seconds, so {HANDOVER_RETRY}. If it still \
+                         fails after a minute, {CHECK_HOST}. {DESKTOP_MEANWHILE}"
+                    ),
+                ),
+                None => self.not_joined(),
+            },
             Link::HostDropped => (
                 format!(
                     "Chrome's native host disconnected from this MCP server (pid {me}), which owns the browser \
@@ -434,16 +539,42 @@ impl Hub {
                 format!("this MCP server (pid {me}) could not pass the call on toward Chrome: {error}"),
                 format!("{RETRY_ONCE}. If it keeps failing, {CHECK_HOST}"),
             ),
-            Link::OwnerGone => (
-                format!(
-                    "this MCP server (pid {me}) reaches Chrome through another MCP server that owned the browser \
-                     bridge, and that server exited"
-                ),
-                format!(
-                    "this server takes over the bridge within a couple of seconds and the extension reconnects to \
-                     it within seconds more, so {RETRY_ONCE}"
-                ),
-            ),
+            Link::OwnerGone => {
+                let left = (*lock(&self.owner_left)).and_then(|(_, pid)| pid);
+                let what = format!(
+                    "this MCP server (pid {me}) reached Chrome through another MCP server{} that owned the browser \
+                     bridge, and that server exited while the call was waiting for Chrome",
+                    left.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+                );
+                // `call` waits for the next link before it reports this.
+                let now = if self.owns_bridge() {
+                    Some("this server has taken the bridge over".to_string())
+                } else {
+                    (*lock(&self.owner_pid)).map(|pid| format!("this server now reaches Chrome through pid {pid}"))
+                };
+                if self.connected() {
+                    (
+                        format!("{what}. The bridge is back: {}", now.unwrap_or_else(|| "this server has joined \
+                             the next owner".into())),
+                        "the interrupted action may or may not have happened. Check with browser_snapshot (the \
+                         bridge answers again) before repeating anything that is not safe to repeat. Do not end \
+                         processes or reload the extension for this"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        format!(
+                            "{what}. The bridge is changing hands: the MCP servers still running elect a new owner, \
+                             and Chrome's extension reconnects to it"
+                        ),
+                        format!(
+                            "this is expected and settles on its own within seconds, so {HANDOVER_RETRY}. The \
+                             interrupted action may or may not have happened: check with browser_snapshot before \
+                             repeating anything that is not safe to repeat"
+                        ),
+                    )
+                }
+            }
             Link::Owner { kind, pid, version, detail } => {
                 let owner = pid.map_or_else(|| "another MCP server".to_string(), |pid| format!("pid {pid}"));
                 let build = match version {
@@ -627,7 +758,15 @@ const CHECK_HOST: &str =
     "`munim-computer-use check-native-host` in the user's own terminal shows which step Chrome fails at";
 const DESKTOP_MEANWHILE: &str =
     "The desktop tools still work meanwhile: get_app_state on the browser window, then click";
-const RETRY_ONCE: &str = "retry once in a few seconds (browser_list_tabs with the same session_id shows the link is \
+const HANDOVER_RETRY: &str = "retry in a few seconds (browser_list_tabs with the same session_id shows when the \
+     bridge is back). Do not end processes or reload the extension for this: the tabs this server opened stay open \
+     and stay its own";
+/// Browser commands that only look, so one the bridge lost on the way can be
+/// sent again without doing anything twice (#116).
+fn safe_to_repeat(command: &str) -> bool {
+    matches!(command, "list_tabs" | "snapshot" | "read" | "screenshot" | "page_errors")
+}
+const RETRY_ONCE: &str ="retry once in a few seconds (browser_list_tabs with the same session_id shows the link is \
      back). The interrupted action may or may not have happened: check with browser_snapshot before repeating \
      anything that is not safe to repeat";
 
@@ -895,8 +1034,33 @@ fn unlink_stale_bridge_socket(path: &std::path::Path) {
     }
 }
 
+/// The socket file to remove when the owner lets go, and for the bridge
+/// socket the election lock, released only after the file is gone.
 #[cfg(unix)]
-struct BridgeSocketCleanup(std::path::PathBuf);
+struct BridgeSocketCleanup(std::path::PathBuf, #[allow(dead_code)] Option<std::fs::File>);
+
+/// The owner election lock beside the bridge socket, as the macOS server
+/// takes it: whoever holds it owns the bridge, and the OS releases it when
+/// that process dies. Without it every survivor of an exited owner probed the
+/// socket by connecting to it, and the new owner took each probe for Chrome's
+/// native host: it counted a host connection, which ended its wait for the
+/// real one, and failed the calls waiting on it (#116).
+#[cfg(unix)]
+fn take_bridge_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&name)
+        .ok()?;
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+}
 
 /// Named pipes vanish with their process; nothing to clean up.
 #[cfg(windows)]
@@ -920,8 +1084,12 @@ fn bind_bridge() -> Option<(interprocess::local_socket::Listener, Option<BridgeS
     #[cfg(unix)]
     {
         let path = bridge_socket_path()?;
+        // A live owner holds the lock: nothing to probe, and nothing bound.
+        let lock = take_bridge_lock(&path)?;
         // Create-first: never unlink based on a probe that can race another
         // server binding between `bridge_socket_is_live` and `remove_file`.
+        // With the lock held, only an owner from before 0.17.1, which takes
+        // no lock, can still be behind a socket file that answers.
         let listener = ListenerOptions::new().name(endpoint_name(&path).ok()?).create_sync().ok().or_else(|| {
             unlink_stale_bridge_socket(&path);
             ListenerOptions::new().name(endpoint_name(&path).ok()?).create_sync().ok()
@@ -931,7 +1099,7 @@ fn bind_bridge() -> Option<(interprocess::local_socket::Listener, Option<BridgeS
             eprintln!("munim-computer-use: bridge socket chmod failed: {error}");
             return None;
         }
-        Some((listener, Some(BridgeSocketCleanup(path))))
+        Some((listener, Some(BridgeSocketCleanup(path, Some(lock)))))
     }
     #[cfg(windows)]
     {
@@ -990,7 +1158,7 @@ fn bind_rpc() -> Option<(interprocess::local_socket::Listener, Option<BridgeSock
         let listener = ListenerOptions::new().name(endpoint_name(&path).ok()?).create_sync().ok()?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok()?;
-        Some((listener, Some(BridgeSocketCleanup(path))))
+        Some((listener, Some(BridgeSocketCleanup(path, None))))
     }
     #[cfg(windows)]
     {
@@ -1037,22 +1205,38 @@ fn run_bridge(hub: &Arc<Hub>) {
         }
         if let Ok(stream) = joined {
             *lock(&hub.join_error) = None;
-            let (recv, send) = stream.split();
-            *lock(&hub.rpc) = Some(send);
-            for line in BufReader::new(recv).lines() {
-                let Ok(line) = line else { break };
-                route(&hub.rpc_pending, &line, true);
-            }
-            drop_connection(&hub.rpc, &hub.rpc_pending, &Link::OwnerGone);
-            // The owner went away. Give another survivor a moment to bind,
-            // then take over ourselves if nobody did.
-            std::thread::sleep(Duration::from_secs(1));
+            let owner = bridge_diag::read_owner_record().map(|record| record.pid).filter(|&pid| pid != std::process::id());
+            follow_owner(hub, stream, owner);
+            // The owner went away. Every survivor runs the election again at
+            // once; the OS lets exactly one bind, and the rest join it.
             continue;
         }
         // An owner is starting up, or one without the peer endpoint (an older
         // build) holds the bridge; accessibility tools still work meanwhile.
-        std::thread::sleep(Duration::from_secs(2));
+        // Right after an owner left, look again soon: the next owner opens its
+        // peer endpoint a moment after it binds, and calls are waiting (#116).
+        std::thread::sleep(if hub.handing_over().is_some() { HANDOVER_POLL } else { Duration::from_secs(2) });
     }
+}
+
+/// How often a peer whose owner just left runs the election again.
+const HANDOVER_POLL: Duration = Duration::from_millis(250);
+
+/// Peer: route the owner's replies until it closes the link, then mark the
+/// handover so calls made meanwhile wait for the next owner (#116).
+fn follow_owner(hub: &Hub, stream: Stream, owner: Option<u32>) {
+    let (recv, send) = stream.split();
+    *lock(&hub.owner_pid) = owner;
+    *lock(&hub.rpc) = Some(send);
+    hub.link_up();
+    for line in BufReader::new(recv).lines() {
+        let Ok(line) = line else { break };
+        route(&hub.rpc_pending, &line, true);
+    }
+    // Marked before the waiting calls are woken, so they see the handover.
+    *lock(&hub.owner_left) = Some((Instant::now(), owner));
+    *lock(&hub.owner_pid) = None;
+    drop_connection(&hub.rpc, &hub.rpc_pending, &Link::OwnerGone);
 }
 
 fn accept_loop(listener: &interprocess::local_socket::Listener, mut on_stream: impl FnMut(Stream)) {
@@ -1105,6 +1289,7 @@ fn serve_extension(hub: &Arc<Hub>, listener: &interprocess::local_socket::Listen
     accept_loop(listener, |stream| {
         let (recv, send) = stream.split();
         *lock(&hub.extension) = Some(send);
+        hub.link_up();
         {
             let mut host = lock(&hub.host);
             host.connections += 1;
@@ -2244,6 +2429,9 @@ fn describe_snapshot(result: &Value) -> String {
 ///
 /// Chrome frames each message with a 4-byte native-endian length; the socket
 /// side is newline-delimited JSON, which keeps the server's reader trivial.
+/// How long Chrome's native host waits for a bridge to connect to.
+const HOST_CONNECT_WAIT: Duration = Duration::from_secs(3);
+
 pub fn run_native_host() -> std::io::Result<()> {
     #[cfg(unix)]
     let path = bridge_socket_path().ok_or_else(|| {
@@ -2252,13 +2440,27 @@ pub fn run_native_host() -> std::io::Result<()> {
             "no safe bridge socket path (HOME/XDG_RUNTIME_DIR unset or chmod failed)",
         )
     })?;
-    #[cfg(unix)]
-    let name = path.as_os_str().to_fs_name::<GenericFilePath>()?;
     #[cfg(windows)]
     let pipe = bridge_pipe_name();
-    #[cfg(windows)]
-    let name = pipe.to_ns_name::<GenericNamespaced>()?;
-    let stream = Stream::connect(name)?;
+    let connect = || {
+        #[cfg(unix)]
+        let name = path.as_os_str().to_fs_name::<GenericFilePath>()?;
+        #[cfg(windows)]
+        let name = pipe.as_str().to_ns_name::<GenericNamespaced>()?;
+        Stream::connect(name)
+    };
+    // Chrome starts this host again a second after the last one ended, which
+    // is often before the MCP servers left behind by an exited bridge owner
+    // have bound the bridge again. Failing at once would push Chrome's next
+    // try seconds further out, so wait for the next owner a moment (#116).
+    let started = Instant::now();
+    let stream = loop {
+        match connect() {
+            Ok(stream) => break stream,
+            Err(_) if started.elapsed() < HOST_CONNECT_WAIT => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(error),
+        }
+    };
     let (recv, mut writer) = stream.split();
 
     // Server → Chrome.
@@ -2310,6 +2512,7 @@ pub fn run_native_host() -> std::io::Result<()> {
 mod tests {
     use super::{CALL_TIMEOUT, MAX_PEER_TIMEOUT, OwnerRecord, VERSION, bridge_diag, peer_timeout, timeout_message};
     use super::{BrowserBridge, CallError, Hub, Link, call_timeout, denied_step, check_upload_paths, credential_fields, describe, describe_browser_screenshot, describe_snapshot, describe_tabs, drop_connection, normalise, route};
+    use interprocess::local_socket::traits::{Listener as _, Stream as _};
     use std::time::Instant;
     use serde_json::json;
     use std::time::Duration;
@@ -2523,6 +2726,147 @@ mod tests {
         let click = timeout_message("click", Duration::from_secs(20));
         assert!(!click.contains("user's answer"), "{click}");
         assert!(click.contains("another session_id"), "{click}");
+    }
+
+    /// A connected local socket pair: (the peer's end, the owner's end).
+    fn socket_pair() -> (super::Stream, super::Stream) {
+        use super::ListenerOptions;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let unique = format!("munim-cu-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        #[cfg(windows)]
+        let name = || unique.as_str().to_ns_name::<super::GenericNamespaced>().unwrap();
+        #[cfg(unix)]
+        let path = std::env::temp_dir().join(format!("{unique}.sock"));
+        #[cfg(unix)]
+        let name = || path.as_os_str().to_fs_name::<super::GenericFilePath>().unwrap();
+        #[cfg(windows)]
+        use super::ToNsName as _;
+        #[cfg(unix)]
+        use super::ToFsName as _;
+        let listener = ListenerOptions::new().name(name()).create_sync().unwrap();
+        let near = super::Stream::connect(name()).unwrap();
+        let far = listener.accept().unwrap();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&path);
+        (near, far)
+    }
+
+    /// Join `hub` to a fake owner, as `run_bridge` does, on a thread.
+    fn join_owner(hub: &std::sync::Arc<Hub>, owner: u32) -> (super::Stream, std::thread::JoinHandle<()>) {
+        let (near, far) = socket_pair();
+        let peer = std::sync::Arc::clone(hub);
+        let follower = std::thread::spawn(move || super::follow_owner(&peer, near, Some(owner)));
+        super::wait_until(Duration::from_secs(5), || hub.has_rpc());
+        (far, follower)
+    }
+
+    /// The fake owner reads one request line.
+    fn read_request(reader: &mut impl std::io::BufRead) -> serde_json::Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // #116: the owner exits while a look is on its way; the look is sent to
+    // the next owner instead of failing.
+    #[test]
+    fn a_look_cut_off_by_the_owner_exiting_is_answered_by_the_next_owner() {
+        use std::io::{BufReader, Write};
+        let hub = Hub::new();
+        let (first, follower) = join_owner(&hub, 4242);
+        let peer = std::sync::Arc::clone(&hub);
+        let owners = std::thread::spawn(move || {
+            // The first owner takes the request and exits without answering.
+            let (recv, send) = first.split();
+            let mut reader = BufReader::new(recv);
+            let taken = read_request(&mut reader);
+            drop((reader, send));
+            follower.join().unwrap();
+            assert!(peer.handing_over().is_some(), "the peer knows the bridge is changing hands");
+            // The next owner comes up a moment later and answers.
+            std::thread::sleep(Duration::from_millis(300));
+            let (next, follower) = join_owner(&peer, 5151);
+            let (recv, mut send) = next.split();
+            let mut reader = BufReader::new(recv);
+            let resent = read_request(&mut reader);
+            writeln!(send, "{}", json!({ "id": resent["id"], "ok": true, "result": { "tabs": [] } })).unwrap();
+            (taken, resent, reader, send, follower)
+        });
+        let started = Instant::now();
+        let result = hub.call("list_tabs", json!({ "clientId": "c1" }), Duration::from_secs(5));
+        assert_eq!(result.unwrap(), json!({ "tabs": [] }));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // Bound whole: the next owner's end stays open until the checks are done.
+        let (taken, resent, _reader, _send, _follower) = owners.join().unwrap();
+        assert_eq!(taken["command"], "list_tabs");
+        assert_eq!(resent["command"], "list_tabs");
+        assert_eq!(resent["params"]["clientId"], "c1");
+        assert!(hub.handing_over().is_none());
+    }
+
+    // #116: an action the owner may have passed on is never sent twice; the
+    // error waits for the bridge to come back, so the check it asks for works.
+    #[test]
+    fn an_action_cut_off_by_the_owner_exiting_is_reported_once_the_bridge_is_back() {
+        use std::io::BufReader;
+        let hub = Hub::new();
+        let (first, follower) = join_owner(&hub, 4242);
+        let peer = std::sync::Arc::clone(&hub);
+        let owners = std::thread::spawn(move || {
+            let (recv, send) = first.split();
+            let mut reader = BufReader::new(recv);
+            let taken = read_request(&mut reader);
+            drop((reader, send));
+            follower.join().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            // The next owner never answers: a click sent to it again would
+            // end in a timeout, not in the owner-gone error.
+            let (next, follower) = join_owner(&peer, 5151);
+            (taken, next, follower)
+        });
+        let error = hub.call("click", json!({}), Duration::from_secs(2)).unwrap_err();
+        assert!(matches!(error, CallError::Link(Link::OwnerGone)), "{error:?}");
+        let message = hub.explain("click", &json!({}), error);
+        assert!(message.contains("another MCP server (pid 4242)"), "{message}");
+        assert!(message.contains("The bridge is back: this server now reaches Chrome through pid 5151"), "{message}");
+        assert!(message.contains("may or may not have happened") && message.contains("browser_snapshot"), "{message}");
+        assert!(message.contains("Do not end processes"), "{message}");
+        let (taken, ..) = owners.join().unwrap();
+        assert_eq!(taken["command"], "click");
+    }
+
+    // #116: a call made while the bridge changes hands waits for it, and one
+    // that still finds no link says so instead of listing processes to end.
+    #[test]
+    fn a_call_during_a_handover_waits_and_says_to_retry_not_to_end_anything() {
+        let hub = Hub::new();
+        *super::lock(&hub.owner_left) = Some((Instant::now() - Duration::from_secs(3), Some(4242)));
+        let error = hub.explain("screenshot", &json!({ "session_id": "s1" }), CallError::Link(Link::NoHost));
+        assert!(error.contains("through another MCP server (pid 4242) that owned the browser bridge"), "{error}");
+        assert!(error.contains("exited 3s ago. The bridge is changing hands"), "{error}");
+        assert!(error.contains("retry in a few seconds") && error.contains("Do not end processes"), "{error}");
+        assert!(!error.contains("end pid") && !error.contains("left no record"), "{error}");
+
+        let peer = std::sync::Arc::clone(&hub);
+        let joiner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            join_owner(&peer, 5151)
+        });
+        let started = Instant::now();
+        hub.await_startup();
+        let waited = started.elapsed();
+        assert!(hub.connected(), "waited {waited:?} without a link");
+        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(5), "{waited:?}");
+        drop(joiner.join().unwrap());
+
+        // Long after the owner left, it is no longer a handover.
+        let hub = Hub::new();
+        *super::lock(&hub.owner_left) = Some((Instant::now() - Duration::from_secs(300), Some(4242)));
+        assert!(hub.handing_over().is_none());
+        let started = Instant::now();
+        hub.await_startup();
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
