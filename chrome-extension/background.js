@@ -470,14 +470,39 @@ async function normalWindowFor(clientId) {
   }
 }
 
+/// Whether this profile has a normal browser window open. Chrome can run this
+/// extension with none: every window closed while Chrome stays in the
+/// background, or only the "Who's using Chrome?" profile chooser showing.
+async function hasNormalWindow() {
+  try {
+    return (await chrome.windows.getAll({ windowTypes: ["normal"] })).length > 0;
+  } catch {
+    return true; // Unknown: let tabs.create say what is wrong.
+  }
+}
+
 async function openTab(clientId, url) {
   const windowId = await normalWindowFor(clientId);
-  // active:false is the whole point — the user stays on whatever they were doing.
-  const created = await chrome.tabs.create({
-    url: url || "about:blank",
-    active: false,
-    ...(windowId !== null ? { windowId } : {}),
-  });
+  let created;
+  let windowNote = null;
+  if (windowId === null && !(await hasNormalWindow())) {
+    // tabs.create would fail with a bare "No current window" (#118). The
+    // agent asked for a tab in this profile, so give it a window of its own,
+    // left unfocused so the user's foreground app keeps the keyboard.
+    const win = await chrome.windows.create({ url: url || "about:blank", focused: false, type: "normal" });
+    created = win.tabs?.[0] ?? (await chrome.tabs.query({ windowId: win.id }))[0];
+    if (!created) throw new Error(`Chrome opened window ${win.id} for the tab but reports no tab in it`);
+    windowNote =
+      `this Chrome profile had no browser window open (Chrome was running in the background, or only its ` +
+      `"Who's using Chrome?" profile chooser was showing), so a new window was opened for the tab`;
+  } else {
+    // active:false is the whole point — the user stays on whatever they were doing.
+    created = await chrome.tabs.create({
+      url: url || "about:blank",
+      active: false,
+      ...(windowId !== null ? { windowId } : {}),
+    });
+  }
   // The tab exists from here on: own it before anything else can fail, so a
   // failure below still leaves it the task's, closed with the task's cleanup.
   const state = clientState(clientId);
@@ -504,7 +529,15 @@ async function openTab(clientId, url) {
       `the tab is open, but Chrome would not add it to the agent's tab group ` +
       `(${error?.message || error}). It is still this task's tab and is closed with it`;
   }
-  return { tabId: tab.id, url: tab.url, title: tab.title, clientId, ...(note ? { grouped: false, note } : {}) };
+  const notes = [windowNote, note].filter(Boolean).join(". ");
+  return {
+    tabId: tab.id,
+    url: tab.url,
+    title: tab.title,
+    clientId,
+    ...(note ? { grouped: false } : {}),
+    ...(notes ? { note: notes } : {}),
+  };
 }
 
 /// Pages replace their favicon on load (Spotify, YouTube, …). Re-apply the

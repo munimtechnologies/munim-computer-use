@@ -240,6 +240,16 @@ pub fn check(identity: &Identity, extension_id: &str, launch: bool) -> Report {
         text.push_str(&format!("  {line}\n"));
     }
     text.push_str(&format!("extension installed: {}\n", presence_line(&presence)));
+    // #118: every step can pass while no browser is open to run the extension.
+    let browser_running = crate::bridge_diag::browser_running();
+    text.push_str(&format!("browser running: {}\n", match browser_running {
+        Some(true) => "yes".to_string(),
+        Some(false) => "NO — no Chrome, Chromium, Edge or Brave process is running, so the extension cannot \
+             connect until one is opened (and, at a \"Who's using Chrome?\" chooser, a profile with the extension \
+             is picked)"
+            .to_string(),
+        None => "unknown (the process list could not be read)".to_string(),
+    }));
     #[cfg(windows)]
     {
         text.push_str(&format!(
@@ -290,6 +300,7 @@ pub fn check(identity: &Identity, extension_id: &str, launch: bool) -> Report {
                 "joinError": owner.join_error,
             },
             "extensionInstalled": presence.to_json(),
+            "browserRunning": browser_running,
             "process": context_json,
             "problems": problems,
         }),

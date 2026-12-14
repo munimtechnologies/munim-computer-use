@@ -46,6 +46,9 @@ let pageEval = () => ({ result: { value: {} } });
 /** Window types by id (normal unless listed), the window new tabs land in, and a grouping failure to play. */
 const windowTypes = new Map();
 let createInWindow = 1;
+/** #118: Chrome runs the extension with no normal window open (profile chooser only). */
+let noNormalWindow = false;
+const normalWindowsOpened = [];
 let groupFailure = null;
 let connects = 0;
 let sent = [];
@@ -163,6 +166,13 @@ const chrome = {
   },
   windows: {
     create: async (options) => {
+      // #118: a normal window opened for a tab when the profile had none.
+      if (options.type === "normal") {
+        const id = 800 + normalWindowsOpened.length;
+        const tab = Object.assign(makeTab({ url: options.url }), { windowId: id });
+        normalWindowsOpened.push({ id, ...options });
+        return { id, type: "normal", tabs: [tab] };
+      }
       const win = { id: 900 + openedWindows.length, ...options };
       openedWindows.push(win);
       return win;
@@ -171,7 +181,11 @@ const chrome = {
       closedWindows.push(id);
     },
     get: async (id) => ({ id, type: windowTypes.get(id) ?? "normal" }),
-    getLastFocused: async () => ({ id: 1, type: "normal" }),
+    getLastFocused: async () => {
+      if (noNormalWindow) throw new Error("No last-focused window");
+      return { id: 1, type: "normal" };
+    },
+    getAll: async () => (noNormalWindow ? [] : [{ id: 1, type: "normal" }]),
     onRemoved: { addListener: (fn) => { windowRemovedListener = fn; } },
   },
   scripting: {
@@ -1544,6 +1558,31 @@ test("a tab captured into an app window is moved back and grouped", async () => 
     createInWindow = 1;
     await call("close_all_tabs", { sessionId: "pwa" });
   }
+});
+
+// #118: with only the profile chooser showing, Chrome runs the extension with
+// no window, and tabs.create failed with a bare "No current window".
+test("open_tab with no browser window open opens one, unfocused, and says so", async () => {
+  noNormalWindow = true;
+  try {
+    const opened = await call("open_tab", { url: "https://example.com/start", sessionId: "nowindow" });
+    assert.equal(normalWindowsOpened.length, 1, "one window opened");
+    assert.equal(normalWindowsOpened[0].focused, false, "without taking focus");
+    assert.equal(normalWindowsOpened[0].url, "https://example.com/start");
+    assert.equal(tabs.get(opened.tabId).windowId, normalWindowsOpened[0].id);
+    assert.match(opened.note, /had no browser window open .*profile chooser.*a new window was opened/);
+    assert.notEqual(tabs.get(opened.tabId).groupId, -1, "grouped like any agent tab");
+    const listed = await call("list_tabs", { sessionId: "nowindow" });
+    assert.ok(listed.tabs.some((tab) => tab.tabId === opened.tabId || tab.id === opened.tabId), "it is the task's tab");
+  } finally {
+    noNormalWindow = false;
+    await call("close_all_tabs", { sessionId: "nowindow" });
+  }
+  // With a window open, nothing new is opened.
+  const again = await call("open_tab", { url: "https://example.com", sessionId: "withwindow" });
+  assert.equal(normalWindowsOpened.length, 1);
+  assert.equal(again.note, undefined);
+  await call("close_all_tabs", { sessionId: "withwindow" });
 });
 
 test("a tab Chrome will not group still opens, is reported, and is the task's (#59)", async () => {

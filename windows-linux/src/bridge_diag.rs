@@ -263,6 +263,23 @@ fn started_by_browser(all: &[Process], process: &Process) -> bool {
         && find(parent.parent).is_some_and(|grandparent| is_browser_image(&grandparent.name))
 }
 
+/// Whether a Chromium browser (Chrome, Edge, Brave, Chromium) runs on this
+/// computer, as far as this process can see; `None` when the process list
+/// could not be read. With none running there is no extension to connect, so a
+/// missing native host means "open Chrome", not a broken bridge (#118).
+pub fn browser_running() -> Option<bool> {
+    let all = processes();
+    if all.is_empty() {
+        return None;
+    }
+    Some(all.iter().any(|process| is_browser_process(&process.name)))
+}
+
+/// A browser itself, not the `chrome_proxy` stub an installed web app runs.
+fn is_browser_process(name: &str) -> bool {
+    is_browser_image(name) && !name.to_ascii_lowercase().starts_with("chrome_proxy")
+}
+
 fn is_server_image(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "munim-computer-use" || name == "munim-computer-use.exe"
@@ -607,5 +624,8 @@ mod tests {
         assert!(is_server_image("munim-computer-use.exe") && is_server_image("MUNIM-COMPUTER-USE.EXE"));
         assert!(!is_server_image("munim-computer-use-helper.exe"));
         assert!(is_browser_image("chrome.exe") && is_browser_image("msedge.exe") && !is_browser_image("node.exe"));
+        // #118: an installed web app's stub does not mean Chrome is open.
+        assert!(is_browser_process("chrome.exe") && is_browser_process("chrome") && is_browser_process("brave"));
+        assert!(!is_browser_process("chrome_proxy.exe") && !is_browser_process("munim-computer-use.exe"));
     }
 }

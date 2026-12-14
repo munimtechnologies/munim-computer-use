@@ -483,6 +483,11 @@ impl Hub {
         };
         let me = std::process::id();
         let (what, next) = match &link {
+            // #118: Chrome closed is not a broken bridge.
+            Link::NoHost if self.owns_bridge() && browser_closed() => (
+                format!("this MCP server (pid {me}) owns the browser bridge, but {BROWSER_CLOSED}"),
+                format!("{OPEN_CHROME}. {DESKTOP_MEANWHILE}"),
+            ),
             Link::NoHost if self.starting_up().is_some() => (
                 format!(
                     "this MCP server (pid {me}) took the browser bridge {} ago, and Chrome's extension has not \
@@ -505,8 +510,9 @@ impl Hub {
                 let next = match extension_problem() {
                     Some((said, step)) => format!("{said}, so {step}. {CHECK_HOST}. {DESKTOP_MEANWHILE}"),
                     None => format!(
-                        "the extension is installed, so Chrome reconnects within a minute on its own, and reloading \
-                         it at chrome://extensions reconnects at once. {CHECK_HOST}. {DESKTOP_MEANWHILE}"
+                        "{PROFILE_CHOOSER}. Otherwise the extension is installed, so Chrome reconnects within a \
+                         minute on its own, and reloading it at chrome://extensions reconnects at once. {CHECK_HOST}. \
+                         {DESKTOP_MEANWHILE}"
                     ),
                 };
                 (what, next)
@@ -588,8 +594,8 @@ impl Hub {
                      which reports: {detail}"
                 );
                 let stale = format!(
-                    "the bridge owner has no connection from Chrome. If {owner} is a stale MCP server, one from \
-                     another build, or one running in a sandbox Chrome cannot reach, ending it lets a working \
+                    "the bridge owner has no connection from Chrome. {PROFILE_CHOOSER}. If {owner} is a stale MCP \
+                     server, one from another build, or one running in a sandbox Chrome cannot reach, ending it lets a working \
                      server take over the bridge; otherwise reload the extension at chrome://extensions. \
                      {CHECK_HOST}. {DESKTOP_MEANWHILE}"
                 );
@@ -600,6 +606,10 @@ impl Hub {
                         .and_then(|record| record.starting_up())
                 });
                 let next = match kind.as_str() {
+                    "no_host" | "unknown" if browser_closed() => format!(
+                        "{BROWSER_CLOSED}: {owner} has no connection from Chrome because Chrome is not open. \
+                         {OPEN_CHROME}. {DESKTOP_MEANWHILE}"
+                    ),
                     "no_host" if owner_starting.is_some() => format!(
                         "{owner} took the bridge {} ago, and that is expected right after a server starts or \
                          restarts: the extension reconnects to it on its own, at the latest about a minute after the \
@@ -754,6 +764,34 @@ fn extension_problem() -> Option<(String, String)> {
     bridge_diag::Presence::look(&id).problem(&id)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_BROWSER_CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// No Chromium browser runs here at all, so there is no extension to connect:
+/// the step is to open Chrome, not to end processes or reload the extension
+/// (#118). False when the process list cannot be read.
+fn browser_closed() -> bool {
+    #[cfg(test)]
+    {
+        TEST_BROWSER_CLOSED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        bridge_diag::browser_running() == Some(false)
+    }
+}
+
+const BROWSER_CLOSED: &str = "no Chrome (or other Chromium browser) is running on this computer, as far as this \
+     server can see, so no extension is there to connect. Nothing is broken";
+const OPEN_CHROME: &str = "open Chrome, for example launch_app \"Google Chrome\". If it shows the \"Who's using \
+     Chrome?\" profile chooser, choose the profile that has the extension (get_app_state on that window, then click \
+     the profile): the extension connects within seconds of its profile opening, then retry. Do not end processes \
+     or reload the extension for this";
+const PROFILE_CHOOSER: &str = "If Chrome shows only its \"Who's using Chrome?\" profile chooser, no profile is open \
+     yet, so the extension is not running: choose the profile that has the extension (get_app_state on that window, \
+     then click it) and retry before anything else";
 const CHECK_HOST: &str =
     "`munim-computer-use check-native-host` in the user's own terminal shows which step Chrome fails at";
 const DESKTOP_MEANWHILE: &str =
@@ -3008,6 +3046,39 @@ mod tests {
         assert!(error.contains("none has connected since it took the bridge 2h ago"), "{error}");
         assert!(error.contains("If pid 4242 is a stale MCP server"), "{error}");
         assert!(error.contains("session_id \"s1\" is not the cause"), "{error}");
+        // #118: Chrome may only be at its profile chooser; that comes first.
+        let chooser = error.find("Who's using Chrome?").expect("profile chooser step");
+        assert!(chooser < error.find("is a stale MCP server").unwrap(), "{error}");
+    }
+
+    // #118: with Chrome closed, a missing native host is not a broken bridge,
+    // and the step is to open Chrome, not to end processes or reload anything.
+    #[test]
+    fn chrome_closed_says_open_chrome_not_end_processes() {
+        super::TEST_BROWSER_CLOSED.with(|closed| closed.set(true));
+        let hub = Hub::new();
+        *super::lock(&hub.owned_since) = Some(Instant::now() - Duration::from_secs(300));
+        let error = hub.explain("list_tabs", &json!({}), CallError::Link(Link::NoHost));
+        assert!(error.contains("no Chrome (or other Chromium browser) is running"), "{error}");
+        assert!(error.contains("launch_app \"Google Chrome\"") && error.contains("Who's using Chrome?"), "{error}");
+        assert!(error.contains("Do not end processes or reload the extension"), "{error}");
+        assert!(!error.contains("chrome://extensions") && !error.contains("stale"), "{error}");
+
+        // The same through a peer, whose owner reports no native host.
+        let peer = Hub::new();
+        let (waiter, reply) = std::sync::mpsc::sync_channel(1);
+        super::lock(&peer.rpc_pending).insert(4, waiter);
+        let line = json!({
+            "id": 4,
+            "ok": false,
+            "error": "Chrome's native host is not connected to it — none has connected since it took the bridge 9m ago",
+            "link": { "kind": "no_host", "pid": 2784, "version": VERSION },
+        });
+        route(&peer.rpc_pending, &line.to_string(), true);
+        let error = peer.explain("open_tab", &json!({}), reply.recv().unwrap().unwrap_err());
+        assert!(error.contains("pid 2784 has no connection from Chrome because Chrome is not open"), "{error}");
+        assert!(!error.contains("ending it") && !error.contains("chrome://extensions"), "{error}");
+        super::TEST_BROWSER_CLOSED.with(|closed| closed.set(false));
     }
 
     #[test]
