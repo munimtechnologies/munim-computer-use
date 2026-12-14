@@ -890,8 +890,11 @@ test("a click index that is not a plain number never reaches the page as script"
  * real input sent and whether the press was played as page events.
  */
 function playClick({ found, hover = true, press = true, gone = false }) {
-  const log = { input: [], pageEvents: 0 };
+  const log = { input: [], pageEvents: 0, hoverChecks: 0 };
   let probes = 0;
+  // `hover` may list what each hover check sees, in turn.
+  const hovers = Array.isArray(hover) ? hover : [hover];
+  const hoverNow = () => hovers[Math.min(log.hoverChecks - 1, hovers.length - 1)];
   pageEval = (method, params) => {
     if (method === "Input.dispatchMouseEvent") {
       log.input.push(params.type);
@@ -900,12 +903,13 @@ function playClick({ found, hover = true, press = true, gone = false }) {
     const expression = params.expression ?? "";
     if (expression.includes("scrollIntoView")) return { result: { value: { ok: true, tag: "div", label: "More", x: 5, y: 6, ...found } } };
     if (expression.includes("window.__cuClickProbe")) {
-      probes += 1;
-      if (probes === 1) {
-        log.hoverAwaited = params.awaitPromise === true && expression.includes("probe.seen.hover");
-        return { result: { value: { hover } } };
+      if (expression.includes("probe.seen.hover")) {
+        log.hoverChecks += 1;
+        log.hoverAwaited = params.awaitPromise === true;
+        return { result: { value: { hover: hoverNow() } } };
       }
-      return { result: { value: gone && probes === 2 ? { gone: true } : { hover, press } } };
+      probes += 1;
+      return { result: { value: gone && probes === 1 ? { gone: true } : { hover: hoverNow(), press } } };
     }
     if (expression.includes("'pointerdown'")) {
       log.pageEvents += 1;
@@ -940,8 +944,21 @@ test("a click in a background tab plays the press as page events", async () => {
 test("a hover that lands elsewhere never presses there, nor plays page events", async () => {
   const log = playClick({ found: { reachable: true }, hover: false });
   assert.match(await refuses("click", { tabId: pageTab, index: 4 }), /not clicked: \[4\] div "More" moved before it could be pressed.*Nothing was pressed/);
-  assert.deepEqual(log.input, ["mouseMoved"]);
+  assert.deepEqual(log.input, ["mouseMoved", "mouseMoved", "mouseMoved"], "one nudge, then no press");
+  assert.equal(log.hoverChecks, 2);
   assert.equal(log.pageEvents, 0);
+  pageEval = () => ({ result: { value: {} } });
+});
+
+// Chrome 159 on Linux dropped the first move into a cross-site frame in a
+// background tab, and every click there was refused as "moved".
+test("a first move Chrome does not deliver is nudged once, then pressed for real", async () => {
+  const log = playClick({ found: { reachable: true }, hover: [false, true] });
+  const result = await callAndWait("click", { tabId: pageTab, index: 4 });
+  assert.deepEqual(log.input, ["mouseMoved", "mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.equal(log.hoverChecks, 2);
+  assert.equal(log.pageEvents, 0);
+  assert.equal(result.route, "input");
   pageEval = () => ({ result: { value: {} } });
 });
 

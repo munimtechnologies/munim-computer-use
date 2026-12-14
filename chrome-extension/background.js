@@ -2817,8 +2817,20 @@ async function clickElement(tabId, index, access) {
     try {
       // Hover first and check it reached the element: a press at a point the
       // page reads differently (zoom, a layout shift) would hit something else.
-      await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0, pointerType: "mouse" });
-      if ((await hoverSeen(tabId, frame, "click failed")).hover) {
+      const move = (at) =>
+        send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", ...at, button: "none", buttons: 0, pointerType: "mouse" });
+      await move({ x, y });
+      let hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+      if (!hovered) {
+        // Chrome 159 (Linux, background tab) sometimes never delivers the
+        // first move into a frame from another site, whatever the wait. A
+        // nudge and a move back reach it; the probe only counts moves that
+        // land on the element, so one that hits something else still refuses.
+        await move({ x: x + 1, y });
+        await move({ x, y });
+        hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+      }
+      if (hovered) {
         const press = { x, y, button: "left", clickCount: 1, pointerType: "mouse" };
         try {
           await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...press, buttons: 1 });
