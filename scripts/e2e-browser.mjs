@@ -71,6 +71,17 @@ const article = [
   '<a href="/next">Next page</a>',
 ].join("\n");
 const pages = {
+  "/tools19": `<title>Tools 0.19</title><body style="margin:0;font:16px sans-serif">
+    <p id="loading">Loading…</p>
+    <button id="dbl" style="padding:20px">Double me</button> <span id="dblout">none</span>
+    <div id="feed"></div>
+    <script>
+      setTimeout(() => document.getElementById('loading').remove(), 700);
+      dbl.addEventListener('dblclick', () => dblout.textContent = 'double-clicked');
+      for (let i = 1; i <= 80; i++) { const d = document.createElement('div'); d.textContent = 'Row ' + i; d.style.height = '40px'; feed.append(d); }
+      console.warn('tools19 warning');
+      fetch('/tools19-data?key=SECRET').catch(() => {});
+    </script>`,
   "/spa": `<title>Delayed dialog</title><button id="open">Open dialog</button><script>
     window.clicks = 0;
     document.getElementById('open').onclick = () => {
@@ -1570,6 +1581,42 @@ check("frames in a background tab: read, click, fill, wait and see them while th
   assert.equal(frontApp(), front, "another app came to the front");
   await inWorker(`chrome.tabs.remove(${userTab}).then(() => true)`);
   await ok("browser_close_tab", { tab_id: supportTab });
+});
+
+check("0.19 tools through the server: text wait, double-click, scroll, console, network, evaluate gate, history", async () => {
+  const t = Number(/tab_id=(\d+)/.exec(await ok("browser_open_tab", { url: `${base}/tools19` }))[1]);
+  await sleep(300);
+  const gone = await ok("browser_snapshot", { tab_id: t, wait_for_text_gone: "Loading…", wait_timeout_ms: 5000 });
+  assert.match(gone, /readiness: met/i, gone);
+  const query = await ok("browser_snapshot", { tab_id: t, query: "double" });
+  const index = Number(/\[(\d+)\][^\n]*Double me/.exec(query)?.[1]);
+  assert.ok(Number.isInteger(index), query);
+  const clicked = await ok("browser_click", { tab_id: t, index, click_count: 2 });
+  assert.match(clicked, /double-click/, clicked);
+  assert.equal(await evaluateIn((url) => url.endsWith("/tools19"), "dblout.textContent"), "double-clicked");
+  const scrolled = await ok("browser_scroll", { tab_id: t, direction: "down", amount: 10 });
+  assert.match(scrolled, /scrolled down 10 in tab \d+: the page is at \d+ of \d+ px/, scrolled);
+  const bottom = await ok("browser_scroll", { tab_id: t, to: "bottom" });
+  assert.match(bottom, /at the bottom/, bottom);
+  const consoleText = await ok("browser_console", { tab_id: t, levels: ["warning"] });
+  assert.match(consoleText, /tools19 warning/, consoleText);
+  const network = await ok("browser_network", { tab_id: t });
+  assert.match(network, /tools19-data\?…/, network);
+  assert.doesNotMatch(network, /SECRET/);
+  const evaluated = await tool("browser_evaluate", { tab_id: t, expression: "1 + 1" });
+  assert.equal(evaluated.isError, true);
+  assert.match(evaluated.text, /browser_evaluate is off/);
+  const shot = await rpc("tools/call", { name: "browser_screenshot", arguments: { session_id: SESSION, tab_id: t, full_page: true, max_width: 600 } });
+  const caption = shot.result.content.find((item) => item.type === "text")?.text ?? "";
+  assert.ok(shot.result.content.some((item) => item.type === "image"), JSON.stringify(shot).slice(0, 300));
+  assert.match(caption, /clip|viewport point|\+ px/i, caption);
+  await ok("browser_navigate", { tab_id: t, url: `${base}/user` });
+  await sleep(500);
+  const back = await ok("browser_navigate", { tab_id: t, action: "back" });
+  assert.match(back, /went back in tab \d+ to .*\/tools19/, back);
+  const refused = await tool("browser_navigate", { tab_id: t, action: "reload", url: base });
+  assert.equal(refused.isError, true);
+  await ok("browser_close_tab", { tab_id: t });
 });
 
 for (const [name, body] of checks) {
