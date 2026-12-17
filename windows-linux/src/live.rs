@@ -8,9 +8,10 @@
 //! hands over a new image only when something on it changed, so the viewer
 //! waits for the next change instead.
 //!
-//! Requested as `screenshot { display, live: true, after?, wait_ms? }`.
-//! Deliberately not in the tool schema: it serves that viewer, not agents, the
-//! same as `cursor: true`. Linux has no live path yet (the Wayland capture
+//! Requested as `screenshot { display, live: true, after?, wait_ms? }`, by that
+//! viewer and, since 0.18.0, by agents watching a display while they work (the
+//! arguments are in the tool schema; `cursor: true` stays viewer-only). Linux
+//! has no live path yet (the Wayland capture
 //! portal asks the user every time), so there the caller falls back to an
 //! ordinary screenshot.
 

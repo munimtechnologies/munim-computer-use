@@ -16,16 +16,19 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HGDIOBJ, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteDC,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, GetDeviceCaps, GetTextExtentPoint32W, HBITMAP,
+    HDC, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, KillTimer, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_TIMER,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_TIMER,
     WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -35,6 +38,8 @@ const HOTSPOT: f64 = 56.0;
 const WM_AGENT_MOVE: u32 = WM_USER + 40;
 const WM_AGENT_PRESS: u32 = WM_USER + 41;
 const WM_AGENT_HIDE: u32 = WM_USER + 42;
+/// Show, replace or remove point_at's caption (text in `PENDING_LABEL`).
+const WM_AGENT_LABEL: u32 = WM_USER + 43;
 /// Brief grace after the last desktop tools/call before fading — cancelled if
 /// another tools/call starts. Override with `COMPUTER_USE_AGENT_CURSOR_TASK_FADE_SECS`.
 const DEFAULT_TASK_FADE: Duration = Duration::from_secs(8);
@@ -52,6 +57,13 @@ static FADE_TARGET_GEN: AtomicU64 = AtomicU64::new(0);
 /// Deadline (ms since unix epoch) for the single fade watcher thread.
 static FADE_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 static FADE_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static CAPTION_HWND_PTR: AtomicIsize = AtomicIsize::new(0);
+/// The caption the next `WM_AGENT_LABEL` shows; None removes it.
+static PENDING_LABEL: Mutex<Option<String>> = Mutex::new(None);
+/// A caption is on screen, so the next plain move must take it down.
+static CAPTION_UP: AtomicBool = AtomicBool::new(false);
+/// point_at keeps the pointer up until at least this time (ms since the epoch).
+static HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub struct AgentCursor;
 
@@ -88,11 +100,33 @@ impl AgentCursor {
         }
     }
 
+    /// Whether the overlay is on (not `COMPUTER_USE_AGENT_CURSOR=0`, not remote control).
+    pub fn enabled(&self) -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    /// point_at: fly to a spot and stay there for `hold`, with an optional caption.
+    pub fn point(&self, x: f64, y: f64, label: Option<&str>, hold: Duration) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        HOLD_UNTIL_MS.store(
+            now_unix_ms().saturating_add(hold.as_millis() as u64),
+            Ordering::SeqCst,
+        );
+        if let Ok(mut pending) = PENDING_LABEL.lock() {
+            *pending = label.map(str::to_string);
+        }
+        move_and_wait_keeping_caption(x, y, false);
+        post_label();
+    }
+
     pub fn hide(&self) {
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
         TASK_HIDE_GEN.fetch_add(1, Ordering::Relaxed);
+        HOLD_UNTIL_MS.store(0, Ordering::SeqCst);
         if let Ok(mut last) = LAST_POINT.lock() {
             *last = None;
         }
@@ -131,10 +165,11 @@ impl AgentCursor {
         let generation = TASK_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let delay = task_fade_grace();
         FADE_TARGET_GEN.store(generation, Ordering::SeqCst);
-        FADE_DEADLINE_MS.store(
-            now_unix_ms().saturating_add(delay.as_millis() as u64),
-            Ordering::SeqCst,
-        );
+        // A point_at hold outlasts the usual grace.
+        let deadline = now_unix_ms()
+            .saturating_add(delay.as_millis() as u64)
+            .max(HOLD_UNTIL_MS.load(Ordering::SeqCst));
+        FADE_DEADLINE_MS.store(deadline, Ordering::SeqCst);
         ensure_fade_watcher();
     }
 }
@@ -198,6 +233,11 @@ fn task_fade_grace() -> Duration {
 }
 
 fn move_and_wait(x: f64, y: f64, press: bool) {
+    drop_caption();
+    move_and_wait_keeping_caption(x, y, press);
+}
+
+fn move_and_wait_keeping_caption(x: f64, y: f64, press: bool) {
     let wait = {
         let mut last = LAST_POINT.lock().unwrap_or_else(|e| e.into_inner());
         let micros = travel_wait_micros(*last, x, y);
@@ -220,23 +260,36 @@ fn move_and_wait(x: f64, y: f64, press: bool) {
 
 /// Fire-and-forget move for mid-drag hops — never blocks with the button held.
 fn move_no_wait(x: f64, y: f64) {
+    drop_caption();
     if let Ok(mut last) = LAST_POINT.lock() {
         *last = Some((x, y));
     }
     post(WM_AGENT_MOVE, x, y);
 }
 
-/// Approximate flight time for the curved path so clicks wait until landing.
+/// How long an action waits for the pointer, by `COMPUTER_USE_SPEED`.
 fn travel_wait_micros(from: Option<(f64, f64)>, x: f64, y: f64) -> u64 {
-    let Some((fx, fy)) = from else {
-        return 100_000;
-    };
-    let dist = (x - fx).hypot(y - fy);
-    if dist < 2.0 {
-        return 60_000;
+    crate::speed::current().wait_micros(from, x, y)
+}
+
+/// A plain move takes point_at's caption down first.
+fn drop_caption() {
+    if CAPTION_UP.load(Ordering::SeqCst) {
+        if let Ok(mut pending) = PENDING_LABEL.lock() {
+            *pending = None;
+        }
+        post_label();
     }
-    let seconds = (0.10 + dist / 1800.0).clamp(0.12, 0.45);
-    ((seconds + 0.05) * 1_000_000.0) as u64
+}
+
+fn post_label() {
+    let hwnd = HWND(HWND_PTR.load(Ordering::Relaxed) as *mut _);
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_AGENT_LABEL, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn agent_cursor_enabled() -> bool {
@@ -359,6 +412,35 @@ fn ui_thread() {
         HWND_PTR.store(hwnd.0 as isize, Ordering::Relaxed);
         let _ = ShowWindow(hwnd, SW_HIDE);
 
+        // point_at's caption: a second click-through layered window.
+        let caption_class_name = windows::core::HSTRING::from(format!("{}Caption", identity.agent_cursor_name));
+        let caption_class = windows::core::PCWSTR(caption_class_name.as_ptr());
+        let caption_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(caption_proc),
+            hInstance: HINSTANCE(module.0),
+            lpszClassName: caption_class,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&caption_wc);
+        if let Ok(caption) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            caption_class,
+            windows::core::PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        ) {
+            CAPTION_HWND_PTR.store(caption.0 as isize, Ordering::Relaxed);
+            let _ = ShowWindow(caption, SW_HIDE);
+        }
+
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
@@ -371,6 +453,190 @@ fn ui_thread() {
 thread_local! {
     static STATE: std::cell::RefCell<Anim> = std::cell::RefCell::new(Anim::new());
     static FB: std::cell::RefCell<Option<Framebuf>> = const { std::cell::RefCell::new(None) };
+    static CAPTION: std::cell::RefCell<Option<Caption>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// point_at's rendered caption: a premultiplied BGRA pill in its own DC.
+struct Caption {
+    hdc: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+    shown: bool,
+}
+
+fn caption_hwnd() -> Option<HWND> {
+    let raw = CAPTION_HWND_PTR.load(Ordering::Relaxed);
+    (raw != 0).then(|| HWND(raw as *mut _))
+}
+
+unsafe fn destroy_caption(caption: Caption) {
+    unsafe {
+        let _ = SelectObject(caption.hdc, caption.old);
+        let _ = DeleteObject(caption.dib.into());
+        let _ = DeleteDC(caption.hdc);
+    }
+}
+
+/// Take the caption down (and free it).
+unsafe fn hide_caption() {
+    CAPTION.with(|cell| {
+        if let Some(caption) = cell.borrow_mut().take() {
+            unsafe { destroy_caption(caption) };
+        }
+    });
+    CAPTION_UP.store(false, Ordering::SeqCst);
+    if let Some(hwnd) = caption_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Draw `text` as a rounded dark pill with white text. GDI leaves alpha at 0,
+/// so text is drawn over the opaque pill colour and every pixel's alpha (and
+/// premultiplied colour) is set afterwards from the pill's shape.
+unsafe fn render_caption(text: &str) -> Option<Caption> {
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let dpi = GetDeviceCaps(Some(screen), LOGPIXELSY).max(96);
+        let hdc = CreateCompatibleDC(Some(screen));
+        let _ = ReleaseDC(None, screen);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let scale = f64::from(dpi) / 96.0;
+        let face = windows::core::HSTRING::from("Segoe UI");
+        let font = CreateFontW(
+            -((13.0 * scale * 96.0 / 72.0).round() as i32),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            windows::core::PCWSTR(face.as_ptr()),
+        );
+        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut extent = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut extent);
+        let pad_x = (10.0 * scale).round() as i32;
+        let pad_y = (5.0 * scale).round() as i32;
+        let width = (extent.cx + 2 * pad_x).clamp(1, 4000);
+        let height = (extent.cy + 2 * pad_y).clamp(1, 400);
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = match CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(dib) if !bits.is_null() => dib,
+            _ => {
+                let _ = SelectObject(hdc, old_font);
+                let _ = DeleteObject(font.into());
+                let _ = DeleteDC(hdc);
+                return None;
+            }
+        };
+        let old = SelectObject(hdc, HGDIOBJ(dib.0));
+        let len = (width * height * 4) as usize;
+        let buf = std::slice::from_raw_parts_mut(bits as *mut u8, len);
+        // Pill colour rgb(34, 32, 60), stored BGRA.
+        for pixel in buf.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[60, 32, 34, 0]);
+        }
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let mut rect = RECT { left: pad_x, top: pad_y, right: width - pad_x + 2, bottom: height - pad_y + 2 };
+        let _ = DrawTextW(hdc, &mut wide, &mut rect, DT_SINGLELINE | DT_LEFT | DT_TOP | DT_NOPREFIX);
+        let _ = GdiFlush();
+        let _ = SelectObject(hdc, old_font);
+        let _ = DeleteObject(font.into());
+
+        let radius = f64::from(height) / 2.0;
+        for y in 0..height {
+            for x in 0..width {
+                let coverage = pill_coverage(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(width), f64::from(height), radius);
+                let i = ((y * width + x) * 4) as usize;
+                let alpha = (coverage * 235.0).round() as u16;
+                for channel in 0..3 {
+                    buf[i + channel] = ((u16::from(buf[i + channel]) * alpha + 127) / 255) as u8;
+                }
+                buf[i + 3] = alpha as u8;
+            }
+        }
+        Some(Caption { hdc, dib, old, width, height, shown: false })
+    }
+}
+
+/// How much of the pixel at (`x`, `y`) lies inside a `width`×`height` pill, with
+/// a one-pixel soft edge.
+fn pill_coverage(x: f64, y: f64, width: f64, height: f64, radius: f64) -> f64 {
+    let cx = x.clamp(radius, (width - radius).max(radius));
+    let cy = height / 2.0;
+    let outside = (x - cx).hypot(y - cy) - radius;
+    (0.5 - outside).clamp(0.0, 1.0)
+}
+
+/// Keep the caption beside the pointer, as visible as the pointer is.
+unsafe fn present_caption(state: &Anim) {
+    let Some(hwnd) = caption_hwnd() else { return };
+    let Some((cx, cy)) = state.current else { return };
+    CAPTION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(caption) = slot.as_mut() else { return };
+        let src = POINT { x: 0, y: 0 };
+        let size = SIZE { cx: caption.width, cy: caption.height };
+        let dst = POINT { x: (cx + 18.0).round() as i32, y: (cy + 26.0).round() as i32 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (state.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(caption.hdc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            if !caption.shown {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                caption.shown = true;
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -404,6 +670,18 @@ unsafe extern "system" fn wnd_proc(
                         tick(hwnd, &mut state, fb.as_mut());
                     });
                 });
+                LRESULT(0)
+            }
+            WM_AGENT_LABEL => {
+                let label = PENDING_LABEL.lock().ok().and_then(|pending| pending.clone());
+                hide_caption();
+                if let Some(text) = label
+                    && let Some(caption) = render_caption(&text)
+                {
+                    CAPTION.with(|cell| *cell.borrow_mut() = Some(caption));
+                    CAPTION_UP.store(true, Ordering::SeqCst);
+                    STATE.with(|cell| present_caption(&cell.borrow()));
+                }
                 LRESULT(0)
             }
             WM_AGENT_HIDE => {
@@ -492,7 +770,7 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
     );
     let approach = (handle * 0.9).min((dist * 0.28).max(28.0));
     state.path_c2 = (x, y + approach);
-    state.path_duration = (0.10 + dist / 1800.0).clamp(0.12, 0.45);
+    state.path_duration = crate::speed::current().flight_seconds(dist);
     state.path_elapsed = 0.0;
     state.path_active = true;
     state.vel = (0.0, 0.0);
@@ -557,6 +835,7 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
             state.current = None;
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_caption();
             }
             return false;
         }
@@ -650,6 +929,7 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
             present(hwnd, fb, state.alpha);
         }
     }
+    unsafe { present_caption(state) };
 
     busy || state.visible
 }

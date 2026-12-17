@@ -33,7 +33,9 @@ mod protocol;
 #[cfg(windows)]
 mod secure_desktop;
 mod settle;
+mod speed;
 mod tools;
+mod user_stop;
 
 use std::io::{self, BufRead, Write};
 
@@ -78,6 +80,22 @@ impl Drop for DesktopToolGuard {
     }
 }
 
+/// Counts a `tools/call` as agent activity for the Escape-twice stop.
+struct StopCallGuard;
+
+impl StopCallGuard {
+    fn enter() -> Self {
+        user_stop::begin_call();
+        Self
+    }
+}
+
+impl Drop for StopCallGuard {
+    fn drop(&mut self) {
+        user_stop::end_call();
+    }
+}
+
 fn main() {
     // `--profile` may appear anywhere; it is consumed here so every mode below
     // (server, native host, history recorder) runs under the same identity.
@@ -113,7 +131,10 @@ fn main() {
 
     // Print the resolved identity (paths, names) as JSON, for embedders to check.
     if mode == Some("identity") {
-        println!("{:#}", identity::get().describe());
+        let mut described = identity::get().describe();
+        // The pointer pace this process would run at (COMPUTER_USE_SPEED).
+        described["speed"] = json!(speed::current().name());
+        println!("{described:#}");
         return;
     }
 
@@ -159,6 +180,8 @@ fn main() {
     } else {
         browser::BrowserBridge::inert()
     };
+    // Escape pressed twice by the person at the computer stops the agent.
+    user_stop::start();
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -228,6 +251,7 @@ fn main() {
 
         #[cfg(any(windows, target_os = "linux"))]
         let _tool_guard = (method == "tools/call").then(|| DesktopToolGuard::enter());
+        let _stop_guard = (method == "tools/call").then(StopCallGuard::enter);
 
         // A remote viewer's captures and input go to the secure desktop helper
         // while a UAC or lock-screen prompt has the screen.
@@ -426,6 +450,12 @@ fn call_tool(
         .unwrap_or_default()
         .to_string();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+
+    // After the person pressed Escape twice, only tools that look still run.
+    // run_steps is refused whole, and each of its steps is checked again here.
+    if user_stop::stopped() && !tools::is_read_only(&name) {
+        return text_result(user_stop::STOPPED_TEXT, true);
+    }
 
     if name == "run_steps" {
         return run_steps(&args, desktop, browser);
@@ -702,7 +732,7 @@ fn display_screenshot(args: &Value) -> Option<Value> {
             }
             Err(live::LiveError::Failed(error)) => return Some(text_result(format!("error: {error}"), true)),
             // No live path here: an ordinary capture, without the live line,
-            // tells the viewer to keep polling.
+            // tells the caller (viewer or agent) there is nothing to wait on.
             Err(live::LiveError::Unsupported) => {}
         }
     }
@@ -744,7 +774,20 @@ fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
         return Err(DesktopError::new("seconds must be a positive number"));
     }
     let seconds = requested.min(30.0);
-    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    // Sliced so Escape pressed twice by the person ends the wait at once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+    loop {
+        if user_stop::stopped() {
+            return Err(DesktopError::new(
+                user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
+            ));
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
     Ok(format!(
         "waited {seconds:.1}s{}",
         if seconds < requested { " (capped at 30s)" } else { "" }
@@ -935,6 +978,63 @@ fn state_after_action(desktop: &mut dyn Desktop, args: &Value, watch: Option<set
     }
 }
 
+/// The longest caption point_at shows, in characters.
+const POINT_LABEL_MAX: usize = 80;
+
+/// point_at's caption: trimmed, at most 80 characters, none when empty.
+fn point_label(args: &Value) -> Option<String> {
+    let label = arg_str(args, "label")?.trim();
+    if label.is_empty() {
+        return None;
+    }
+    if label.chars().count() <= POINT_LABEL_MAX {
+        return Some(label.to_string());
+    }
+    let mut cut: String = label.chars().take(POINT_LABEL_MAX - 1).collect();
+    cut.push('…');
+    Some(cut)
+}
+
+/// point_at's hold: default 6 s, at most 60.
+fn point_seconds(args: &Value) -> Result<f64, DesktopError> {
+    match args.get("seconds").filter(|value| !value.is_null()) {
+        None => Ok(6.0),
+        Some(value) => match value.as_f64() {
+            Some(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(seconds.min(60.0)),
+            _ => Err(DesktopError::new("seconds must be a positive number")),
+        },
+    }
+}
+
+/// point_at: show the person where something is, with the agent pointer and an
+/// optional caption. Sends no input.
+fn point_at(args: &Value, desktop: &mut dyn Desktop) -> Result<String, DesktopError> {
+    let seconds = point_seconds(args)?;
+    let label = point_label(args);
+    #[cfg(any(windows, target_os = "linux"))]
+    let cursor = platform::agent_cursor::AgentCursor::shared();
+    #[cfg(any(windows, target_os = "linux"))]
+    let enabled = cursor.enabled();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let enabled = false;
+    if !enabled {
+        return Err(DesktopError::new(
+            "point_at needs the agent pointer, which is off (COMPUTER_USE_AGENT_CURSOR=0 or remote control)",
+        ));
+    }
+    let (x, y) = desktop.locate(point_from(args, "element_id", "x", "y")?)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    cursor.point(x, y, label.as_deref(), std::time::Duration::from_secs_f64(seconds));
+    let caption = label.map(|label| format!(" with \"{label}\"")).unwrap_or_default();
+    Ok(format!("pointing at ({x:.0}, {y:.0}){caption} for {}s — no input was sent", format_seconds(seconds)))
+}
+
+/// 6 → "6", 2.5 → "2.5".
+fn format_seconds(seconds: f64) -> String {
+    let text = format!("{seconds:.1}");
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
+
 fn run_desktop_tool(
     name: &str,
     args: &Value,
@@ -959,6 +1059,7 @@ fn run_desktop_tool(
             read_app_state(desktop, &app, options, arg_str(args, "query"))?
         }
         "hover" => desktop.hover(point_from(args, "element_id", "x", "y")?)?,
+        "point_at" => point_at(args, desktop)?,
         "activate_app" => {
             let app = arg_str(args, "app")
                 .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
@@ -1004,7 +1105,17 @@ fn run_desktop_tool(
                         .collect()
                 })
                 .unwrap_or_default();
-            desktop.press_key(key, &modifiers)?
+            // An Escape the agent sends reaches the global key state on Windows
+            // and Linux; it must not read as the person's stop.
+            let escape = user_stop::is_escape(key);
+            if escape {
+                user_stop::agent_sent_escape();
+            }
+            let pressed = desktop.press_key(key, &modifiers);
+            if escape {
+                user_stop::agent_sent_escape();
+            }
+            pressed?
         }
         "scroll" => {
             let direction = ScrollDirection::parse(arg_str(args, "direction").unwrap_or("down"))?;
@@ -1084,6 +1195,28 @@ mod tests {
     use super::{element_id, point_from, text_result};
     use crate::platform::Point;
     use serde_json::json;
+
+    #[test]
+    fn point_at_captions_are_trimmed_and_capped() {
+        assert_eq!(super::point_label(&json!({})), None);
+        assert_eq!(super::point_label(&json!({ "label": "   " })), None);
+        assert_eq!(super::point_label(&json!({ "label": " Click Export " })).as_deref(), Some("Click Export"));
+        let long = super::point_label(&json!({ "label": "x".repeat(200) })).unwrap();
+        assert_eq!(long.chars().count(), 80);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn point_at_holds_six_seconds_by_default_and_at_most_sixty() {
+        assert_eq!(super::point_seconds(&json!({})).unwrap(), 6.0);
+        assert_eq!(super::point_seconds(&json!({ "seconds": 2.5 })).unwrap(), 2.5);
+        assert_eq!(super::point_seconds(&json!({ "seconds": 600 })).unwrap(), 60.0);
+        assert!(super::point_seconds(&json!({ "seconds": 0 })).is_err());
+        assert!(super::point_seconds(&json!({ "seconds": -1 })).is_err());
+        assert!(super::point_seconds(&json!({ "seconds": "soon" })).is_err());
+        assert_eq!(super::format_seconds(6.0), "6");
+        assert_eq!(super::format_seconds(2.5), "2.5");
+    }
 
     #[test]
     fn element_ids_accept_the_advertised_form() {

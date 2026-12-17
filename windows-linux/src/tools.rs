@@ -26,6 +26,23 @@ pub fn browser_control_enabled() -> bool {
 /// Returned in the `initialize` result; identical in the Swift server.
 pub const SERVER_INSTRUCTIONS: &str = "Munim Computer Use operates this computer's desktop apps and, through the browser_* tools, the user's signed-in Chrome. Look, act, verify: call list_apps to find the app, then get_app_state (narrow it with query) before acting, and act on element ids such as e12 rather than screen coordinates. Ids belong to one snapshot, so call get_app_state again after the UI changes. Use screenshot to check a result or to see content the accessibility tree cannot describe, and zoom to read small text. Where the platform allows, input is delivered to the target app in the background and the agent has its own pointer, so the user can keep working; call activate_app only when a keystroke needs keyboard focus. For web pages prefer the browser_* tools, which work in the agent's own tab group, and release any tab adopted with browser_use_tab when done. In a Chrome tab the agent works in, use browser_click, browser_type, browser_fill (to replace a field's value) and browser_press_key (keys and shortcuts such as cmd+a); they act on that tab in the background without bringing Chrome forward. Choose in a native select (dropdown) with browser_select_option, and open menus that appear on hover with browser_hover. Never use the desktop click, press_key or type_text on a Chrome tab: they go to whichever Chrome window is in front, which can be the user's. For concurrent tasks sharing this MCP server, pass a distinct session_id on every browser call for each task; keep it stable, including cleanup. Separate sessions share website logins and cookies. Desktop apps and clipboard are not session-isolated. Pass return_state on an action to get current state back in the same call. Use run_steps for several actions you already know, like click, type, press return: one call, stopping at the first that fails. For delayed browser UI, use wait_for_selector with return_state and inspect readiness; a loaded tab is not SPA readiness. A timeout does not undo the action: re-observe with browser_snapshot and the same wait before repeating a non-idempotent action. Use browser_read to read a page's text and browser_screenshot to see an agent tab; both work while the tab stays in the background and include frames, so never bring a tab to front to look at it. When a page opens a JavaScript alert, confirm or prompt, browser_snapshot shows it and browser_handle_dialog answers it; browser_page_errors lists a page's exceptions, console errors and failed requests. Never ask for, or type, a password or code yourself: browser_request_credentials lets the user enter it without you seeing it. The user's Computer Use policy can block apps and sites or require their approval; when a call says so, do not work around it. Ask the user before anything irreversible, such as sending, deleting, purchasing or submitting forms on their behalf.";
 
+/// Whether a tool only looks (annotated readOnlyHint). The Escape-twice stop
+/// lets these run and refuses everything else.
+pub fn is_read_only(name: &str) -> bool {
+    static READ_ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    READ_ONLY
+        .get_or_init(|| match all_tool_defs() {
+            Value::Array(defs) => defs
+                .iter()
+                .filter(|tool| tool["annotations"]["readOnlyHint"].as_bool() == Some(true))
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .iter()
+        .any(|tool| tool == name)
+}
+
 pub fn tool_defs() -> Value {
     let Value::Array(defs) = all_tool_defs() else {
         unreachable!("tool defs are an array literal");
@@ -1638,6 +1655,16 @@ fn all_tool_defs() -> Value {
 #[cfg(test)]
 mod tests {
     use super::{all_tool_defs, tool_defs};
+
+    #[test]
+    fn only_tools_that_look_count_as_read_only() {
+        for name in ["screenshot", "get_app_state", "wait", "point_at", "browser_snapshot"] {
+            assert!(super::is_read_only(name), "{name} should be read-only");
+        }
+        for name in ["click", "type_text", "run_steps", "browser_click", "nope"] {
+            assert!(!super::is_read_only(name), "{name} should not be read-only");
+        }
+    }
 
     /// The macOS server advertises exactly these 42 tools. Drifting apart would
     /// silently give a model different capabilities per platform.
