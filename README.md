@@ -53,7 +53,7 @@
 
 **Computer Use** is an open-source [MCP](https://modelcontextprotocol.io) server — a computer-use agent (CUA) backend — that lets any coding agent use your computer the way a person does. It reads the screen through accessibility trees, clicks and types **in the background** so your mouse stays yours, shows an agent pointer where it is working, zooms in on small text, and drives tabs in your signed-in Chrome — on **macOS, Windows and Linux**.
 
-It is built to be fast. A click by element id takes about 9 ms in `fastest` mode, a live screenshot about 1 ms, and a window read 0.04–0.13 s, the fastest of every server we measured on each system ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, and stop the moment you press Escape twice.
+It is built to be fast. A click by element id takes about 9 ms on macOS (37 ms on Windows) in `fastest` mode, a live screenshot about 1 ms on macOS, and a window read 0.04–0.13 s, the fastest of every server we measured on each system ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, and stop the moment you press Escape twice.
 
 **Works with Claude Code, Codex, Cursor and [MT Code](https://munimtech.com/mtcode)**, or any other MCP client, with any model — no vision model is required for interaction.
 
@@ -347,15 +347,15 @@ An agent's time goes to the model and to the tools. This server cannot make a mo
 
 **Actions.** Most of a click used to be the agent pointer flying to the target, because the click waited for it to land so you could see where it acted. `COMPUTER_USE_SPEED` sets that trade-off:
 
-| Mode | Pointer flight | The action waits | Five Calculator clicks (macOS) | Per click |
-| ---- | -------------- | ---------------- | ------------------------------ | --------- |
-| `smooth` (before 0.18) | 120–450 ms | until it lands | 1.33 s | 267 ms |
-| **`fast`** (default) | 60–180 ms | until it lands | 0.72 s | 144 ms |
-| `fastest` | 60–180 ms | not at all; the pointer catches up | **0.05 s** | **9 ms** |
+| Mode | Pointer flight | The action waits | Five clicks, macOS | Per click, macOS | Five clicks, Windows | Per click, Windows |
+| ---- | -------------- | ---------------- | ------------------ | ---------------- | -------------------- | ------------------ |
+| `smooth` (before 0.18) | 120–450 ms | until it lands | 1.33 s | 267 ms | 2.11 s | 421 ms |
+| **`fast`** (default) | 60–180 ms | until it lands | 0.72 s | 144 ms | 1.05 s | 209 ms |
+| `fastest` | 60–180 ms | not at all; the pointer catches up | **0.05 s** | **9 ms** | **0.19 s** | **37 ms** |
 
-The clicks are `1 + 2 =` on Calculator (clear, 1, +, 2, =), each its own `click` by element id, after one `get_app_state`, median of 3 runs on a MacBook Air (M1, macOS 27.2) with munim-computer-use 0.18.0. Every run left 3 on the display. `run_steps` saves the round trips between calls as well. For comparison, OpenAI quotes 300 clicks a minute (200 ms a click) for Skydive's "fastest" mode, but that number includes its model deciding each click, so it is not the same measurement.
+The clicks are `1 + 2 =` on Calculator (clear, 1, +, 2, =), each its own `click` by element id, after one `get_app_state`, median of 3 runs with munim-computer-use 0.18.0: macOS on a MacBook Air (M1, macOS 27.2), Windows on the Ryzen 9 5900HX laptop from [Benchmarks](#benchmarks) (Windows 11, UI Automation Invoke). Every run left 3 on the display. `run_steps` saves the round trips between calls as well. For comparison, OpenAI quotes 300 clicks a minute (200 ms a click) for Skydive's "fastest" mode, but that number includes its model deciding each click, so it is not the same measurement.
 
-**Watching the screen.** `screenshot` with `display` and `live: true` starts a live capture of that display (ScreenCaptureKit on macOS, Desktop Duplication on Windows) that stays open while the agent keeps calling, and stops 5 seconds after the last call. A frame then takes about 1 ms instead of a one-shot capture's 60–100 ms. Every live result ends with a line such as `live: {"seq":12,"changed":true}`. Pass that `seq` back as `after`, with `wait_ms` up to 5000, and the call returns the moment the screen changes, or only the live line (no image, no tokens) if it did not:
+**Watching the screen.** `screenshot` with `display` and `live: true` starts a live capture of that display (ScreenCaptureKit on macOS, Desktop Duplication on Windows) that stays open while the agent keeps calling, and stops 5 seconds after the last call. A frame then takes about 1 ms on macOS instead of a one-shot capture's 60–100 ms (on Windows, about half the one-shot time while the screen keeps changing). Every live result ends with a line such as `live: {"seq":12,"changed":true}`. Pass that `seq` back as `after`, with `wait_ms` up to 5000, and the call returns the moment the screen changes, or only the live line (no image, no tokens) if it did not:
 
 ```json
 {"display": 0, "live": true, "after": 12, "wait_ms": 3000, "format": "jpeg"}
@@ -363,9 +363,10 @@ The clicks are `1 + 2 =` on Calculator (clear, 1, +, 2, =), each its own `click`
 
 On macOS the menu bar shows the screen-recording indicator while the capture runs. Linux returns an ordinary capture.
 
-| Measured on the M1 above | One-shot `screenshot` | `live: true` |
-| ------------------------ | --------------------- | ------------ |
-| Display 0, 1400 px JPEG, median of 6 | 61 ms | 1 ms |
+| Display 0, 1400 px JPEG, median of 5–6 | One-shot `screenshot` | `live: true` |
+| -------------------------------------- | --------------------- | ------------ |
+| macOS (M1 above) | 61 ms | 1 ms |
+| Windows (laptop above, screen changing between calls) | 62–72 ms | 30–37 ms |
 
 **Reading.** `get_app_state` reads only what is on screen, in one request per window on Windows: 0.04–0.12 s for Finder, 0.13 s for File Explorer and 0.25 s for Thunar, the fastest of every server measured on each system (see [Benchmarks](#benchmarks)).
 
