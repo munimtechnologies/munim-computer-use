@@ -27,6 +27,11 @@ enum RemoteControl {
     }
 
     static func post(_ event: CGEvent?) {
+        // A viewer's own held keys ride on the session source; a modifier the
+        // agent asked for (click modifiers) is added to them.
+        if let event, !agentMouseFlags.isEmpty, event.type != .keyDown, event.type != .keyUp {
+            event.flags.formUnion(agentMouseFlags)
+        }
         event?.post(tap: .cghidEventTap)
     }
 
@@ -42,7 +47,8 @@ enum RemoteControl {
 
     static func click(at point: CGPoint, button: CGMouseButton = .left, clickCount: Int = 1) {
         let (downType, upType): (CGEventType, CGEventType) =
-            button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+            button == .right ? (.rightMouseDown, .rightMouseUp)
+            : button == .center ? (.otherMouseDown, .otherMouseUp) : (.leftMouseDown, .leftMouseUp)
         move(to: point)
         let source = source()
         for index in 1...max(1, clickCount) {
