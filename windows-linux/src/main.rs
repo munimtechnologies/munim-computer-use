@@ -18,6 +18,7 @@ mod browser;
 mod capture;
 mod clipboard;
 mod cursor;
+mod desktop_extra;
 mod history;
 mod host_check;
 mod identity;
@@ -535,6 +536,15 @@ fn call_tool(
             Err(error) => text_result(format!("error: {error}"), true),
         };
     }
+    // Window listing and changes, and quitting, go through the system's
+    // window list rather than the accessibility tree.
+    #[cfg(any(windows, target_os = "linux"))]
+    if matches!(name.as_str(), "list_windows" | "set_window" | "quit_app") {
+        return match window_tool(&name, &args) {
+            Ok(text) => text_result(text, false),
+            Err(error) => text_result(format!("error: {error}"), true),
+        };
+    }
     if name == "wait" {
         return match wait_seconds(&args) {
             Ok(text) => text_result(text, false),
@@ -568,10 +578,23 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
             launch::MAX_WAIT_SECS
         )));
     }
+    let (open, extra_args) = desktop_extra::launch_extras(args)?;
     let installed = launch::installed()?;
     let app = launch::choose(query, &installed)?;
     let running = apps::list_apps().unwrap_or_default();
     if let Some(info) = launch::already_running(app, query, &running) {
+        if !open.is_empty() {
+            policy::check_app(&app.name, &app.id)?;
+            launch::open_in(app, &open)?;
+            return Ok(format!(
+                "opened {} item{} in {} (pid {}), which was already running. Read it with get_app_state app=\"{}\"",
+                open.len(),
+                if open.len() == 1 { "" } else { "s" },
+                info.name,
+                info.pid,
+                info.pid
+            ));
+        }
         return Ok(format!(
             "{} is already running (pid {}) — nothing was started. Read it with get_app_state app=\"{}\",              or bring it forward with activate_app",
             info.name, info.pid, info.pid
@@ -580,7 +603,58 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
     policy::check_app(&app.name, &app.id)?;
     // A new app's first window usually comes to the front.
     policy::check_foreground(&format!("open {}, whose first window may come to the front", app.name))?;
-    launch::launch_and_wait(app, std::time::Duration::from_secs_f64(wait))
+    let extra: Vec<String> = extra_args.into_iter().chain(open).collect();
+    launch::launch_and_wait(app, std::time::Duration::from_secs_f64(wait), &extra)
+}
+
+/// list_windows, set_window and quit_app.
+#[cfg(any(windows, target_os = "linux"))]
+fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
+    match name {
+        "list_windows" => desktop_extra::list_windows(arg_str(args, "app")),
+        "set_window" => {
+            let id = args
+                .get("window_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| DesktopError::new("missing required argument 'window_id' (a number from list_windows)"))?;
+            let change = desktop_extra::WindowChange::parse(args)?;
+            desktop_extra::set_window(id, &change)
+        }
+        "quit_app" => {
+            let query = arg_str(args, "app")
+                .filter(|query| !query.trim().is_empty())
+                .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+            let query = resolve_app_query(query)?;
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let hint = (query.trim().parse::<u32>().is_err()).then_some(query.as_str());
+            let (pid, label, app_id) = match apps::resolve_pid(&query) {
+                Ok(pid) => {
+                    let info = apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid));
+                    match info {
+                        Some(info) => (pid, info.name, info.id),
+                        None => (pid, query.clone(), query.clone()),
+                    }
+                }
+                // A Store app on Windows is listed as its frame host; find it
+                // by its window's title instead.
+                Err(error) => {
+                    let wanted = query.trim().to_lowercase();
+                    let table = bridge_diag::process_table();
+                    let hosted = desktop_extra::window_rows().unwrap_or_default().into_iter().find(|row| {
+                        row.title.to_lowercase().contains(&wanted)
+                            && table.iter().any(|(id, _, name)| *id == row.pid && desktop_extra::is_frame_host(name))
+                    });
+                    match hosted {
+                        Some(row) => (row.pid, query.trim().to_string(), query.trim().to_lowercase()),
+                        None => return Err(error),
+                    }
+                }
+            };
+            policy::check_app(&label, &app_id)?;
+            desktop_extra::quit_app(pid, &label, hint, force)
+        }
+        other => Err(DesktopError::new(format!("unknown tool '{other}'"))),
+    }
 }
 
 /// The most steps one `run_steps` call may hold.
@@ -889,7 +963,9 @@ struct LastRead {
 static LAST_READ: std::sync::Mutex<Option<LastRead>> = std::sync::Mutex::new(None);
 
 /// Tools that act on an app and accept `return_state`.
-const STATEFUL_ACTIONS: [&str; 9] = [
+const STATEFUL_ACTIONS: [&str; 11] = [
+    "perform_action",
+    "invoke_menu",
     "click",
     "type_text",
     "press_key",
@@ -1035,6 +1111,59 @@ fn format_seconds(seconds: f64) -> String {
     text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
 }
 
+/// `pressed Tab` → `pressed Tab ×3`.
+fn repeated(text: &str, key: &str, repeat: u64) -> String {
+    match text.find(key) {
+        Some(at) => format!("{} ×{repeat}{}", &text[..at + key.len()], &text[at + key.len()..]),
+        None => format!("{text} ×{repeat}"),
+    }
+}
+
+/// wait_for: read the app with the query every 200 ms until something matches
+/// (appear) or nothing does (gone). Each read is a get_app_state, so its ids
+/// replace the earlier ones.
+fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopError> {
+    let app = arg_str(args, "app").ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+    let query = arg_str(args, "query")
+        .filter(|query| !query.trim().is_empty())
+        .ok_or_else(|| DesktopError::new("missing required argument 'query'"))?;
+    let state = desktop_extra::WaitState::parse(arg_str(args, "state"))?;
+    let timeout = match args.get("timeout_ms").filter(|value| !value.is_null()) {
+        None => 5000,
+        Some(value) => value
+            .as_u64()
+            .filter(|ms| *ms <= 30_000)
+            .ok_or_else(|| DesktopError::new("timeout_ms must be a whole number from 0 to 30000"))?,
+    };
+    let app = resolve_app_query(app)?;
+    check_app_policy(desktop, &app)?;
+    let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::parse(None)? };
+    let outcome = desktop_extra::poll_until(
+        state,
+        std::time::Duration::from_millis(timeout),
+        std::time::Duration::from_millis(200),
+        || read_app_state(desktop, &app, options, Some(query)),
+        user_stop::stopped,
+    );
+    match outcome {
+        Ok((elapsed, listing)) => Ok(format!(
+            "{} after {} ms\n{listing}",
+            match state {
+                desktop_extra::WaitState::Appear => "appeared",
+                desktop_extra::WaitState::Gone => "gone",
+            },
+            elapsed.as_millis()
+        )),
+        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(
+            user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
+        )),
+        Err(desktop_extra::PollEnd::Failed(error)) => Err(error),
+        Err(desktop_extra::PollEnd::TimedOut(elapsed, listing)) => {
+            Err(DesktopError::new(desktop_extra::wait_timeout_text(state, query, &app, elapsed, &listing)))
+        }
+    }
+}
+
 fn run_desktop_tool(
     name: &str,
     args: &Value,
@@ -1077,14 +1206,49 @@ fn run_desktop_tool(
         }
         "click" => {
             let count = arg_i64(args, "click_count").unwrap_or(1).clamp(1, 3) as u32;
-            desktop.click(point_from(args, "element_id", "x", "y")?, count)?
+            let button = desktop_extra::Button::parse(arg_str(args, "button"))?;
+            let mods = desktop_extra::Mods::parse(args.get("modifiers"))?;
+            let target = point_from(args, "element_id", "x", "y")?;
+            match (button, mods.is_empty()) {
+                (desktop_extra::Button::Left, true) => desktop.click(target, count)?,
+                (desktop_extra::Button::Right, true) if count == 1 => desktop.right_click(target)?,
+                _ => desktop.click_with(target, count, button, mods)?,
+            }
         }
-        "right_click" => desktop.right_click(point_from(args, "element_id", "x", "y")?)?,
+        "right_click" => {
+            let mods = desktop_extra::Mods::parse(args.get("modifiers"))?;
+            let target = point_from(args, "element_id", "x", "y")?;
+            if mods.is_empty() {
+                desktop.right_click(target)?
+            } else {
+                desktop.click_with(target, 1, desktop_extra::Button::Right, mods)?
+            }
+        }
         "drag" => {
+            let mods = desktop_extra::Mods::parse(args.get("modifiers"))?;
             let from = point_from(args, "from_element_id", "from_x", "from_y")?;
             let to = point_from(args, "to_element_id", "to_x", "to_y")?;
-            desktop.drag(from, to)?
+            desktop.drag_with(from, to, mods)?
         }
+        "perform_action" => {
+            let element = element_id(
+                arg_str(args, "element_id")
+                    .ok_or_else(|| DesktopError::new("missing required argument 'element_id'"))?,
+            )?;
+            let action = desktop_extra::ElementAction::parse(
+                arg_str(args, "action").ok_or_else(|| DesktopError::new("missing required argument 'action'"))?,
+            )?;
+            desktop.perform_action(element, action)?
+        }
+        "invoke_menu" => {
+            let app = arg_str(args, "app")
+                .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+            let app = resolve_app_query(app)?;
+            check_app_policy(desktop, &app)?;
+            let path = desktop_extra::menu_path(args.get("path"))?;
+            desktop.invoke_menu(&app, &path)?
+        }
+        "wait_for" => wait_for(desktop, args)?,
         "type_text" => {
             let text = arg_str(args, "text")
                 .ok_or_else(|| DesktopError::new("missing required argument 'text'"))?;
@@ -1111,11 +1275,29 @@ fn run_desktop_tool(
             if escape {
                 user_stop::agent_sent_escape();
             }
-            let pressed = desktop.press_key(key, &modifiers);
+            let repeat = match args.get("repeat").filter(|value| !value.is_null()) {
+                None => 1,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|count| (1..=100).contains(count))
+                    .ok_or_else(|| DesktopError::new("repeat must be a whole number from 1 to 100"))?,
+            };
+            let mut pressed = desktop.press_key(key, &modifiers);
+            for _ in 1..repeat {
+                if pressed.is_err() || user_stop::stopped() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if escape {
+                    user_stop::agent_sent_escape();
+                }
+                pressed = desktop.press_key(key, &modifiers);
+            }
             if escape {
                 user_stop::agent_sent_escape();
             }
-            pressed?
+            let pressed = pressed?;
+            if repeat > 1 { repeated(&pressed, key, repeat) } else { pressed }
         }
         "scroll" => {
             let direction = ScrollDirection::parse(arg_str(args, "direction").unwrap_or("down"))?;
@@ -1130,7 +1312,8 @@ fn run_desktop_tool(
             {
                 desktop.hover(Point::Screen(x, y))?;
             }
-            desktop.scroll(direction, amount, element)?
+            let mods = desktop_extra::Mods::parse(args.get("modifiers"))?;
+            desktop.scroll_with(direction, amount, element, mods)?
         }
         "set_value" => {
             let element = element_id(

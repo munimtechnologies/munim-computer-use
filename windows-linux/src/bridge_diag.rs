@@ -297,6 +297,12 @@ struct Process {
     name: String,
 }
 
+/// Every process as (pid, parent pid, executable name), for quit_app's
+/// refusals (the shell, this server's own client).
+pub(crate) fn process_table() -> Vec<(u32, u32, String)> {
+    processes().into_iter().map(|process| (process.pid, process.parent, process.name)).collect()
+}
+
 #[cfg(windows)]
 fn processes() -> Vec<Process> {
     use windows::Win32::Foundation::CloseHandle;

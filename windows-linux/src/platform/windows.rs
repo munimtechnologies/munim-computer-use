@@ -13,10 +13,10 @@ use uiautomation::UIElement;
 use uiautomation::core::{UICacheRequest, UICondition};
 use uiautomation::inputs::{Mouse, MouseButton};
 use uiautomation::patterns::{
-    UIInvokePattern, UIScrollItemPattern, UIScrollPattern, UISelectionItemPattern, UITextPattern, UITogglePattern,
-    UIValuePattern,
+    UIExpandCollapsePattern, UIInvokePattern, UIRangeValuePattern, UIScrollItemPattern, UIScrollPattern,
+    UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
-use uiautomation::types::{Handle, Point as UIPoint, ScrollAmount, TreeScope, UIProperty};
+use uiautomation::types::{ControlType, Handle, Point as UIPoint, ScrollAmount, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
@@ -31,8 +31,9 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     IsWindowEnabled, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanW,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    GetKeyboardState, MOUSEINPUT, MapVirtualKeyW, SendInput, SetKeyboardState, VIRTUAL_KEY, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumWindows, GW_OWNER, GetClassNameW,
@@ -42,7 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
     SendMessageTimeoutW, WM_NULL,
     SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, GWL_STYLE, GWL_EXSTYLE, GW_HWNDNEXT,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, GWL_STYLE,
+    GWL_EXSTYLE, GW_HWNDNEXT,
     WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -50,7 +52,8 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, Listed, OcrMode, OcrText, truncate};
 use super::typed;
-use super::{Desktop, DesktopError, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use super::{Button, Desktop, DesktopError, ElementAction, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use crate::apps;
 use crate::identity;
 use crate::keys::{self, Key, Named};
@@ -686,6 +689,56 @@ impl WindowsDesktop {
     /// cursor does not move. Only used for known-good Win32 classes; callers
     /// fall back to the cursor path when this returns false.
     fn background_click(x: f64, y: f64, right: bool) -> bool {
+        Self::background_button(x, y, if right { Button::Right } else { Button::Left }, Mods::default())
+    }
+
+    /// Run `act` with `mods` down in the key state of `hwnd`'s thread, and put
+    /// that state back after. Controls ask GetKeyState whether Ctrl or Shift
+    /// is held (a list box's ctrl-click does), not the message's MK_ bits, and
+    /// a thread's key state can only be set from a thread attached to its
+    /// input. `act` must deliver synchronously (SendMessage), so the control
+    /// reads the state while it is set. None if the thread cannot be attached.
+    fn with_thread_mods<T>(hwnd: HWND, mods: Mods, act: impl FnOnce() -> T) -> Option<T> {
+        if mods.is_empty() {
+            return Some(act());
+        }
+        let theirs = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let ours = unsafe { GetCurrentThreadId() };
+        if theirs == 0 || theirs == ours || !unsafe { AttachThreadInput(ours, theirs, true) }.as_bool() {
+            return None;
+        }
+        let mut saved = [0u8; 256];
+        let read = unsafe { GetKeyboardState(&mut saved) }.is_ok();
+        let mut held = saved;
+        for (on, keys) in [
+            (mods.shift, [VK_SHIFT, 0xA0]),
+            (mods.ctrl, [VK_CONTROL, 0xA2]),
+            (mods.alt, [VK_MENU, 0xA4]),
+        ] {
+            if on {
+                for key in keys {
+                    held[key as usize] |= 0x80;
+                }
+            }
+        }
+        let set = read && unsafe { SetKeyboardState(&held) }.is_ok();
+        let result = set.then(act);
+        if set {
+            let _ = unsafe { SetKeyboardState(&saved) };
+        }
+        let _ = unsafe { AttachThreadInput(ours, theirs, false) };
+        result
+    }
+
+    /// A mouse message delivered now, while a held key state is in place.
+    fn send_now(hwnd: HWND, message: u32, wparam: usize, lparam: LPARAM) -> bool {
+        unsafe { SendMessageTimeoutW(hwnd, message, WPARAM(wparam), lparam, SMTO_ABORTIFHUNG, 1000, None) }.0 != 0
+    }
+
+    /// `background_click` for any button, with modifier keys held (see
+    /// `with_thread_mods`) and their MK_ bits in the messages.
+    fn background_button(x: f64, y: f64, button: Button, mods: Mods) -> bool {
+        let mk = mods.mk_bits();
         let sx = x.round() as i32;
         let sy = y.round() as i32;
         let Some(hwnd) = Self::hwnd_at_screen(sx, sy) else {
@@ -700,16 +753,25 @@ impl WindowsDesktop {
         }
         let client = message_point(hwnd, client);
         let lp = Self::pack_client_lparam(client.x, client.y);
-        // MK_LBUTTON = 0x0001, MK_RBUTTON = 0x0002
-        let (down, up, mk) = if right {
-            (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize)
-        } else {
-            (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize)
+        // MK_LBUTTON = 0x0001, MK_RBUTTON = 0x0002, MK_MBUTTON = 0x0010
+        let (down, up, held) = match button {
+            Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize),
+            Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x0010usize),
+            Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize),
         };
+        if !mods.is_empty() {
+            return Self::with_thread_mods(hwnd, mods, || {
+                let _ = Self::send_now(hwnd, WM_MOUSEMOVE, mk, lp);
+                let down_ok = Self::send_now(hwnd, down, held | mk, lp);
+                let up_ok = Self::send_now(hwnd, up, mk, lp);
+                down_ok && up_ok
+            })
+            .unwrap_or(false);
+        }
         // Prime hover state; some controls ignore down without a prior move.
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lp) };
-        let down_ok = unsafe { PostMessageW(Some(hwnd), down, WPARAM(mk), lp) }.is_ok();
-        let up_ok = unsafe { PostMessageW(Some(hwnd), up, WPARAM(0), lp) }.is_ok();
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(mk), lp) };
+        let down_ok = unsafe { PostMessageW(Some(hwnd), down, WPARAM(held | mk), lp) }.is_ok();
+        let up_ok = unsafe { PostMessageW(Some(hwnd), up, WPARAM(mk), lp) }.is_ok();
         down_ok && up_ok
     }
 
@@ -744,6 +806,120 @@ impl WindowsDesktop {
             ));
         }
         Ok(())
+    }
+
+    /// Hold modifier keys with real input around `act`, releasing them whatever
+    /// happens so none is left down.
+    fn with_held_mods<T>(mods: Mods, act: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut keys = Vec::new();
+        if mods.shift {
+            keys.push(VK_SHIFT);
+        }
+        if mods.ctrl {
+            keys.push(VK_CONTROL);
+        }
+        if mods.alt {
+            keys.push(VK_MENU);
+        }
+        if keys.is_empty() {
+            return act();
+        }
+        let down: Vec<INPUT> = keys.iter().map(|vk| vk_input(*vk, false, false)).collect();
+        send_inputs(&down)?;
+        let result = act();
+        let up: Vec<INPUT> = keys.iter().rev().map(|vk| vk_input(*vk, false, true)).collect();
+        let released = send_inputs(&up);
+        let value = result?;
+        released?;
+        Ok(value)
+    }
+
+    fn control_condition(&self, control: ControlType) -> Result<UICondition> {
+        self.automation
+            .create_property_condition(UIProperty::ControlType, Variant::from(control as i32), None)
+            .map_err(|error| DesktopError::new(format!("UI Automation refused a query: {error}")))
+    }
+
+    fn menu_items_under(&self, container: &UIElement) -> Vec<UIElement> {
+        let Ok(items) = self.control_condition(ControlType::MenuItem) else { return Vec::new() };
+        container.find_all(TreeScope::Children, &items).unwrap_or_default()
+    }
+
+    /// The menu a menu item opened: the item itself when its entries are its
+    /// children (WinForms, WPF), a menu under it, or a menu window the app
+    /// opened at the top level (classic Win32 menus), not one already walked.
+    fn submenu_of(&self, item: &UIElement, pid: u32, title: &str, seen: &[Vec<i32>]) -> Option<UIElement> {
+        let menus = self.control_condition(ControlType::Menu).ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            if !self.menu_items_under(item).is_empty() {
+                return Some(item.clone());
+            }
+            if let Ok(menu) = item.find_first(TreeScope::Children, &menus)
+                && !self.menu_items_under(&menu).is_empty()
+            {
+                return Some(menu);
+            }
+            if let Ok(root) = self.automation.get_root_element() {
+                let popups: Vec<UIElement> = root
+                    .find_all(TreeScope::Children, &menus)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|popup| popup.get_process_id().ok() == Some(pid))
+                    .filter(|popup| popup.get_runtime_id().map_or(true, |id| !seen.contains(&id)))
+                    .filter(|popup| !self.menu_items_under(popup).is_empty())
+                    .collect();
+                if let Some(named) = popups.iter().find(|popup| popup.get_name().is_ok_and(|name| menu_matches(&name, title))) {
+                    return Some(named.clone());
+                }
+                if let Some(first) = popups.into_iter().next() {
+                    return Some(first);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+
+    /// A classic slider, scroll bar or spin control's own window, for stepping
+    /// it with arrow keys sent to that window when it exposes no RangeValue
+    /// pattern (a WinForms TrackBar does not). Up/down for spinners.
+    fn stepper_window(element: &UIElement) -> Option<(HWND, bool)> {
+        let control = element.get_control_type().ok()?;
+        let vertical = match control {
+            ControlType::Slider | ControlType::ScrollBar => false,
+            ControlType::Spinner => true,
+            _ => return None,
+        };
+        let window: HWND = element.get_native_window_handle().ok()?.into();
+        (!window.0.is_null()).then_some((window, vertical))
+    }
+
+    /// The portable actions an element's patterns support.
+    fn supported_actions(element: &UIElement) -> Vec<ElementAction> {
+        let mut supported = Vec::new();
+        if element.get_pattern::<UIInvokePattern>().is_ok() {
+            supported.push(ElementAction::Press);
+        }
+        if element.get_pattern::<UITogglePattern>().is_ok() {
+            supported.push(ElementAction::Toggle);
+        }
+        if element.get_pattern::<UIExpandCollapsePattern>().is_ok() {
+            supported.extend([ElementAction::Expand, ElementAction::Collapse]);
+        }
+        if element.get_pattern::<UISelectionItemPattern>().is_ok() {
+            supported.push(ElementAction::Select);
+        }
+        if element.get_pattern::<UIRangeValuePattern>().is_ok() || Self::stepper_window(element).is_some() {
+            supported.extend([ElementAction::Increment, ElementAction::Decrement]);
+        }
+        if element.get_pattern::<UIScrollItemPattern>().is_ok() {
+            supported.push(ElementAction::ScrollIntoView);
+        }
+        supported.push(ElementAction::Raise);
+        supported
     }
 
     /// Drag with the real cursor: press at `from`, move there in steps, release
@@ -789,6 +965,12 @@ impl WindowsDesktop {
     /// Drag inside one classic Win32 control with posted messages, so the
     /// user's cursor stays put. Both ends must land in the same window.
     fn background_drag(from: (f64, f64), to: (f64, f64)) -> bool {
+        Self::background_drag_with(from, to, Mods::default())
+    }
+
+    /// `background_drag` with modifier keys held (see `with_thread_mods`).
+    fn background_drag_with(from: (f64, f64), to: (f64, f64), mods: Mods) -> bool {
+        let mk = mods.mk_bits();
         let start = (from.0.round() as i32, from.1.round() as i32);
         let end = (to.0.round() as i32, to.1.round() as i32);
         let Some(hwnd) = Self::hwnd_at_screen(start.0, start.1) else {
@@ -810,22 +992,40 @@ impl WindowsDesktop {
             return false;
         };
         const MK_LBUTTON: usize = 0x0001;
+        if !mods.is_empty() {
+            return Self::with_thread_mods(hwnd, mods, || {
+                let mut delivered = Self::send_now(hwnd, WM_MOUSEMOVE, mk, down_at)
+                    && Self::send_now(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | mk, down_at);
+                let steps = 12;
+                for step in 1..=steps {
+                    let t = f64::from(step) / f64::from(steps);
+                    let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
+                    let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
+                    if let Some(at) = client(x, y) {
+                        delivered &= Self::send_now(hwnd, WM_MOUSEMOVE, MK_LBUTTON | mk, at);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                delivered && Self::send_now(hwnd, WM_LBUTTONUP, mk, up_at)
+            })
+            .unwrap_or(false);
+        }
         let post = |message, wparam: usize, lparam| unsafe {
             PostMessageW(Some(hwnd), message, WPARAM(wparam), lparam)
         }
         .is_ok();
-        let mut delivered = post(WM_MOUSEMOVE, 0, down_at) && post(WM_LBUTTONDOWN, MK_LBUTTON, down_at);
+        let mut delivered = post(WM_MOUSEMOVE, mk, down_at) && post(WM_LBUTTONDOWN, MK_LBUTTON | mk, down_at);
         let steps = 12;
         for step in 1..=steps {
             let t = f64::from(step) / f64::from(steps);
             let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
             let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
             if let Some(at) = client(x, y) {
-                delivered &= post(WM_MOUSEMOVE, MK_LBUTTON, at);
+                delivered &= post(WM_MOUSEMOVE, MK_LBUTTON | mk, at);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        delivered && post(WM_LBUTTONUP, 0, up_at)
+        delivered && post(WM_LBUTTONUP, mk, up_at)
     }
 
     /// Scroll through UI Automation: the nearest ScrollPattern at or above the
@@ -864,6 +1064,12 @@ impl WindowsDesktop {
     /// Post wheel messages to the classic Win32 control under a point, one per
     /// notch, without moving the cursor. Wheel messages carry screen coordinates.
     fn post_wheel(x: f64, y: f64, horizontal: i32, vertical: i32) -> bool {
+        Self::post_wheel_with(x, y, horizontal, vertical, Mods::default())
+    }
+
+    /// `post_wheel` with modifier keys held (see `with_thread_mods`).
+    fn post_wheel_with(x: f64, y: f64, horizontal: i32, vertical: i32, mods: Mods) -> bool {
+        let mk = mods.mk_bits();
         let (sx, sy) = (x.round() as i32, y.round() as i32);
         let Some(hwnd) = Self::hwnd_at_screen(sx, sy) else {
             return false;
@@ -878,8 +1084,14 @@ impl WindowsDesktop {
             (WM_MOUSEWHEEL, vertical)
         };
         let notch = (delta.signum() * WHEEL_DELTA) as i16 as u16 as usize;
+        if !mods.is_empty() {
+            return Self::with_thread_mods(hwnd, mods, || {
+                (0..delta.unsigned_abs()).all(|_| Self::send_now(hwnd, message, (notch << 16) | mk, lparam))
+            })
+            .unwrap_or(false);
+        }
         (0..delta.unsigned_abs()).all(|_| {
-            unsafe { PostMessageW(Some(hwnd), message, WPARAM(notch << 16), lparam) }.is_ok()
+            unsafe { PostMessageW(Some(hwnd), message, WPARAM((notch << 16) | mk), lparam) }.is_ok()
         })
     }
 
@@ -1381,6 +1593,12 @@ const VK_LWIN: u16 = 0x5B;
 /// Unknown modifiers are rejected (except `fn`, which has no synthetic
 /// equivalent and is intentionally ignored) so a typo like `ctl` cannot
 /// silently send the bare key while reporting success.
+/// 5 → "5", 2.5 → "2.5": a range value as the result says it.
+fn trim_number(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn modifier_vks(modifiers: &[String]) -> Result<Vec<u16>> {
     let mut held = Vec::new();
     for modifier in modifiers {
@@ -2193,6 +2411,255 @@ impl Desktop for WindowsDesktop {
         Ok(format!(
             "dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor"
         ))
+    }
+
+    fn click_with(&mut self, target: Point, click_count: u32, button: Button, mods: Mods) -> Result<String> {
+        let (x, y) = self.point_coordinates(target)?;
+        self.input_window = Self::root_at(x, y).map(|root| root.0 as isize);
+        AgentCursor::shared().press(x, y);
+        let what = match target {
+            Point::Element(id) => format!("e{id}"),
+            Point::Screen(..) => format!("at ({x:.0}, {y:.0})"),
+        };
+        let extras = format!("{}{}", count_suffix(click_count), describe_extras(button, mods));
+        // Held keys go into the target thread's key state (with_thread_mods);
+        // double clicks need real input.
+        if !identity::remote_control()
+            && click_count <= 1
+            && Self::background_button(x, y, button, mods)
+        {
+            return Ok(format!("clicked {what} in background{extras}"));
+        }
+        Self::jump_cursor(x, y)?;
+        let (down, up) = match button {
+            Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        };
+        Self::with_held_mods(mods, || {
+            for _ in 0..click_count.max(1) {
+                Self::mouse_button(down)?;
+                Self::mouse_button(up)?;
+            }
+            Ok(())
+        })?;
+        Ok(format!("clicked {what} via cursor{extras}"))
+    }
+
+    fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.drag(from, to);
+        }
+        let (from_x, from_y) = self.point_coordinates(from)?;
+        let (to_x, to_y) = self.point_coordinates(to)?;
+        let extras = describe_extras(Button::Left, mods);
+        AgentCursor::shared().show(from_x, from_y);
+        if !identity::remote_control()
+            && Self::background_drag_with((from_x, from_y), (to_x, to_y), mods)
+        {
+            AgentCursor::shared().press(to_x, to_y);
+            return Ok(format!("dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) in background{extras}"));
+        }
+        AgentCursor::shared().press(to_x, to_y);
+        Self::with_held_mods(mods, || Self::cursor_drag((from_x, from_y), (to_x, to_y)))
+            .map_err(|error| DesktopError::new(format!("drag failed: {error}")))?;
+        Ok(format!("dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor{extras}"))
+    }
+
+    fn scroll_with(&mut self, direction: ScrollDirection, amount: i32, element: Option<u32>, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.scroll(direction, amount, element);
+        }
+        let (horizontal, vertical) = direction.deltas(amount);
+        let label = format!("scrolled {direction:?} by {amount}").to_lowercase();
+        let extras = describe_extras(Button::Left, mods);
+        let wheel = || -> Result<()> {
+            if horizontal != 0 {
+                Self::scroll_wheel(true, horizontal)?;
+            }
+            if vertical != 0 {
+                Self::scroll_wheel(false, vertical)?;
+            }
+            Ok(())
+        };
+        if let Some(id) = element {
+            let resolved = self.resolve(id)?;
+            let (x, y) = self.target_point(id, &resolved)?;
+            AgentCursor::shared().show(x, y);
+            if !identity::remote_control() && Self::post_wheel_with(x, y, horizontal, vertical, mods) {
+                return Ok(format!("{label} in background{extras}"));
+            }
+            Self::jump_cursor(x, y)?;
+            Self::with_held_mods(mods, wheel)?;
+            return Ok(format!("{label} via cursor{extras}"));
+        }
+        Self::with_held_mods(mods, wheel)?;
+        Ok(format!("{label} at the pointer{extras}"))
+    }
+
+    fn perform_action(&mut self, id: u32, action: ElementAction) -> Result<String> {
+        let Target::Element { element, window, .. } = self.resolve(id)? else {
+            return Err(outline::ocr_id_error(id));
+        };
+        let role = element.get_control_type().map(|control| format!("{control:?}")).unwrap_or_default();
+        let name = element.get_name().unwrap_or_default();
+        let unsupported = || unsupported_action(action, id, &role, &name, &Self::supported_actions(&element));
+        let failed = |error: uiautomation::Error| DesktopError::new(format!("{} e{id} failed: {error}", action.name()));
+        let done = |detail: String| format!("{} e{id}{detail}", action.past());
+        match action {
+            ElementAction::Press => {
+                if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
+                    invoke.invoke().map_err(failed)?;
+                } else if let Ok(toggle) = element.get_pattern::<UITogglePattern>() {
+                    toggle.toggle().map_err(failed)?;
+                } else if let Ok(item) = element.get_pattern::<UISelectionItemPattern>() {
+                    item.select().map_err(failed)?;
+                } else {
+                    return Err(unsupported());
+                }
+                Ok(done(String::new()))
+            }
+            ElementAction::Toggle => {
+                let toggle = element.get_pattern::<UITogglePattern>().map_err(|_| unsupported())?;
+                toggle.toggle().map_err(failed)?;
+                let now = toggle.get_toggle_state().map(|state| format!(" (now {})", format!("{state:?}").to_lowercase()));
+                Ok(done(now.unwrap_or_default()))
+            }
+            ElementAction::Expand | ElementAction::Collapse => {
+                let pattern = element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| unsupported())?;
+                if action == ElementAction::Expand { pattern.expand() } else { pattern.collapse() }.map_err(failed)?;
+                Ok(done(String::new()))
+            }
+            ElementAction::Select => {
+                element.get_pattern::<UISelectionItemPattern>().map_err(|_| unsupported())?.select().map_err(failed)?;
+                Ok(done(String::new()))
+            }
+            ElementAction::ScrollIntoView => {
+                element.get_pattern::<UIScrollItemPattern>().map_err(|_| unsupported())?.scroll_into_view().map_err(failed)?;
+                Ok(done(String::new()))
+            }
+            ElementAction::Increment | ElementAction::Decrement if element.get_pattern::<UIRangeValuePattern>().is_err() => {
+                let (control, vertical) = Self::stepper_window(&element).ok_or_else(unsupported)?;
+                // VK_RIGHT/VK_LEFT, or VK_UP/VK_DOWN for a spinner.
+                let key: usize = match (action == ElementAction::Increment, vertical) {
+                    (true, false) => 0x27,
+                    (false, false) => 0x25,
+                    (true, true) => 0x26,
+                    (false, true) => 0x28,
+                };
+                let sent = Self::send_now(control, 0x0100 /* WM_KEYDOWN */, key, LPARAM(1))
+                    && Self::send_now(control, 0x0101 /* WM_KEYUP */, key, LPARAM((1 | (0xC000_0000u32 as i64)) as isize));
+                if !sent {
+                    return Err(DesktopError::new(format!("{} e{id} failed: its window did not take the key", action.name())));
+                }
+                let now = element.get_pattern::<UIValuePattern>().and_then(|value| value.get_value()).ok();
+                Ok(done(now.filter(|now| !now.is_empty()).map(|now| format!(" (now {now})")).unwrap_or_default()))
+            }
+            ElementAction::Increment | ElementAction::Decrement => {
+                let range = element.get_pattern::<UIRangeValuePattern>().map_err(|_| unsupported())?;
+                let value = range.get_value().map_err(failed)?;
+                let step = [range.get_small_change().unwrap_or(0.0), range.get_large_change().unwrap_or(0.0), 1.0]
+                    .into_iter()
+                    .find(|step| step.is_finite() && *step > 0.0)
+                    .unwrap_or(1.0);
+                let target = if action == ElementAction::Increment { value + step } else { value - step };
+                let low = range.get_minimum().unwrap_or(f64::MIN);
+                let high = range.get_maximum().unwrap_or(f64::MAX);
+                let target = target.clamp(low.min(high), high.max(low));
+                range.set_value(target).map_err(failed)?;
+                let now = range.get_value().unwrap_or(target);
+                Ok(done(format!(" to {}", trim_number(now))))
+            }
+            ElementAction::Raise => {
+                crate::policy::check_foreground("bring a window to the front")?;
+                if !bring_forward(window) {
+                    return Err(DesktopError::new(format!("could not bring the window of e{id} forward")));
+                }
+                Ok(done(String::new()))
+            }
+            ElementAction::ShowMenu => Err(DesktopError::new(format!(
+                "show_menu has no UI Automation equivalent on Windows — use right_click on e{id}"
+            ))),
+            ElementAction::Confirm | ElementAction::Cancel => Err(unsupported()),
+        }
+    }
+
+    fn invoke_menu(&mut self, app: &str, path: &[String]) -> Result<String> {
+        let pid = apps::resolve_pid(app)?;
+        let bars = self.control_condition(ControlType::MenuBar)?;
+        // A classic window has two menu bars: its title bar's system menu and
+        // the app's own. Only the app's counts.
+        let bar = Self::top_level_windows(pid).into_iter().find_map(|window| {
+            let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
+            root.find_all(TreeScope::Descendants, &bars)
+                .ok()?
+                .into_iter()
+                .find(|bar| !bar.get_name().unwrap_or_default().to_lowercase().contains("system"))
+        });
+        let mut container = bar.ok_or_else(|| {
+            DesktopError::new(format!(
+                "{app} exposes no menu bar to UI Automation — use press_key with the item's keyboard shortcut, or click it"
+            ))
+        })?;
+        let close = |opened: &[UIElement]| {
+            for item in opened.iter().rev() {
+                if let Ok(pattern) = item.get_pattern::<UIExpandCollapsePattern>() {
+                    let _ = pattern.collapse();
+                }
+            }
+        };
+        let mut opened: Vec<UIElement> = Vec::new();
+        let mut seen: Vec<Vec<i32>> = Vec::new();
+        for (index, wanted) in path.iter().enumerate() {
+            let items = self.menu_items_under(&container);
+            let names: Vec<String> = items.iter().map(|item| item.get_name().unwrap_or_default()).collect();
+            let Some(at) = names.iter().position(|name| menu_matches(name, wanted)) else {
+                close(&opened);
+                return Err(menu_missing(wanted, index.checked_sub(1).map(|parent| path[parent].as_str()), &names));
+            };
+            let item = items[at].clone();
+            if !item.is_enabled().unwrap_or(true) {
+                close(&opened);
+                return Err(DesktopError::new(format!(
+                    "\"{}\" is disabled right now — nothing was chosen",
+                    names[at]
+                )));
+            }
+            if index + 1 == path.len() {
+                let chosen = if let Ok(invoke) = item.get_pattern::<UIInvokePattern>() {
+                    invoke.invoke().is_ok()
+                } else if let Ok(toggle) = item.get_pattern::<UITogglePattern>() {
+                    toggle.toggle().is_ok()
+                } else if let Ok(pattern) = item.get_pattern::<UIExpandCollapsePattern>() {
+                    pattern.expand().is_ok()
+                } else {
+                    false
+                };
+                if !chosen {
+                    close(&opened);
+                    return Err(DesktopError::new(format!("\"{}\" could not be chosen", names[at])));
+                }
+                return Ok(format!("chose {}", menu_trail(path)));
+            }
+            let expanded = item.get_pattern::<UIExpandCollapsePattern>().and_then(|pattern| pattern.expand()).is_ok()
+                || item.get_pattern::<UIInvokePattern>().and_then(|pattern| pattern.invoke()).is_ok();
+            if !expanded {
+                close(&opened);
+                return Err(DesktopError::new(format!("\"{}\" did not open its menu", names[at])));
+            }
+            opened.push(item.clone());
+            if let Ok(id) = container.get_runtime_id() {
+                seen.push(id);
+            }
+            container = match self.submenu_of(&item, pid, &names[at], &seen) {
+                Some(menu) => menu,
+                None => {
+                    close(&opened);
+                    return Err(DesktopError::new(format!("\"{}\" opened no menu that could be read", names[at])));
+                }
+            };
+        }
+        Err(DesktopError::new("path is empty"))
     }
 
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String> {
