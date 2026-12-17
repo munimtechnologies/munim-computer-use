@@ -44,6 +44,8 @@ static FADE_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 static FADE_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static CMD_TX: OnceLock<Sender<Cmd>> = OnceLock::new();
 static UI_LIVE: AtomicBool = AtomicBool::new(false);
+/// point_at keeps the pointer up until at least this time (ms since the epoch).
+static HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 enum Cmd {
     Move { x: f64, y: f64, press: bool },
@@ -87,11 +89,30 @@ impl AgentCursor {
         }
     }
 
+    /// Whether the overlay is on (not `COMPUTER_USE_AGENT_CURSOR=0`, not remote control).
+    pub fn enabled(&self) -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    /// point_at: fly to a spot and stay there for `hold`. Linux draws no
+    /// caption; the label is shown on macOS and Windows only.
+    pub fn point(&self, x: f64, y: f64, _label: Option<&str>, hold: Duration) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        HOLD_UNTIL_MS.store(
+            now_unix_ms().saturating_add(hold.as_millis() as u64),
+            Ordering::SeqCst,
+        );
+        move_and_wait(x, y, false);
+    }
+
     pub fn hide(&self) {
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
         TASK_HIDE_GEN.fetch_add(1, Ordering::Relaxed);
+        HOLD_UNTIL_MS.store(0, Ordering::SeqCst);
         if let Ok(mut last) = LAST_POINT.lock() {
             *last = None;
         }
@@ -124,10 +145,11 @@ impl AgentCursor {
         let generation = TASK_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let delay = task_fade_grace();
         FADE_TARGET_GEN.store(generation, Ordering::SeqCst);
-        FADE_DEADLINE_MS.store(
-            now_unix_ms().saturating_add(delay.as_millis() as u64),
-            Ordering::SeqCst,
-        );
+        // A point_at hold outlasts the usual grace.
+        let deadline = now_unix_ms()
+            .saturating_add(delay.as_millis() as u64)
+            .max(HOLD_UNTIL_MS.load(Ordering::SeqCst));
+        FADE_DEADLINE_MS.store(deadline, Ordering::SeqCst);
         ensure_fade_watcher();
     }
 }
@@ -215,17 +237,9 @@ fn move_no_wait(x: f64, y: f64) {
     });
 }
 
-/// Approximate flight time for the curved path so clicks wait until landing.
+/// How long an action waits for the pointer, by `COMPUTER_USE_SPEED`.
 fn travel_wait_micros(from: Option<(f64, f64)>, x: f64, y: f64) -> u64 {
-    let Some((fx, fy)) = from else {
-        return 100_000;
-    };
-    let dist = (x - fx).hypot(y - fy);
-    if dist < 2.0 {
-        return 60_000;
-    }
-    let seconds = (0.10 + dist / 1800.0).clamp(0.12, 0.45);
-    ((seconds + 0.05) * 1_000_000.0) as u64
+    crate::speed::current().wait_micros(from, x, y)
 }
 
 fn agent_cursor_enabled() -> bool {
@@ -604,7 +618,7 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
     );
     let approach = (handle * 0.9).min((dist * 0.28).max(28.0));
     state.path_c2 = (x, y + approach);
-    state.path_duration = (0.10 + dist / 1800.0).clamp(0.12, 0.45);
+    state.path_duration = crate::speed::current().flight_seconds(dist);
     state.path_elapsed = 0.0;
     state.path_active = true;
     state.vel = (0.0, 0.0);

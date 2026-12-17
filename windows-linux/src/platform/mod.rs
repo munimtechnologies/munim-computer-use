@@ -266,6 +266,12 @@ pub trait Desktop {
     fn right_click(&mut self, target: Point) -> Result<String>;
     /// Park the pointer on a target without pressing, for hover-revealed UI.
     fn hover(&mut self, target: Point) -> Result<String>;
+    /// The screen point a target resolves to, the same way `hover` resolves it,
+    /// without sending anything (point_at).
+    fn locate(&mut self, target: Point) -> Result<(f64, f64)> {
+        let _ = target;
+        Err(DesktopError::new("point_at is not available on this platform"))
+    }
     fn drag(&mut self, from: Point, to: Point) -> Result<String>;
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String>;
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String>;

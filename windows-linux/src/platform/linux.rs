@@ -1444,6 +1444,11 @@ impl Desktop for LinuxDesktop {
         Ok(format!("right-clicked at ({x:.0}, {y:.0}) via cursor"))
     }
 
+    fn locate(&mut self, target: Point) -> Result<(f64, f64)> {
+        self.ensure_accessibility();
+        self.point_coordinates(target)
+    }
+
     fn hover(&mut self, target: Point) -> Result<String> {
         self.ensure_accessibility();
         let (x, y) = self.point_coordinates(target)?;

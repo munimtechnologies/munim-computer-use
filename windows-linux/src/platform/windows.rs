@@ -2154,6 +2154,10 @@ impl Desktop for WindowsDesktop {
         Ok(format!("right-clicked at ({x:.0}, {y:.0}) via cursor"))
     }
 
+    fn locate(&mut self, target: Point) -> Result<(f64, f64)> {
+        self.point_coordinates(target)
+    }
+
     fn hover(&mut self, target: Point) -> Result<String> {
         let (x, y) = self.point_coordinates(target)?;
         AgentCursor::shared().show(x, y);
