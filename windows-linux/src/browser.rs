@@ -802,7 +802,7 @@ const HANDOVER_RETRY: &str = "retry in a few seconds (browser_list_tabs with the
 /// Browser commands that only look, so one the bridge lost on the way can be
 /// sent again without doing anything twice (#116).
 fn safe_to_repeat(command: &str) -> bool {
-    matches!(command, "list_tabs" | "snapshot" | "read" | "screenshot" | "page_errors")
+    matches!(command, "list_tabs" | "snapshot" | "read" | "screenshot" | "page_errors" | "console" | "network")
 }
 const RETRY_ONCE: &str ="retry once in a few seconds (browser_list_tabs with the same session_id shows the link is \
      back). The interrupted action may or may not have happened: check with browser_snapshot before repeating \
@@ -933,10 +933,22 @@ impl BrowserBridge {
                 return Err("session_id must be a nonblank string of at most 128 characters".into());
             }
         }
+        check_arguments(command, args)?;
         // Local paths are checked here, on the machine running Chrome, before
         // anything reaches the extension.
         if command == "upload_file" {
             check_upload_paths(args)?;
+        }
+        // browser_evaluate runs code with the page's own access, so it is off
+        // until the user turns it on in policy.json; no argument can.
+        if command == "evaluate" {
+            let policy = crate::policy::current();
+            if let Some(error) = policy.error() {
+                return Err(format!("{error} — fix it before using the browser"));
+            }
+            if !policy.evaluate_allowed() {
+                return Err(crate::policy::evaluate_off_message());
+            }
         }
         if !self.connected() {
             self.hub.await_startup();
@@ -956,6 +968,12 @@ impl BrowserBridge {
             && let Some(map) = params.as_object_mut()
         {
             map.insert("sites".into(), policy.sites_json());
+        }
+        if command == "evaluate"
+            && policy.evaluate_allowed()
+            && let Some(map) = params.as_object_mut()
+        {
+            map.insert("evaluateAllowed".into(), json!(true));
         }
         // Raising the tab's window takes the screen from the user: the one
         // browser call the user's "foreground" rule covers (#55).
@@ -1477,10 +1495,71 @@ fn call_timeout(command: &str, args: &Value, sites_ask: bool) -> Duration {
         // The extension's site approval prompt waits up to two minutes.
         timeout = timeout.max(Duration::from_secs(120) + PROMPT_GRACE);
     }
-    if args.get("return_state").and_then(Value::as_bool) == Some(true) || args.get("wait_for_selector").is_some() {
+    if args.get("return_state").and_then(Value::as_bool) == Some(true)
+        || READINESS_CONDITIONS.iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+    {
         timeout += Duration::from_secs(15);
     }
+    if command == "evaluate" {
+        // The expression's own budget (at most 10 s) runs inside the call.
+        let budget = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).min(10_000);
+        timeout += Duration::from_millis(budget);
+    }
     timeout
+}
+
+/// The readiness conditions an action (with return_state) or browser_snapshot
+/// may wait for; at most one per call.
+const READINESS_CONDITIONS: [&str; 3] = ["wait_for_selector", "wait_for_text", "wait_for_text_gone"];
+
+/// Commands whose readiness wait only runs with return_state=true.
+fn is_action(command: &str) -> bool {
+    matches!(
+        command,
+        "click" | "hover" | "type" | "fill" | "select_option" | "upload_file" | "press" | "navigate" | "scroll" | "drag"
+    )
+}
+
+/// Arguments the extension would refuse anyway, checked here so the reply is
+/// immediate and worded the same on every platform: one readiness condition
+/// at most, text waits of 1–500 characters, a condition on an action only with
+/// return_state, and browser_navigate's url only with action url.
+fn check_arguments(command: &str, args: &Value) -> Result<(), String> {
+    let given: Vec<&str> =
+        READINESS_CONDITIONS.iter().copied().filter(|key| args.get(*key).is_some_and(|value| !value.is_null())).collect();
+    if given.len() > 1 {
+        return Err(format!("pass at most one of wait_for_selector, wait_for_text and wait_for_text_gone (got {})", given.join(" and ")));
+    }
+    for key in ["wait_for_text", "wait_for_text_gone"] {
+        if let Some(value) = args.get(key).filter(|value| !value.is_null()) {
+            let ok = value.as_str().is_some_and(|text| {
+                let count = text.chars().count();
+                !text.trim().is_empty() && count <= 500
+            });
+            if !ok {
+                return Err(format!("{key} must be nonempty text of at most 500 characters"));
+            }
+        }
+    }
+    if let Some(key) = given.first()
+        && is_action(command)
+        && args.get("return_state").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(format!("{key} requires return_state=true on actions"));
+    }
+    if command == "navigate" {
+        let url = args.get("url").filter(|value| !value.is_null());
+        match args.get("action").and_then(Value::as_str).unwrap_or("url") {
+            "url" if url.is_none() => return Err("missing required argument 'url' (or pass action back, forward or reload)".into()),
+            "url" => {}
+            "back" | "forward" | "reload" if url.is_some() => {
+                return Err("url is only for action url — leave it out for back, forward and reload".into());
+            }
+            "back" | "forward" | "reload" => {}
+            other => return Err(format!("action must be url, back, forward or reload (got {other})")),
+        }
+    }
+    Ok(())
 }
 
 /// Translate tool arguments into the extension's parameter names.
@@ -1493,7 +1572,11 @@ fn normalise(_command: &str, args: &Value) -> Value {
     if let Some(session) = args.get("session_id").filter(|v| !v.is_null()) {
         map.insert("sessionId".into(), session.clone());
     }
-    for key in ["url", "text", "key", "modifiers", "index", "x", "y", "all", "query", "offset", "limit", "fields", "reason", "paths", "action", "format", "quality", "values"] {
+    for key in [
+        "url", "text", "key", "modifiers", "index", "x", "y", "all", "query", "offset", "limit", "fields", "reason", "paths",
+        "action", "format", "quality", "values", "button", "direction", "amount", "to", "steps", "levels", "pattern",
+        "filter", "types", "expression",
+    ] {
         if let Some(value) = args.get(key) {
             map.insert(key.into(), value.clone());
         }
@@ -1508,6 +1591,20 @@ fn normalise(_command: &str, args: &Value) -> Value {
         ("prompt_text", "promptText"),
         ("dialog_id", "dialogId"),
         ("max_width", "maxWidth"),
+        ("wait_for_text", "waitForText"),
+        ("wait_for_text_gone", "waitForTextGone"),
+        ("click_count", "clickCount"),
+        ("full_page", "fullPage"),
+        ("from_index", "fromIndex"),
+        ("from_x", "fromX"),
+        ("from_y", "fromY"),
+        ("to_index", "toIndex"),
+        ("to_x", "toX"),
+        ("to_y", "toY"),
+        ("failed_only", "failedOnly"),
+        ("request_id", "requestId"),
+        ("include_body", "includeBody"),
+        ("timeout_ms", "timeoutMs"),
     ] {
         if let Some(value) = args.get(from) {
             map.insert(to.into(), value.clone());
@@ -1620,6 +1717,8 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
             }
         }
         "snapshot" => format!("{}{}", describe_readiness(result), describe_snapshot(result)),
+        // The extension words these itself, so both servers print the same.
+        "console" | "network" | "evaluate" => extension_text(command, result),
         "read" => describe_read(result),
         "page_errors" => describe_page_errors(result, args),
         "handle_dialog" => describe_handled_dialog(result, args),
@@ -1701,11 +1800,15 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
                     }
                     line
                 }
-                "navigate" => format!(
-                    "navigated tab {tab} to {}{}",
-                    args.get("url").and_then(Value::as_str).unwrap_or(""),
-                    note_suffix(result)
-                ),
+                "navigate" => match result.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                    Some(text) => format!("{text}{}", note_suffix(result)),
+                    None => format!(
+                        "navigated tab {tab} to {}{}",
+                        args.get("url").and_then(Value::as_str).unwrap_or(""),
+                        note_suffix(result)
+                    ),
+                },
+                "scroll" | "drag" => extension_text(other, result),
                 "select_tab" => describe_select(tab, result),
                 // An adopted tab comes back as a release, so say what happened.
                 "close_tab" if result.get("released").is_some() => {
@@ -1936,7 +2039,7 @@ fn describe_readiness(result: &Value) -> String {
         // rather than let the agent believe it waited or paged.
         let stale = result.get("snapshot").is_some()
             || (result.get("elements").is_some() && result.get("total").is_none());
-        return if stale { "note: the Chrome extension is older than this server, so wait_for_selector, offset and limit were ignored — update it and reload it at chrome://extensions.\n".to_string() } else { String::new() };
+        return if stale { "note: the Chrome extension is older than this server, so wait_for_selector, wait_for_text, offset and limit were ignored — update it and reload it at chrome://extensions.\n".to_string() } else { String::new() };
     };
     let status = readiness.get("status").and_then(Value::as_str).unwrap_or("unknown");
     let condition = readiness.get("condition").and_then(Value::as_str).unwrap_or("unknown");
@@ -1944,6 +2047,9 @@ fn describe_readiness(result: &Value) -> String {
     let mut line = format!("readiness: {status} ({condition}, {elapsed} ms)");
     if let Some(selector) = readiness.get("selector").and_then(Value::as_str) {
         line.push_str(&format!(" selector={selector}"));
+    }
+    if let Some(text) = readiness.get("text").and_then(Value::as_str) {
+        line.push_str(&format!(" text=\"{text}\""));
     }
     if let Some(frame) = readiness.get("frame").and_then(Value::as_str) {
         line.push_str(&format!(" in frame \"{frame}\""));
@@ -1986,6 +2092,26 @@ fn describe_browser_screenshot(tab: i64, result: &Value) -> String {
     let number = |key: &str| result.get(key).and_then(Value::as_f64);
     let mut line = format!("tab {tab} as Chrome shows it, captured in the background");
     match (number("width"), number("height"), number("cssWidth"), number("cssHeight")) {
+        // A full-page or element capture starts somewhere other than the
+        // viewport's corner: `clip` is that corner in viewport CSS px.
+        (Some(width), Some(height), Some(css_width), Some(css_height))
+            if css_width > 0.0 && result.get("clip").is_some_and(Value::is_object) =>
+        {
+            let ratio = format!("{:.3}", width / css_width);
+            let clip = &result["clip"];
+            let cx = clip.get("x").and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
+            let cy = clip.get("y").and_then(Value::as_f64).unwrap_or(0.0).round() as i64;
+            line.push_str(&format!(
+                ": {}×{} CSS px starting at viewport point ({cx}, {cy}); image {}×{} px ({ratio} px per CSS px). \
+                 To click something seen at image pixel (px, py): browser_click x = {cx} + px / {ratio}, \
+                 y = {cy} + py / {ratio} (viewport CSS px; a point outside the viewport needs browser_scroll first). \
+                 Prefer an index from browser_snapshot when the target is listed there.",
+                css_width.round() as i64,
+                css_height.round() as i64,
+                width.round() as i64,
+                height.round() as i64
+            ));
+        }
         (Some(width), Some(height), Some(css_width), Some(css_height)) if css_width > 0.0 => {
             let ratio = format!("{:.3}", width / css_width);
             line.push_str(&format!(
@@ -2263,6 +2389,18 @@ fn describe_open_tabs(result: &Value) -> String {
         lines.push("* = active in its window".to_string());
     }
     lines.join("\n")
+}
+
+/// The ready-made line the extension sends for scroll, drag, console, network
+/// and evaluate. An extension older than this server does not know these
+/// commands, so it never gets this far; an empty reply still reads sensibly.
+fn extension_text(command: &str, result: &Value) -> String {
+    result
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{command} ok"))
 }
 
 /// ` — note` for a reply that carries one (a dialog the action made the page
@@ -3123,6 +3261,109 @@ mod tests {
     }
 
     #[test]
+    fn new_0_19_arguments_reach_the_extension_in_camel_case() {
+        let params = normalise(
+            "drag",
+            &json!({
+                "tab_id": 3, "from_index": 1, "from_x": 2.5, "from_y": 3.5, "to_index": 4, "to_x": 5, "to_y": 6,
+                "steps": 9, "button": "right", "click_count": 2, "full_page": true, "direction": "up", "amount": 3,
+                "to": "bottom", "levels": ["error"], "pattern": "boom", "filter": "/api", "failed_only": true,
+                "types": ["xhr"], "request_id": "12.3", "include_body": true, "max_chars": 500, "expression": "1+1",
+                "timeout_ms": 2000, "wait_for_text": "Done", "wait_for_text_gone": "Loading", "action": "back",
+                "query": "Save"
+            }),
+        );
+        for (key, value) in [
+            ("tabId", json!(3)), ("fromIndex", json!(1)), ("fromX", json!(2.5)), ("fromY", json!(3.5)),
+            ("toIndex", json!(4)), ("toX", json!(5)), ("toY", json!(6)), ("steps", json!(9)), ("button", json!("right")),
+            ("clickCount", json!(2)), ("fullPage", json!(true)), ("direction", json!("up")), ("amount", json!(3)),
+            ("to", json!("bottom")), ("levels", json!(["error"])), ("pattern", json!("boom")), ("filter", json!("/api")),
+            ("failedOnly", json!(true)), ("types", json!(["xhr"])), ("requestId", json!("12.3")),
+            ("includeBody", json!(true)), ("maxChars", json!(500)), ("expression", json!("1+1")),
+            ("timeoutMs", json!(2000)), ("waitForText", json!("Done")), ("waitForTextGone", json!("Loading")),
+            ("action", json!("back")), ("query", json!("Save")),
+        ] {
+            assert_eq!(params[key], value, "{key}");
+        }
+        for snake in ["from_index", "click_count", "full_page", "failed_only", "request_id", "include_body", "timeout_ms", "wait_for_text"] {
+            assert!(params.get(snake).is_none(), "{snake} leaked through");
+        }
+    }
+
+    #[test]
+    fn readiness_conditions_are_checked_before_sending() {
+        use super::check_arguments;
+        let two = check_arguments("snapshot", &json!({ "wait_for_selector": "#a", "wait_for_text": "Done" })).unwrap_err();
+        assert!(two.contains("at most one"), "{two}");
+        // null means absent, so it does not count as a second condition.
+        assert!(check_arguments("snapshot", &json!({ "wait_for_selector": "#a", "wait_for_text": null })).is_ok());
+        assert!(check_arguments("snapshot", &json!({ "wait_for_text_gone": "Loading…" })).is_ok());
+        let long = "x".repeat(501);
+        assert!(check_arguments("snapshot", &json!({ "wait_for_text": long })).unwrap_err().contains("at most 500"));
+        assert!(check_arguments("snapshot", &json!({ "wait_for_text": "  " })).is_err());
+        assert!(check_arguments("snapshot", &json!({ "wait_for_text": 7 })).is_err());
+        let action = check_arguments("scroll", &json!({ "wait_for_text": "More" })).unwrap_err();
+        assert_eq!(action, "wait_for_text requires return_state=true on actions");
+        assert!(check_arguments("drag", &json!({ "wait_for_text_gone": "Saving", "return_state": true })).is_ok());
+        // Read-only commands take no readiness and are left to the extension.
+        assert!(check_arguments("console", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn navigate_takes_url_or_a_history_action() {
+        use super::check_arguments;
+        assert!(check_arguments("navigate", &json!({ "url": "https://a.test" })).is_ok());
+        assert!(check_arguments("navigate", &json!({ "url": "https://a.test", "action": "url" })).is_ok());
+        assert!(check_arguments("navigate", &json!({ "action": "back" })).is_ok());
+        assert!(check_arguments("navigate", &json!({ "action": "reload", "url": null })).is_ok());
+        assert!(check_arguments("navigate", &json!({})).unwrap_err().contains("missing required argument 'url'"));
+        assert!(check_arguments("navigate", &json!({ "action": "url" })).is_err());
+        let both = check_arguments("navigate", &json!({ "action": "forward", "url": "https://a.test" })).unwrap_err();
+        assert!(both.contains("only for action url"), "{both}");
+        assert!(check_arguments("navigate", &json!({ "action": "sideways" })).unwrap_err().contains("url, back, forward or reload"));
+    }
+
+    #[test]
+    fn new_commands_print_the_extensions_own_words() {
+        for command in ["console", "network", "evaluate"] {
+            let line = describe(command, &json!({ "text": format!("{command}: 2 entries") }), &json!({ "tab_id": 1 }));
+            assert_eq!(line, format!("{command}: 2 entries"));
+        }
+        assert_eq!(describe("network", &json!({}), &json!({})), "network ok");
+        let scrolled = describe("scroll", &json!({ "text": "scrolled the page down 500 px — at the bottom" }), &json!({ "tab_id": 4 }));
+        assert_eq!(scrolled, "scrolled the page down 500 px — at the bottom");
+        // An action's return_state keeps the usual page-after rendering.
+        let with_state = describe(
+            "drag",
+            &json!({
+                "text": "dragged index 3 onto index 7",
+                "readiness": { "status": "met", "condition": "visible_text", "text": "Moved", "elapsedMs": 40 },
+                "snapshot": { "url": "https://a.test", "title": "A", "elements": [], "total": 0 }
+            }),
+            &json!({ "tab_id": 4 }),
+        );
+        assert!(with_state.starts_with("dragged index 3 onto index 7\n\n"), "{with_state}");
+        assert!(with_state.contains("readiness: met (visible_text, 40 ms) text=\"Moved\""), "{with_state}");
+        assert!(with_state.contains("page after the action"), "{with_state}");
+        // Navigation by history prints what the extension says happened.
+        let back = describe("navigate", &json!({ "text": "went back in tab 2 to https://a.test/" }), &json!({ "tab_id": 2, "action": "back" }));
+        assert_eq!(back, "went back in tab 2 to https://a.test/");
+        let old = describe("navigate", &json!({}), &json!({ "tab_id": 2, "url": "https://b.test" }));
+        assert_eq!(old, "navigated tab 2 to https://b.test");
+    }
+
+    #[test]
+    fn text_waits_and_evaluate_budgets_extend_the_call_timeout() {
+        assert_eq!(call_timeout("snapshot", &json!({ "wait_for_text": "Done" }), false), CALL_TIMEOUT + Duration::from_secs(15));
+        assert_eq!(call_timeout("snapshot", &json!({ "wait_for_text_gone": "Loading" }), false), CALL_TIMEOUT + Duration::from_secs(15));
+        assert_eq!(call_timeout("snapshot", &json!({ "wait_for_text": null }), false), CALL_TIMEOUT);
+        assert_eq!(call_timeout("evaluate", &json!({}), false), CALL_TIMEOUT + Duration::from_secs(5));
+        assert_eq!(call_timeout("evaluate", &json!({ "timeout_ms": 60000 }), false), CALL_TIMEOUT + Duration::from_secs(10));
+        assert!(super::safe_to_repeat("console") && super::safe_to_repeat("network"));
+        assert!(!super::safe_to_repeat("evaluate") && !super::safe_to_repeat("scroll") && !super::safe_to_repeat("drag"));
+    }
+
+    #[test]
     fn tool_arguments_are_renamed_for_the_extension() {
         // The tools speak snake_case; the extension speaks camelCase.
         let params = normalise("snapshot", &json!({ "tab_id": 7, "text": "hi" }));
@@ -3335,6 +3576,14 @@ mod tests {
              To click something seen at image pixel (px, py): browser_click x = px / 0.500, y = py / 0.500. \
              Prefer an index from browser_snapshot when the target is listed there."
         );
+        let clipped = describe_browser_screenshot(
+            7,
+            &json!({ "width": 1000, "height": 4000, "cssWidth": 500, "cssHeight": 2000, "clip": { "x": 0, "y": -300.4 } }),
+        );
+        assert!(clipped.contains("500×2000 CSS px starting at viewport point (0, -300)"), "{clipped}");
+        assert!(clipped.contains("image 1000×4000 px (2.000 px per CSS px)"), "{clipped}");
+        assert!(clipped.contains("browser_click x = 0 + px / 2.000, y = -300 + py / 2.000"), "{clipped}");
+        assert!(clipped.contains("needs browser_scroll first"), "{clipped}");
         let old = describe_browser_screenshot(7, &json!({ "data": "aGk=" }));
         assert!(old.contains("older than this server"), "{old}");
     }
