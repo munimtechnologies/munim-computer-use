@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+pub use crate::desktop_extra::{Button, ElementAction, Mods};
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(any(windows, target_os = "linux"))]
@@ -273,6 +275,37 @@ pub trait Desktop {
         Err(DesktopError::new("point_at is not available on this platform"))
     }
     fn drag(&mut self, from: Point, to: Point) -> Result<String>;
+    /// A click with a button other than left, or with modifier keys held
+    /// (shift-click, ctrl-click). Never an element's press action: it presses
+    /// at the element's position after the same hit test.
+    fn click_with(&mut self, target: Point, click_count: u32, button: Button, mods: Mods) -> Result<String> {
+        let _ = (target, click_count, button, mods);
+        Err(DesktopError::new("mouse buttons and modifier keys are not supported on this platform"))
+    }
+    /// A drag with modifier keys held (alt-drag to copy, shift-drag to constrain).
+    fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.drag(from, to);
+        }
+        Err(DesktopError::new("modifier keys on drags are not supported on this platform"))
+    }
+    /// Scrolling with modifier keys held (ctrl+wheel zooms in most apps).
+    fn scroll_with(&mut self, direction: ScrollDirection, amount: i32, element: Option<u32>, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.scroll(direction, amount, element);
+        }
+        Err(DesktopError::new("modifier keys on scrolling are not supported on this platform"))
+    }
+    /// One of an element's own accessibility actions (perform_action).
+    fn perform_action(&mut self, element: u32, action: ElementAction) -> Result<String> {
+        let _ = (element, action);
+        Err(DesktopError::new("perform_action is not available on this platform"))
+    }
+    /// Choose a menu-bar item by its path (invoke_menu).
+    fn invoke_menu(&mut self, app: &str, path: &[String]) -> Result<String> {
+        let _ = (app, path);
+        Err(DesktopError::new("invoke_menu is not available on this platform"))
+    }
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String>;
     fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<String>;
     fn scroll(

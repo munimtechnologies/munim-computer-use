@@ -108,9 +108,9 @@ pub fn newcomer<'a>(app: &Installed, before: &HashSet<u32>, now: &'a [AppInfo]) 
 
 /// Start `app`, then wait up to `wait` for its window. The reply names the
 /// running app to use with get_app_state, or says the launch is still loading.
-pub fn launch_and_wait(app: &Installed, wait: Duration) -> Result<String> {
+pub fn launch_and_wait(app: &Installed, wait: Duration, extra: &[String]) -> Result<String> {
     let before: HashSet<u32> = crate::apps::list_apps().unwrap_or_default().into_iter().map(|info| info.pid).collect();
-    start(app)?;
+    start(app, extra)?;
     let deadline = Instant::now() + wait;
     loop {
         std::thread::sleep(Duration::from_millis(250));
@@ -135,6 +135,13 @@ pub fn launch_and_wait(app: &Installed, wait: Duration) -> Result<String> {
             ));
         }
     }
+}
+
+/// Have an app that is already running open files or URLs: the same launch
+/// with the items as arguments, which single-instance apps hand to the copy
+/// that is running.
+pub fn open_in(app: &Installed, items: &[String]) -> Result<()> {
+    start(app, items)
 }
 
 // ── Windows ─────────────────────────────────────────────────────────────────
@@ -184,7 +191,10 @@ fn parse_start_apps(json: &str) -> Vec<Installed> {
 /// Start it the way its Start menu entry does: through the shell's app folder,
 /// which handles desktop programs and packaged apps alike.
 #[cfg(windows)]
-fn start(app: &Installed) -> Result<()> {
+fn start(app: &Installed, extra: &[String]) -> Result<()> {
+    if !extra.is_empty() {
+        return shell_execute(app, extra);
+    }
     std::process::Command::new("explorer.exe")
         .arg(format!("shell:AppsFolder\\{}", app.id))
         .stdin(std::process::Stdio::null())
@@ -192,6 +202,29 @@ fn start(app: &Installed) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+        .map_err(|error| DesktopError::new(format!("could not start {}: {error}", app.name)))
+}
+
+/// Start the Start menu entry with arguments: ShellExecuteEx on its
+/// `shell:AppsFolder` item passes them on, to a desktop program's command line
+/// or a packaged app's activation alike. (explorer.exe would drop them.)
+#[cfg(windows)]
+fn shell_execute(app: &Installed, extra: &[String]) -> Result<()> {
+    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let file = wide(&format!("shell:AppsFolder\\{}", app.id));
+    let parameters = wide(&crate::desktop_extra::windows_command_line(extra));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
         .map_err(|error| DesktopError::new(format!("could not start {}: {error}", app.name)))
 }
 
@@ -344,7 +377,7 @@ fn exec_command(exec: &str) -> Option<Vec<String>> {
 /// Run the entry's command detached from this server: its own process group,
 /// no shared stdio, so it outlives the server and never writes into MCP.
 #[cfg(target_os = "linux")]
-fn start(app: &Installed) -> Result<()> {
+fn start(app: &Installed, extra: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt as _;
     let (program, rest) = app
         .command
@@ -352,6 +385,7 @@ fn start(app: &Installed) -> Result<()> {
         .ok_or_else(|| DesktopError::new(format!("{} has no command to run", app.name)))?;
     std::process::Command::new(program)
         .args(rest)
+        .args(extra)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -367,7 +401,7 @@ pub fn installed() -> Result<Vec<Installed>> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn start(app: &Installed) -> Result<()> {
+fn start(app: &Installed, _extra: &[String]) -> Result<()> {
     Err(DesktopError::new(format!("cannot start {} on this platform", app.name)))
 }
 

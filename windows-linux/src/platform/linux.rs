@@ -23,7 +23,8 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use xcap::Window;
 
-use super::{Desktop, DesktopError, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use super::{Button, Desktop, DesktopError, ElementAction, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, OcrMode, truncate};
 use crate::apps;
@@ -31,6 +32,7 @@ use crate::keys::{Key, Named};
 
 /// X11 button numbers.
 const BUTTON_LEFT: u8 = 1;
+const BUTTON_MIDDLE: u8 = 2;
 const BUTTON_RIGHT: u8 = 3;
 const BUTTON_SCROLL_UP: u8 = 4;
 const BUTTON_SCROLL_DOWN: u8 = 5;
@@ -418,6 +420,107 @@ impl LinuxDesktop {
             Ok(false) => Err(DesktopError::new("the element refused its press action")),
             Err(error) => Err(DesktopError::new(format!("press failed: {error}"))),
         }
+    }
+
+    /// The keycodes of held modifier keys, in press order.
+    fn mod_keycodes(&self, mods: Mods) -> Result<Vec<Keycode>> {
+        let mut codes = Vec::new();
+        for (wanted, keysym, name) in [(mods.shift, 0xffe1u32, "Shift"), (mods.ctrl, 0xffe3, "Ctrl"), (mods.alt, 0xffe9, "Alt")] {
+            if !wanted {
+                continue;
+            }
+            let (code, _) = self.keycode_for(keysym)?.ok_or_else(|| {
+                DesktopError::new(format!("{name} is not on the current keyboard layout"))
+            })?;
+            codes.push(code);
+        }
+        Ok(codes)
+    }
+
+    fn press_keycodes(&self, codes: &[Keycode]) -> Result<()> {
+        for (index, code) in codes.iter().enumerate() {
+            if let Err(error) = self.key(*code, true) {
+                self.release_keycodes(&codes[..index]);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Release in reverse order, ignoring failures: a key left down is worse.
+    fn release_keycodes(&self, codes: &[Keycode]) {
+        for code in codes.iter().rev() {
+            let _ = self.key(*code, false);
+        }
+    }
+
+    /// The children of an element on the bus.
+    fn children_of(&self, element: &ElementRef) -> Vec<ElementRef> {
+        let Ok(proxy) = self.proxy(element) else { return Vec::new() };
+        block_on(proxy.get_children())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|child| ElementRef {
+                bus: child.name().map(|name| name.to_string()).unwrap_or_default(),
+                path: child.path().to_string(),
+            })
+            .collect()
+    }
+
+    fn role_and_name(&self, element: &ElementRef) -> (Role, String) {
+        match self.proxy(element) {
+            Ok(proxy) => (
+                block_on(proxy.get_role()).unwrap_or(Role::Invalid),
+                block_on(proxy.name()).unwrap_or_default(),
+            ),
+            Err(_) => (Role::Invalid, String::new()),
+        }
+    }
+
+    fn action_proxy(&self, element: &ElementRef) -> Option<atspi::proxy::action::ActionProxy<'_>> {
+        block_on(
+            atspi::proxy::action::ActionProxy::builder(self.bus().ok()?.connection())
+                .destination(element.bus.clone())
+                .ok()?
+                .path(element.path.clone())
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .ok()
+    }
+
+    fn value_proxy(&self, element: &ElementRef) -> Option<atspi::proxy::value::ValueProxy<'_>> {
+        block_on(
+            atspi::proxy::value::ValueProxy::builder(self.bus().ok()?.connection())
+                .destination(element.bus.clone())
+                .ok()?
+                .path(element.path.clone())
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .ok()
+    }
+
+    /// The element's AT-SPI action names, lower case.
+    fn action_names(&self, element: &ElementRef) -> Vec<String> {
+        self.action_proxy(element)
+            .and_then(|proxy| block_on(proxy.get_actions()).ok())
+            .map(|actions| actions.into_iter().map(|action| action.name.to_lowercase()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Run the first AT-SPI action whose name `pick` accepts.
+    fn run_named_action(&self, element: &ElementRef, pick: impl Fn(&str) -> bool) -> Option<Result<()>> {
+        let names = self.action_names(element);
+        let index = names.iter().position(|name| pick(name))?;
+        let proxy = self.action_proxy(element)?;
+        Some(match block_on(proxy.do_action(index as i32)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DesktopError::new("the element refused the action")),
+            Err(error) => Err(DesktopError::new(format!("the action failed: {error}"))),
+        })
     }
 
     fn point_coordinates(&self, target: Point) -> Result<(f64, f64)> {
@@ -1490,6 +1593,218 @@ impl Desktop for LinuxDesktop {
         Ok(format!(
             "dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor"
         ))
+    }
+
+    fn click_with(&mut self, target: Point, click_count: u32, button: Button, mods: Mods) -> Result<String> {
+        self.ensure_accessibility();
+        let (x, y) = self.point_coordinates(target)?;
+        let what = match target {
+            Point::Element(id) => format!("e{id}"),
+            Point::Screen(..) => format!("at ({x:.0}, {y:.0})"),
+        };
+        let codes = self.mod_keycodes(mods)?;
+        AgentCursor::shared().press(x, y);
+        self.move_pointer_to_press(x, y)?;
+        let number = match button {
+            Button::Left => BUTTON_LEFT,
+            Button::Middle => BUTTON_MIDDLE,
+            Button::Right => BUTTON_RIGHT,
+        };
+        self.press_keycodes(&codes)?;
+        let clicked = (|| -> Result<()> {
+            for _ in 0..click_count.max(1) {
+                self.button(number, true)?;
+                self.button(number, false)?;
+            }
+            Ok(())
+        })();
+        if clicked.is_err() {
+            let _ = self.button(number, false);
+        }
+        self.release_keycodes(&codes);
+        clicked?;
+        Ok(format!("clicked {what} via cursor{}{}", count_suffix(click_count), describe_extras(button, mods)))
+    }
+
+    fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.drag(from, to);
+        }
+        let codes = self.mod_keycodes(mods)?;
+        self.press_keycodes(&codes)?;
+        let dragged = self.drag(from, to);
+        self.release_keycodes(&codes);
+        Ok(format!("{}{}", dragged?, describe_extras(Button::Left, mods)))
+    }
+
+    fn scroll_with(&mut self, direction: ScrollDirection, amount: i32, element: Option<u32>, mods: Mods) -> Result<String> {
+        if mods.is_empty() {
+            return self.scroll(direction, amount, element);
+        }
+        let codes = self.mod_keycodes(mods)?;
+        self.press_keycodes(&codes)?;
+        let scrolled = self.scroll(direction, amount, element);
+        self.release_keycodes(&codes);
+        Ok(format!("{}{}", scrolled?, describe_extras(Button::Left, mods)))
+    }
+
+    fn perform_action(&mut self, id: u32, action: ElementAction) -> Result<String> {
+        self.ensure_accessibility();
+        let reference = self.element(id)?;
+        let (role, name) = self.role_and_name(&reference);
+        let role_name = format!("{role:?}");
+        let names = self.action_names(&reference);
+        let has = |test: &dyn Fn(&str) -> bool| names.iter().any(|name| test(name));
+        let pressable = |name: &str| name == "press" || name == "click" || name == "activate" || name.contains("press") || name.contains("click");
+        let toggleable = matches!(role, Role::CheckBox | Role::ToggleButton | Role::RadioButton | Role::CheckMenuItem | Role::RadioMenuItem);
+        let expander = |name: &str| name.contains("expand") || name == "open";
+        let collapser = |name: &str| name.contains("collapse") || name.contains("contract") || name == "close";
+        let menu = |name: &str| name.contains("menu") || name.contains("popup");
+        let selector = |name: &str| name.contains("select");
+        let value = self.value_proxy(&reference).filter(|proxy| block_on(proxy.current_value()).is_ok());
+        let mut supported = Vec::new();
+        if has(&pressable) {
+            supported.push(ElementAction::Press);
+        }
+        if has(&|name| name.contains("toggle")) || (toggleable && has(&pressable)) {
+            supported.push(ElementAction::Toggle);
+        }
+        if has(&expander) {
+            supported.push(ElementAction::Expand);
+        }
+        if has(&collapser) {
+            supported.push(ElementAction::Collapse);
+        }
+        if has(&menu) {
+            supported.push(ElementAction::ShowMenu);
+        }
+        if has(&selector) {
+            supported.push(ElementAction::Select);
+        }
+        if value.is_some() {
+            supported.extend([ElementAction::Increment, ElementAction::Decrement]);
+        }
+        supported.extend([ElementAction::ScrollIntoView, ElementAction::Raise]);
+        let unsupported = || unsupported_action(action, id, &role_name, &name, &supported);
+        let run = |pick: &dyn Fn(&str) -> bool| -> Result<String> {
+            match self.run_named_action(&reference, pick) {
+                Some(result) => result.map(|()| format!("{} e{id}", action.past())),
+                None => Err(unsupported()),
+            }
+        };
+        match action {
+            ElementAction::Press => run(&pressable),
+            ElementAction::Toggle => {
+                if has(&|name| name.contains("toggle")) {
+                    run(&|name: &str| name.contains("toggle"))
+                } else if toggleable {
+                    run(&pressable)
+                } else {
+                    Err(unsupported())
+                }
+            }
+            ElementAction::Expand => run(&expander),
+            ElementAction::Collapse => run(&collapser),
+            ElementAction::ShowMenu => run(&menu),
+            ElementAction::Select => run(&selector),
+            ElementAction::Increment | ElementAction::Decrement => {
+                let proxy = value.ok_or_else(unsupported)?;
+                let current = block_on(proxy.current_value()).unwrap_or(0.0);
+                let step = block_on(proxy.minimum_increment()).ok().filter(|step| step.is_finite() && *step > 0.0).unwrap_or(1.0);
+                let low = block_on(proxy.minimum_value()).unwrap_or(f64::MIN);
+                let high = block_on(proxy.maximum_value()).unwrap_or(f64::MAX);
+                let target = if action == ElementAction::Increment { current + step } else { current - step };
+                let target = target.clamp(low.min(high), high.max(low));
+                block_on(proxy.set_current_value(target))
+                    .map_err(|error| DesktopError::new(format!("{} e{id} failed: {error}", action.name())))?;
+                let now = block_on(proxy.current_value()).unwrap_or(target);
+                Ok(format!("{} e{id} to {}", action.past(), format!("{now:.3}").trim_end_matches('0').trim_end_matches('.')))
+            }
+            ElementAction::ScrollIntoView => {
+                let component = self.component(&reference).ok_or_else(unsupported)?;
+                match block_on(component.scroll_to(atspi::ScrollType::Anywhere)) {
+                    Ok(true) => Ok(format!("{} e{id}", action.past())),
+                    _ => Err(unsupported()),
+                }
+            }
+            ElementAction::Raise => {
+                crate::policy::check_foreground("bring a window to the front")?;
+                let pid = self.pid_for_bus(&reference.bus);
+                if pid == 0 {
+                    return Err(DesktopError::new(format!("could not tell which window e{id} is in")));
+                }
+                self.raise_x11_window(pid)?;
+                Ok(format!("{} e{id}", action.past()))
+            }
+            ElementAction::Confirm | ElementAction::Cancel => Err(unsupported()),
+        }
+    }
+
+    fn invoke_menu(&mut self, app: &str, path: &[String]) -> Result<String> {
+        self.ensure_accessibility();
+        let applications = self.applications()?;
+        let (root, label, _) = match_application(&applications, app)?;
+        // The menu bar, breadth first and not too deep.
+        let mut queue = vec![(root, 0usize)];
+        let mut bar = None;
+        while let Some((element, depth)) = (!queue.is_empty()).then(|| queue.remove(0)) {
+            let (role, _) = self.role_and_name(&element);
+            if role == Role::MenuBar {
+                bar = Some(element);
+                break;
+            }
+            if depth < 6 {
+                queue.extend(self.children_of(&element).into_iter().take(64).map(|child| (child, depth + 1)));
+            }
+        }
+        let mut container = bar.ok_or_else(|| {
+            DesktopError::new(format!(
+                "{label} exposes no menu bar to accessibility — use press_key with the item's keyboard shortcut, or click it"
+            ))
+        })?;
+        let pressable = |name: &str| name == "press" || name == "click" || name == "activate" || name.contains("press") || name.contains("click");
+        for (index, wanted) in path.iter().enumerate() {
+            // A GTK menu lists its items under a Menu child of the item.
+            let mut items: Vec<ElementRef> = Vec::new();
+            for child in self.children_of(&container) {
+                let (role, _) = self.role_and_name(&child);
+                if role == Role::Menu && index > 0 {
+                    items.extend(self.children_of(&child));
+                } else {
+                    items.push(child);
+                }
+            }
+            let named: Vec<(ElementRef, String)> =
+                items.into_iter().map(|item| { let (_, name) = self.role_and_name(&item); (item, name) }).collect();
+            let names: Vec<String> = named.iter().map(|(_, name)| name.clone()).collect();
+            let Some((item, title)) = named.into_iter().find(|(_, name)| menu_matches(name, wanted)) else {
+                return Err(menu_missing(wanted, index.checked_sub(1).map(|parent| path[parent].as_str()), &names));
+            };
+            let enabled = self
+                .proxy(&item)
+                .ok()
+                .and_then(|proxy| block_on(proxy.get_state()).ok())
+                .is_none_or(|state| state.contains(State::Enabled) || state.contains(State::Sensitive));
+            if !enabled {
+                return Err(DesktopError::new(format!("\"{title}\" is disabled right now — nothing was chosen")));
+            }
+            if index + 1 == path.len() {
+                return match self.run_named_action(&item, pressable) {
+                    Some(Ok(())) => Ok(format!("chose {}", menu_trail(path))),
+                    Some(Err(error)) => Err(error),
+                    None => Err(DesktopError::new(format!("\"{title}\" has no action to choose it"))),
+                };
+            }
+            // Submenus usually list their items while closed; open one that does not.
+            if self.children_of(&item).is_empty() {
+                if let Some(Err(error)) = self.run_named_action(&item, pressable) {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            container = item;
+        }
+        Err(DesktopError::new("path is empty"))
     }
 
     fn type_text(&mut self, text: &str, element: Option<u32>) -> Result<String> {
