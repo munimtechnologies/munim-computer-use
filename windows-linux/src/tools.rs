@@ -1240,7 +1240,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id"]
@@ -1586,7 +1586,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id"]
@@ -1649,7 +1649,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id"]
@@ -1728,7 +1728,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 }
             },
@@ -1808,7 +1808,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 }
             },
@@ -1862,7 +1862,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "text"]
@@ -1921,7 +1921,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "index", "text"]
@@ -1985,7 +1985,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "index", "values"]
@@ -2049,7 +2049,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "index", "paths"]
@@ -2173,7 +2173,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "key"]
@@ -2295,7 +2295,7 @@ fn all_tool_defs() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 10000,
-                        "description": "Bound for wait_for_selector in milliseconds (default 8000, maximum 10000; 0 checks once). Requires wait_for_selector. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
+                        "description": "Bound for the wait (wait_for_selector, wait_for_text or wait_for_text_gone) in milliseconds (default 8000, maximum 10000; 0 checks once). Requires one of those waits. Timeout preserves action success and returns current state. Use browser_snapshot with the same wait to re-observe without repeating an action."
                     }
                 },
                 "required": ["tab_id", "url"]
