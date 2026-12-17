@@ -86,6 +86,9 @@ jobs:
       - name: MCP protocol eras over stdio (2026-07-28 and legacy)
         working-directory: .
         run: node scripts/mcp-protocol.test.mjs macos/.build/release/munim-computer-use
+      - name: Escape twice stops the agent
+        working-directory: .
+        run: node scripts/escape-stop.test.mjs macos/.build/release/munim-computer-use
       - name: bridge keeps serving new peers with many connected
         working-directory: .
         run: node scripts/bridge-peers.test.mjs macos/.build/release/munim-computer-use 120

@@ -54,6 +54,10 @@ final class AgentCursor {
     private var taskHideGeneration: UInt64 = 0
     private static var desktopToolDepth: Int = 0
     private var taskHideWork: DispatchWorkItem?
+    /// Caption for the next move (point_at); cleared once sent.
+    private var pendingLabel: String?
+    /// point_at keeps the pointer up at least until this moment.
+    private var holdUntil: Date?
     /// Bumped on each `ensureRunning` so a prior attempt's timeout cannot tear
     /// down a later startup on the same socket path.
     private var startupGeneration: UInt64 = 0
@@ -78,6 +82,22 @@ final class AgentCursor {
         moveAndWait(to: point, press: true)
     }
 
+    /// Point at a spot for the user (point_at): move there with an optional
+    /// caption and keep the pointer up for `seconds` even if no tool follows.
+    /// Returns false when the pointer is off or the overlay could not start.
+    @discardableResult
+    func point(at point: CGPoint, label: String?, seconds: TimeInterval) -> Bool {
+        guard agentCursorEnabled else { return false }
+        lock.lock()
+        pendingLabel = label ?? ""
+        holdUntil = Date().addingTimeInterval(seconds)
+        lock.unlock()
+        moveAndWait(to: point, press: false)
+        lock.lock()
+        defer { lock.unlock() }
+        return connection != nil || listenerFD >= 0
+    }
+
     /// Non-blocking hop for mid-drag visuals (must not sleep while a button is down).
     func glide(at point: CGPoint) {
         guard agentCursorEnabled else { return }
@@ -91,6 +111,7 @@ final class AgentCursor {
         taskHideWork?.cancel()
         taskHideWork = nil
         lastPoint = nil
+        holdUntil = nil
         guard connection != nil || listenerFD >= 0 else { return }
         sendLocked(["hide": true])
     }
@@ -131,7 +152,8 @@ final class AgentCursor {
             if shouldHide { self.hide() }
         }
         taskHideWork = work
-        let delay = Self.taskFadeGraceSeconds()
+        var delay = Self.taskFadeGraceSeconds()
+        if let holdUntil { delay = max(delay, holdUntil.timeIntervalSinceNow) }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -155,13 +177,17 @@ final class AgentCursor {
         var needsStartupSlack = false
         lock.lock()
         wait = travelWaitMicros(to: point)
+        let flight = PointerSpeed.current.flightSeconds(
+            distance: lastPoint.map { Double(hypot(point.x - $0.x, point.y - $0.y)) })
         ensureRunning()
-        needsStartupSlack = connection == nil
+        needsStartupSlack = connection == nil && PointerSpeed.current != .fastest
         // If the overlay could not start, drop the event instead of queuing
         // forever and growing `pending` for the lifetime of the MCP server.
         if connection != nil || listenerFD >= 0 {
-            var message: [String: Any] = ["x": Int(point.x), "y": Int(point.y)]
+            var message: [String: Any] = ["x": Int(point.x), "y": Int(point.y), "ms": Int(flight * 1000)]
             if press { message["press"] = true }
+            if let label = pendingLabel { message["label"] = label }
+            pendingLabel = nil
             sendLocked(message)
             lastPoint = point
         }
@@ -175,9 +201,11 @@ final class AgentCursor {
     private func moveNoWait(to point: CGPoint) {
         guard Self.isRepresentableScreenPoint(point) else { return }
         lock.lock()
+        let flight = PointerSpeed.current.flightSeconds(
+            distance: lastPoint.map { Double(hypot(point.x - $0.x, point.y - $0.y)) })
         ensureRunning()
         if connection != nil || listenerFD >= 0 {
-            sendLocked(["x": Int(point.x), "y": Int(point.y)])
+            sendLocked(["x": Int(point.x), "y": Int(point.y), "ms": Int(flight * 1000)])
             lastPoint = point
         }
         lock.unlock()
@@ -197,16 +225,11 @@ final class AgentCursor {
         return Int(exactly: ix) != nil && Int(exactly: iy) != nil
     }
 
-    /// Approximate flight time matching OverlayController's cubic path.
+    /// How long the action waits for the pointer, per `PointerSpeed`. The
+    /// overlay flies for `PointerSpeed.flightSeconds`, sent with each move.
     private func travelWaitMicros(to point: CGPoint) -> useconds_t {
-        guard let from = lastPoint else {
-            return 100_000
-        }
-        let dist = hypot(point.x - from.x, point.y - from.y)
-        if dist < 2 { return 60_000 }
-        // Same duration formula as the overlay flight.
-        let seconds = min(0.45, max(0.12, 0.10 + Double(dist) / 1800.0))
-        return useconds_t((seconds + 0.04) * 1_000_000)
+        let distance = lastPoint.map { hypot(point.x - $0.x, point.y - $0.y) }
+        return useconds_t(PointerSpeed.current.waitSeconds(distance: distance.map(Double.init)) * 1_000_000)
     }
 
     private func ensureRunning() {
@@ -722,7 +745,79 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
             return
         }
         guard let x = message["x"] as? Int, let y = message["y"] as? Int else { return }
+        // Servers before 0.18 sent no duration; fly at the old pace for them.
+        requestedDuration = (message["ms"] as? Int).map { min(1, max(0, Double($0) / 1000)) }
+        caption = (message["label"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         begin(CGPoint(x: x, y: y), popping: message["press"] as? Bool == true)
+    }
+
+    /// Flight time the server asked for (see PointerSpeed), or nil.
+    private var requestedDuration: Double?
+    /// Caption shown beside the pointer (point_at); nil hides it.
+    private var caption: String? {
+        didSet { if caption != oldValue { updateCaption() } }
+    }
+    private var captionPanel: NSPanel?
+    private var captionField: NSTextField?
+
+    private func updateCaption() {
+        guard let text = caption else {
+            captionPanel?.orderOut(nil)
+            return
+        }
+        let panel: NSPanel
+        let field: NSTextField
+        if let existing = captionPanel, let existingField = captionField {
+            panel = existing
+            field = existingField
+        } else {
+            panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            let pill = NSView()
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.125, blue: 0.235, alpha: 0.92).cgColor
+            pill.layer?.cornerRadius = 9
+            pill.layer?.borderWidth = 1
+            pill.layer?.borderColor = NSColor(calibratedRed: 0.76, green: 0.72, blue: 0.99, alpha: 0.55).cgColor
+            field = NSTextField(labelWithString: "")
+            field.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+            field.textColor = .white
+            field.lineBreakMode = .byTruncatingTail
+            pill.addSubview(field)
+            panel.contentView = pill
+            captionPanel = panel
+            captionField = field
+        }
+        field.stringValue = text
+        // A little slack: the label measures itself a hair narrower than it
+        // draws, which truncated the last word.
+        let size = field.intrinsicContentSize
+        let width = min(420, ceil(size.width) + 6) + 18
+        let height = ceil(size.height) + 10
+        panel.setContentSize(NSSize(width: width, height: height))
+        field.frame = NSRect(x: 9, y: 5, width: width - 18, height: ceil(size.height))
+        if let current { placeCaption(current) }
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+    }
+
+    /// Below and to the right of the pointer's tip, clear of the arrow.
+    private func placeCaption(_ point: CGPoint) {
+        guard let captionPanel, caption != nil else { return }
+        let primary =
+            NSScreen.screens.first(where: { $0.frame.origin == .zero })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let primary else { return }
+        let flippedY = primary.frame.maxY - point.y
+        captionPanel.setFrameTopLeftPoint(NSPoint(x: point.x + 18, y: flippedY - 30))
     }
 
     private func begin(_ point: CGPoint, popping _: Bool) {
@@ -794,7 +889,7 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         let approach = min(handle * 0.85, max(20, dist * 0.16))
         pathC2 = CGPoint(x: point.x, y: point.y + approach)
 
-        pathDuration = min(0.45, max(0.12, 0.10 + Double(dist) / 1800.0))
+        pathDuration = requestedDuration ?? min(0.45, max(0.12, 0.10 + Double(dist) / 1800.0))
         pathElapsed = 0
         pathActive = true
         velocity = .zero
@@ -910,9 +1005,11 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
             y: flippedY - side + OverlayController.hotspot
         ))
         panel.orderFrontRegardless()
+        placeCaption(point)
     }
 
     private func fadeOut() {
+        caption = nil
         guard let panel, panel.isVisible else { return }
         pathActive = false
         fadeGeneration &+= 1
@@ -1023,5 +1120,43 @@ private final class BubbleView: NSView {
         arrow.stroke()
 
         ctx.restoreGState()
+    }
+}
+
+/// How fast the agent pointer flies, and how long an action waits for it to
+/// land. `COMPUTER_USE_SPEED` = `smooth` (the pre-0.18 pace), `fast` (the
+/// default) or `fastest` (actions never wait; the pointer catches up). Same
+/// numbers as the Rust server's `PointerSpeed`.
+enum PointerSpeed: String {
+    case smooth, fast, fastest
+
+    static let current = parse(Identity.current.tunable("SPEED"))
+
+    static func parse(_ raw: String?) -> PointerSpeed {
+        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return PointerSpeed(rawValue: value) ?? .fast
+    }
+
+    /// The overlay's flight time over `distance` points (nil: first show).
+    func flightSeconds(distance: Double?) -> Double {
+        let d = distance ?? 0
+        switch self {
+        case .smooth: return min(0.45, max(0.12, 0.10 + d / 1800))
+        case .fast, .fastest: return min(0.18, max(0.06, 0.05 + d / 4000))
+        }
+    }
+
+    /// How long an action waits after sending the move.
+    func waitSeconds(distance: Double?) -> Double {
+        switch self {
+        case .fastest:
+            return 0
+        case .smooth:
+            guard let d = distance else { return 0.10 }
+            return d < 2 ? 0.06 : flightSeconds(distance: d) + 0.04
+        case .fast:
+            guard let d = distance else { return 0.03 }
+            return d < 2 ? 0 : flightSeconds(distance: d) + 0.02
+        }
     }
 }

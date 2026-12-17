@@ -5,7 +5,8 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 
-// Live display capture for MT Code's Computer View.
+// Live display capture, for agents that watch the screen and for MT Code's
+// Computer View.
 //
 // A one-shot screenshot sets up a capture, takes one image and tears it down,
 // which costs ~100 ms a frame and caps a live viewer at a few frames a second.
@@ -18,9 +19,10 @@ import VideoToolbox
 // stops a few seconds after the last request, so a viewer that crashes or
 // loses its connection cannot leave it (or the indicator) running.
 //
-// Requested as `screenshot { display, live: true, after?, wait_ms? }`.
-// Deliberately not in the tool schema: it serves that viewer, not agents, the
-// same as the Windows server's `cursor: true`.
+// Requested as `screenshot { display, live: true, after?, wait_ms? }`, which is
+// in the tool schema since 0.18: an agent that watches the screen gets a frame
+// in about a millisecond instead of ~100 ms, and can wait for the next change
+// with `after`. (`cursor: true` stays viewer-only.)
 
 /// Answers one live screenshot call. The image result gains a `live:` text line
 /// carrying the frame's sequence number; when nothing changed within `wait_ms`
@@ -107,7 +109,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             condition.unlock()
             return .failed(
                 "error: screen sharing was stopped from this Mac's menu bar, so live capture stays off "
-                + "until the viewer is reopened")
+                + "until this server restarts; use a screenshot without live")
         }
         let restart = stream == nil || displayIndex != index || screensChanged
         let width = Self.streamWidth(display: display, maxWidth: maxWidth)
