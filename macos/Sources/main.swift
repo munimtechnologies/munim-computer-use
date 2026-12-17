@@ -4722,7 +4722,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "screenshot",
-        "description": "Capture an app's largest window, or a whole display, as an image. The result text states the capture's screen origin and pixels-per-point so an image pixel can be converted into click or hover coordinates. Prefer get_app_state for interaction, which is cheaper and returns clickable element ids; for a Chrome tab the agent works in, use browser_screenshot instead, which sees the tab without bringing it to front. Use screenshot to verify an outcome or to see content the accessibility tree cannot describe (canvas, video, custom drawing), and zoom to read small text. Read-only; the captured window is not raised or focused.",
+        "description": "Capture an app's largest window, or a whole display, as an image. The result text states the capture's screen origin and pixels-per-point so an image pixel can be converted into click or hover coordinates. Prefer get_app_state for interaction, which is cheaper and returns clickable element ids; for a Chrome tab the agent works in, use browser_screenshot instead, which sees the tab without bringing it to front. Use screenshot to verify an outcome or to see content the accessibility tree cannot describe (canvas, video, custom drawing), and zoom to read small text. To watch a display while you work, pass live: true with display: the first call starts a live capture of that display (about a millisecond a frame instead of about 100 ms), and each result carries a live line with the frame's seq; pass that seq back as after, with wait_ms, and the call returns as soon as the screen changes, or with only the live line and no image if nothing changed. The live capture stops 5 seconds after the last live call; on macOS the menu bar shows the screen-recording indicator while it runs, and on Linux live is ignored and you get an ordinary capture. Read-only; the captured window is not raised or focused.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -4748,6 +4748,21 @@ let toolDefs: [[String: Any]] = [
                     "minimum": 1,
                     "maximum": 100,
                     "description": "JPEG quality from 1 to 100 (default 55). Ignored for png. Raise it when small text must stay sharp.",
+                ],
+                "live": [
+                    "type": "boolean",
+                    "description": "With display: capture from a live stream of that display that stays open between calls, so repeated captures are near instant and you can wait for a change with after. Not used for app windows.",
+                ],
+                "after": [
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "With live: the seq from the previous live result. The call waits up to wait_ms for a newer frame and returns only the live line, without an image, when the screen did not change.",
+                ],
+                "wait_ms": [
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 5000,
+                    "description": "With live: how long to wait for the screen to change, in milliseconds (default 1000, maximum 5000).",
                 ],
             ],
         ],
@@ -4959,6 +4974,42 @@ let toolDefs: [[String: Any]] = [
         "annotations": [
             "title": "Hover",
             "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        ],
+    ],
+    [
+        "name": "point_at",
+        "description": "Show the user where something is: the agent pointer moves to an element or screen position and stays there, with an optional short caption beside it, so a person learning an app can see exactly where to click. Sends no input to any app and never moves the user's own pointer; use click or hover to act. Pass element_id or x and y, not both. Fails when the agent pointer is turned off (COMPUTER_USE_AGENT_CURSOR=0, or remote control, where the real pointer is driven instead). Captions show on macOS and Windows; on Linux only the pointer moves.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "element_id": [
+                    "type": "string",
+                    "description": "Element id from the most recent get_app_state snapshot, e.g. e12",
+                ],
+                "x": [
+                    "type": "number",
+                    "description": "Screen x coordinate in points, used together with y when no element_id is given",
+                ],
+                "y": [
+                    "type": "number",
+                    "description": "Screen y coordinate in points, used together with x when no element_id is given",
+                ],
+                "label": [
+                    "type": "string",
+                    "description": "Short caption shown beside the pointer, such as \"Click Export\" (at most 80 characters)",
+                ],
+                "seconds": [
+                    "type": "number",
+                    "description": "How long the pointer stays on the spot before it may fade, in seconds (default 6, maximum 60). Another action moves it sooner.",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Point at",
+            "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false,
