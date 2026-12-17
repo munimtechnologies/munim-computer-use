@@ -66,6 +66,8 @@ pub struct Policy {
     sites: Vec<(String, Rule)>,
     /// Taking the foreground or the real pointer; unset means allow.
     foreground: Option<Rule>,
+    /// browser_evaluate: `allow` or `block`; unset means block.
+    evaluate: Option<Rule>,
     /// Why the file could not be used, when it exists but is not valid.
     error: Option<String>,
 }
@@ -74,7 +76,7 @@ impl Policy {
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
         let root: Value = serde_json::from_str(text).map_err(|error| format!("not valid JSON: {error}"))?;
         let Some(root) = root.as_object() else {
-            return Err("the top level must be an object with \"apps\", \"sites\" and/or \"foreground\"".into());
+            return Err("the top level must be an object with \"apps\", \"sites\", \"foreground\" and/or \"evaluate\"".into());
         };
         let section = |key: &str| -> std::result::Result<Vec<(String, Rule)>, String> {
             match root.get(key) {
@@ -99,7 +101,18 @@ impl Policy {
                     .ok_or("\"foreground\" must be \"allow\", \"ask\" or \"block\"")?,
             ),
         };
-        Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, error: None })
+        // Only allow or block: an approval prompt for each script would be
+        // approving code the user cannot be expected to read.
+        let evaluate = match root.get("evaluate") {
+            None | Some(Value::Null) => None,
+            Some(rule) => Some(
+                rule.as_str()
+                    .and_then(Rule::parse)
+                    .filter(|rule| *rule != Rule::Ask)
+                    .ok_or("\"evaluate\" must be \"allow\" or \"block\"")?,
+            ),
+        };
+        Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, evaluate, error: None })
     }
 
     /// The rule for an app, matched on its name or id.
@@ -142,6 +155,12 @@ impl Policy {
         self.error.as_deref()
     }
 
+    /// Whether browser_evaluate may run: only when the user set
+    /// `"evaluate": "allow"`. A broken file blocks it like everything else.
+    pub fn evaluate_allowed(&self) -> bool {
+        self.error.is_none() && self.evaluate == Some(Rule::Allow)
+    }
+
     /// Whether the agent may take the foreground or the real pointer. A broken
     /// file blocks it, like everything else the file could have covered.
     pub fn foreground_rule(&self) -> Rule {
@@ -150,6 +169,16 @@ impl Policy {
         }
         self.foreground.unwrap_or(Rule::Allow)
     }
+}
+
+/// browser_evaluate's refusal while the user has not turned it on, naming the
+/// file where they can.
+pub fn evaluate_off_message() -> String {
+    let path = policy_path().map_or_else(|| "policy.json".to_string(), |path| path.display().to_string());
+    format!(
+        "browser_evaluate is off. The user can turn it on by setting \"evaluate\": \"allow\" in policy.json ({path}); \
+         site rules still apply."
+    )
 }
 
 fn policy_path() -> Option<PathBuf> {
@@ -377,6 +406,26 @@ mod tests {
         assert_eq!(broken.foreground_rule(), Rule::Block);
         let message = super::foreground_required("bring Chrome to the front", None).to_string();
         assert!(message.starts_with("foreground_required: to bring Chrome to the front"), "{message}");
+    }
+
+    #[test]
+    fn evaluate_is_off_unless_the_user_allows_it() {
+        assert!(!Policy::parse("{}").unwrap().evaluate_allowed());
+        assert!(!Policy::parse(r#"{"evaluate": "block"}"#).unwrap().evaluate_allowed());
+        assert!(!Policy::parse(r#"{"evaluate": null}"#).unwrap().evaluate_allowed());
+        assert!(Policy::parse(r#"{"evaluate": "allow"}"#).unwrap().evaluate_allowed());
+        assert!(Policy::parse(r#"{"evaluate": " Allow ", "sites": {"*": "allow"}}"#).unwrap().evaluate_allowed());
+        // ask is not offered for code, and anything else makes the file invalid.
+        let ask = Policy::parse(r#"{"evaluate": "ask"}"#).unwrap_err();
+        assert!(ask.contains("\"evaluate\" must be \"allow\" or \"block\""), "{ask}");
+        assert!(Policy::parse(r#"{"evaluate": true}"#).is_err());
+        assert!(Policy::parse(r#"{"evaluate": {"*": "allow"}}"#).is_err());
+        // A broken file blocks it even if it once said allow.
+        let broken = Policy { error: Some("bad".into()), evaluate: Some(Rule::Allow), ..Policy::default() };
+        assert!(!broken.evaluate_allowed());
+        let message = super::evaluate_off_message();
+        assert!(message.starts_with("browser_evaluate is off. The user can turn it on by setting \"evaluate\": \"allow\" in policy.json ("), "{message}");
+        assert!(message.ends_with("site rules still apply."), "{message}");
     }
 
     #[test]
