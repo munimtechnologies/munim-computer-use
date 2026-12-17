@@ -1317,6 +1317,8 @@ function forgetPage(tabId) {
   dialogListeners.delete(tabId);
   captures.delete(tabId);
   replays.delete(tabId);
+  netCaptures.delete(tabId);
+  dragWaiters.delete(tabId);
 }
 
 /// What the agent is shown of a dialog. A prompt's default text is part of
@@ -1562,9 +1564,20 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     }
     return;
   }
-  // Runtime events only arrive while browser_page_errors has Runtime on.
+  if (method.startsWith("Network.")) return recordNetwork(tabId, method, params);
+  if (method === "Input.dragIntercepted") return dragWaiters.get(tabId)?.(params?.data);
+  // Runtime events only arrive while browser_page_errors or browser_console has Runtime on.
+  const replay = replays.get(tabId);
+  if (replay?.console && method.startsWith("Runtime.")) {
+    const entry = consoleEntry(method, params);
+    if (entry) {
+      replay.entries.push({ ...entry, at: Number.isFinite(entry.at) ? entry.at : Date.now() });
+      if (replay.entries.length > CONSOLE_KEEP) replay.entries.shift();
+    }
+    return;
+  }
   const problem = pageProblem(method, params);
-  if (method.startsWith("Runtime.")) recordProblem(replays.get(tabId), problem);
+  if (method.startsWith("Runtime.")) recordProblem(replay, problem);
   else recordProblem(captures.get(tabId), problem);
 });
 
@@ -2293,7 +2306,7 @@ async function dialogSnapshot(tabId, dialog, offset, limit) {
   };
 }
 
-async function clickAt(tabId, x, y) {
+async function clickAt(tabId, x, y, how = clickHow({})) {
   // Show the same agent pointer the desktop overlay uses, painted into the page.
   const cursor = await paintCursor(tabId, x, y);
   // A hover first, then press/release carrying the button bitmask. Single-page
@@ -2308,30 +2321,13 @@ async function clickAt(tabId, x, y) {
     pointerType: "mouse",
   });
   try {
-    await send(tabId, "Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x,
-      y,
-      button: "left",
-      buttons: 1,
-      clickCount: 1,
-      pointerType: "mouse",
-    });
-    await send(tabId, "Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x,
-      y,
-      button: "left",
-      buttons: 0,
-      clickCount: 1,
-      pointerType: "mouse",
-    });
+    await pressAt(tabId, x, y, how);
   } catch (error) {
     if (!error?.opened) throw error;
     return openedDialog(error.dialog, { clicked: { x, y }, cursor });
   }
   await markTab(tabId);
-  return { clicked: { x, y }, cursor };
+  return { clicked: { x, y }, cursor, ...(how.plain ? {} : { note: how.name }) };
 }
 
 /// The agent cursor, drawn into the page itself so a controlled tab shows the
@@ -2785,7 +2781,7 @@ async function pointInPage(tabId, frame, x, y) {
 /// another element covers it) is the press played as page events on the node
 /// itself. `route` says which one ran, and `target` which element it was, so
 /// an ignored click can be told from a stale index.
-async function clickElement(tabId, index, access) {
+async function clickElement(tabId, index, access, how = clickHow({})) {
   // The index is spliced into the scripts that run in the page, so only a
   // plain snapshot index may reach them: anything else would run as page script.
   if (!Number.isInteger(index) || index < 0) {
@@ -2794,7 +2790,8 @@ async function clickElement(tabId, index, access) {
   const frame = await liveFrameForIndex(tabId, index, access);
   const found = await evaluateValue(tabId, CLICK_TARGET_JS(index), "click failed", frame);
   if (!found.ok) throw new Error(found.reason || "click failed");
-  const target = describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : "");
+  const target = describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : "") +
+    (how.plain ? "" : ` (${how.name})`);
   // A point in a frame's document is pressed at its place on the page.
   const point = await pointInPage(tabId, frame, found.x, found.y);
   if (point.why && !found.covered) {
@@ -2831,10 +2828,8 @@ async function clickElement(tabId, index, access) {
         hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
       }
       if (hovered) {
-        const press = { x, y, button: "left", clickCount: 1, pointerType: "mouse" };
         try {
-          await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...press, buttons: 1 });
-          await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...press, buttons: 0 });
+          await pressAt(tabId, x, y, how);
         } catch (error) {
           if (!error?.opened) throw error;
           return openedDialog(error.dialog, { ok: true, tag: found.tag, x, y, route: "input", target });
@@ -2857,6 +2852,11 @@ async function clickElement(tabId, index, access) {
       await evaluateValue(tabId, CLICK_PROBE_JS(true), "click failed", frame).catch(() => {});
     }
   }
+  if (route !== "input" && !how.plain) {
+    // Page events can stand in for one plain click, not for a double, right or
+    // middle click: those are refused rather than imitated badly.
+    throw new Error(`not clicked: ${target} — ${why || "real input could not reach it"}, and a ${how.name} cannot be played as page events. Nothing was pressed`);
+  }
   if (route !== "input") {
     let fired;
     try {
@@ -2870,7 +2870,7 @@ async function clickElement(tabId, index, access) {
   // A checkbox, radio or switch says what it is now.
   let state;
   let note;
-  if (found.toggle) {
+  if (found.toggle && how.plain) {
     const after = await evaluateValue(tabId, CLICK_STATE_JS(index), "click failed", frame).catch(() => ({}));
     if (typeof after.state === "string") {
       state = after.state;
@@ -2891,6 +2891,28 @@ async function clickElement(tabId, index, access) {
 
 function describeTarget(index, { tag, label }) {
   return `[${index}] ${tag}${label ? ` "${label}"` : ""}`;
+}
+
+const BUTTON_MASKS = { left: 1, right: 2, middle: 4 };
+
+/** browser_click's button and click count, checked. `plain` is one left click. */
+function clickHow(p) {
+  const button = p.button ?? "left";
+  if (!(button in BUTTON_MASKS)) throw new Error("button must be left, middle or right");
+  const count = p.clickCount ?? 1;
+  if (!Number.isInteger(count) || count < 1 || count > 3) throw new Error("click_count must be 1, 2 or 3");
+  const name = count === 2 ? "double-click" : count === 3 ? "triple-click" : button === "left" ? "click" : `${button} click`;
+  return { button, count, mask: BUTTON_MASKS[button], plain: button === "left" && count === 1,
+    name: button !== "left" && count > 1 ? `${button} ${name}` : name };
+}
+
+/** Press and release `how.count` times, as Chrome numbers a double-click's presses. */
+async function pressAt(tabId, x, y, how) {
+  for (let n = 1; n <= how.count; n++) {
+    const press = { x, y, button: how.button, clickCount: n, pointerType: "mouse" };
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", ...press, buttons: how.mask });
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", ...press, buttons: 0 });
+  }
 }
 
 async function typeText(tabId, text) {
@@ -3747,7 +3769,7 @@ async function capture(tabId, params) {
  * the tab. `maxWidth` scales the image down (0 keeps every pixel); the reply
  * gives the page's size in CSS pixels, the space browser_click's x and y use.
  */
-async function screenshot(tabId, { format = "png", quality, maxWidth } = {}) {
+async function screenshot(tabId, { format = "png", quality, maxWidth, fullPage = false, index, access } = {}) {
   if (format !== "png" && format !== "jpeg") throw new Error("format must be png or jpeg");
   if (quality !== undefined && (!Number.isInteger(quality) || quality < 1 || quality > 100)) {
     throw new Error("quality must be an integer from 1 to 100");
@@ -3759,20 +3781,41 @@ async function screenshot(tabId, { format = "png", quality, maxWidth } = {}) {
   let view;
   try {
     view = await evaluateValue(tabId,
-      "({ width: innerWidth, height: innerHeight, x: scrollX, y: scrollY, dpr: devicePixelRatio, shown: document.visibilityState === 'visible' })",
+      "({ width: innerWidth, height: innerHeight, x: scrollX, y: scrollY, dpr: devicePixelRatio, shown: document.visibilityState === 'visible'," +
+        " pageWidth: Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0)," +
+        " pageHeight: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) })",
       "could not measure the page");
   } catch (error) {
     if (!/^Runtime\.evaluate (timed out|was stopped)/.test(error?.message || "")) throw error;
     return screenshotUnanswered(tabId, { format, quality, limit });
   }
   if (!(view.width > 0 && view.height > 0)) throw new Error("the page has no size to capture");
+  // A region beyond the viewport: the whole page, or one element. `area` is in
+  // page coordinates; the reply's `clip` gives its top-left in the viewport.
+  let area = null;
+  if (index !== undefined) {
+    if (!Number.isInteger(index) || index < 0) throw new Error("index must be an element index from browser_snapshot");
+    const frame = await liveFrameForIndex(tabId, index, access);
+    const found = await evaluateValue(tabId, ELEMENT_CENTRE_JS(index), "could not find the element", frame);
+    if (!found.ok) throw new Error(found.reason);
+    const corner = await pointInPage(tabId, frame, found.rect.left, found.rect.top);
+    const now = await evaluateValue(tabId, "({ x: scrollX, y: scrollY })", "could not measure the page");
+    view.x = now.x;
+    view.y = now.y;
+    if (!(found.rect.width >= 1 && found.rect.height >= 1)) throw new Error(`element ${index} has no size to capture`);
+    area = { x: corner.x + now.x, y: corner.y + now.y, width: found.rect.width, height: Math.min(found.rect.height, 16000) };
+  } else if (fullPage) {
+    area = { x: 0, y: 0, width: Math.max(view.pageWidth || 0, view.width), height: Math.min(Math.max(view.pageHeight || 0, view.height), 16000) };
+  }
+  const box = area ?? { width: view.width, height: view.height };
   // Chrome captures device pixels; scale so the image is at most `limit` wide.
-  const deviceWidth = view.width * (view.dpr || 1);
+  const deviceWidth = box.width * (view.dpr || 1);
   const scale = limit > 0 && deviceWidth > limit ? limit / deviceWidth : 1;
   const params = {
     format,
     ...(format === "jpeg" ? { quality: quality ?? SCREENSHOT_QUALITY } : {}),
-    ...(scale < 1 ? { clip: { x: view.x, y: view.y, width: view.width, height: view.height, scale } } : {}),
+    ...(area ? { clip: { ...area, scale }, captureBeyondViewport: true }
+      : scale < 1 ? { clip: { x: view.x, y: view.y, width: view.width, height: view.height, scale } } : {}),
   };
   // Focus emulation keeps the page running, but Chrome keeps no compositor
   // frame for a tab it is not showing, and Page.captureScreenshot waits for
@@ -3796,9 +3839,11 @@ async function screenshot(tabId, { format = "png", quality, maxWidth } = {}) {
     data: res.data,
     mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
     width: Math.round(deviceWidth * scale),
-    height: Math.round(view.height * (view.dpr || 1) * scale),
-    cssWidth: view.width,
-    cssHeight: view.height,
+    height: Math.round(box.height * (view.dpr || 1) * scale),
+    cssWidth: box.width,
+    cssHeight: box.height,
+    ...(area ? { clip: { x: Math.round(area.x - view.x), y: Math.round(area.y - view.y) } } : {}),
+    ...(fullPage && (view.pageHeight || 0) > 16000 ? { cut: `the page is ${view.pageHeight} CSS px tall; the capture stops at 16000` } : {}),
     scrollX: Math.round(view.x),
     scrollY: Math.round(view.y),
     ...(view.shown ? {} : { note: NOT_DRAWN_NOTE }),
@@ -4121,6 +4166,27 @@ async function navigate(tabId, url) {
   return { tabId, url };
 }
 
+/// Back, forward or reload. The page history entry is looked up first so the
+/// user's site rules are checked against where the tab is going, not after.
+async function moveInHistory(clientId, p, action) {
+  const tabId = p.tabId;
+  if (action === "reload") {
+    await checkTab(clientId, tabId, p.sites, "open");
+    const tab = await chrome.tabs.get(tabId);
+    await chrome.tabs.reload(tabId);
+    return { tabId, url: tab.url, action, text: `reloaded tab ${tabId} (${redactUrl(tab.url)})` };
+  }
+  const history = await send(tabId, "Page.getNavigationHistory");
+  const step = action === "back" ? -1 : 1;
+  const entry = history?.entries?.[history.currentIndex + step];
+  if (!entry) {
+    throw new Error(`tab ${tabId} has no ${action === "back" ? "earlier" : "later"} page in its history; nothing changed`);
+  }
+  await checkSite(clientId, entry.url, p.sites, "open");
+  await send(tabId, "Page.navigateToHistoryEntry", { entryId: entry.id });
+  return { tabId, url: entry.url, action, text: `went ${action} in tab ${tabId} to ${redactUrl(entry.url)}${entry.title ? ` ("${entry.title.slice(0, 80)}")` : ""}` };
+}
+
 // ── "the agent is using this tab" indicator ─────────────────────────────────
 //
 // Toolbar icon = MT logo (manifest icons/). Tab favicon = the site's own icon,
@@ -4291,14 +4357,22 @@ const sleep = (ms) => new Promise((resume) => setTimeout(resume, ms));
 
 /** Validate the wait contract before an action can have side effects. */
 function validateReadiness(p, action = false) {
-  if (p.waitForSelector === undefined && p.waitTimeoutMs === undefined) return;
-  if (typeof p.waitForSelector !== "string" || !p.waitForSelector.trim() || p.waitForSelector.length > 2000) {
-    throw new Error("wait_for_selector must be a nonempty CSS selector (at most 2000 characters)");
+  const waits = [["waitForSelector", "wait_for_selector"], ["waitForText", "wait_for_text"], ["waitForTextGone", "wait_for_text_gone"]]
+    .filter(([key]) => p[key] !== undefined);
+  if (!waits.length && p.waitTimeoutMs === undefined) return;
+  if (waits.length > 1) throw new Error("give only one of wait_for_selector, wait_for_text and wait_for_text_gone");
+  const [key, name] = waits[0] ?? ["waitForSelector", "wait_for_selector"];
+  if (key === "waitForSelector") {
+    if (typeof p.waitForSelector !== "string" || !p.waitForSelector.trim() || p.waitForSelector.length > 2000) {
+      throw new Error("wait_for_selector must be a nonempty CSS selector (at most 2000 characters)");
+    }
+    if (testsValueAttribute(p.waitForSelector)) {
+      throw new Error("wait_for_selector cannot test an element's value attribute");
+    }
+  } else if (typeof p[key] !== "string" || !p[key].trim() || p[key].length > 500) {
+    throw new Error(`${name} must be nonempty text of at most 500 characters`);
   }
-  if (testsValueAttribute(p.waitForSelector)) {
-    throw new Error("wait_for_selector cannot test an element's value attribute");
-  }
-  if (action && p.returnState !== true) throw new Error("wait_for_selector requires return_state=true on actions");
+  if (action && p.returnState !== true) throw new Error(`${name} requires return_state=true on actions`);
   if (p.waitTimeoutMs !== undefined && (!Number.isInteger(p.waitTimeoutMs) || p.waitTimeoutMs < 0 || p.waitTimeoutMs > 10000)) {
     throw new Error("wait_timeout_ms must be an integer from 0 to 10000");
   }
@@ -4377,6 +4451,7 @@ async function selectorInFrames(p) {
 /** Poll an explicit condition, including delayed same-document rendering. */
 async function waitForReadiness(p) {
   validateReadiness(p);
+  if (p.waitForSelector === undefined) return waitForTextReadiness(p);
   const start = Date.now();
   const deadline = start + (p.waitTimeoutMs ?? 8000);
   const outcome = (status, extra = {}) => ({
@@ -4460,7 +4535,7 @@ async function withState(p, result) {
   const pending = dialogs.get(p.tabId);
   if (pending && !result?.jsDialog) result = openedDialog(pending, result);
   if (p.returnState !== true) return result;
-  const readiness = p.waitForSelector !== undefined ? await waitForReadiness(p) : await settle(p.tabId);
+  const readiness = hasWait(p) ? await waitForReadiness(p) : await settle(p.tabId);
   await checkTab(requireClientId(p), p.tabId, p.sites, "read");
   return { ...result, readiness, snapshot: await snapshot(p.tabId, { access: p }) };
 }
@@ -5048,6 +5123,557 @@ async function requestCredentials(clientId, p) {
 
 // ── dispatch ────────────────────────────────────────────────────────────────
 
+// ── 0.19: scroll, drag, console, network, evaluate, text waits ──────────────
+
+/** Whether a call asked for a readiness condition (selector or text). */
+function hasWait(p) {
+  return p.waitForSelector !== undefined || p.waitForText !== undefined || p.waitForTextGone !== undefined;
+}
+
+/**
+ * Whether `needle` is in the rendered text of the page, run inside the page.
+ * innerText only holds what is rendered (hidden elements and input values are
+ * not part of it), and open shadow roots are added, so web components count.
+ */
+function visibleTextInPage(needle, dom) {
+  const norm = (text) => String(text || "").replace(/\s+/g, " ").toLowerCase();
+  const want = norm(needle).trim();
+  let text = document.body ? document.body.innerText : "";
+  for (const host of dom.queryAll(document, "*")) {
+    if (!host.shadowRoot) continue;
+    for (const child of host.shadowRoot.children) text += "\n" + (child.innerText || "");
+  }
+  return { found: norm(text).includes(want), shown: document.visibilityState === "visible" };
+}
+
+const TEXT_PROBE_JS = (text) =>
+  `(${visibleTextInPage.toString()})(${JSON.stringify(text)}, (${pageDomInPage.toString()})())`;
+
+/** The text in the tab's frames: found in the first frame showing it, else how many could not be searched. */
+async function textInFrames(p, text) {
+  if (!(await hasChildFrames(p.tabId))) return { found: false, unread: 0 };
+  let unread = 0;
+  for (const frame of await tabFrames(p.tabId)) {
+    if (frame.main) continue;
+    if (!frameAllowed(p, frame.url)) {
+      unread++;
+      continue;
+    }
+    try {
+      const res = await evaluateIn(p.tabId, frame, { expression: TEXT_PROBE_JS(text), returnByValue: true });
+      if (res?.result?.value?.found === true) return { found: true, frame: await nameOfFrame(p.tabId, frame) };
+    } catch (error) {
+      if (error?.dialog) throw error;
+      unread++;
+    }
+  }
+  return { found: false, unread };
+}
+
+/** Poll for text to show or to go, in the page and its frames. */
+async function waitForTextReadiness(p) {
+  const gone = p.waitForText === undefined;
+  const text = gone ? p.waitForTextGone : p.waitForText;
+  const start = Date.now();
+  const deadline = start + (p.waitTimeoutMs ?? 8000);
+  const outcome = (status, extra = {}) => ({
+    status, condition: gone ? "text_gone" : "visible_text", text, elapsedMs: Date.now() - start, ...extra,
+  });
+  let redrawn = false;
+  while (true) {
+    await checkTab(requireClientId(p), p.tabId, p.sites, "read");
+    let value;
+    try {
+      const res = await send(p.tabId, "Runtime.evaluate", { expression: TEXT_PROBE_JS(text), returnByValue: true });
+      if (res?.exceptionDetails) return outcome("error", { error: res.exceptionDetails.text || "evaluate failed" });
+      value = res?.result?.value ?? {};
+    } catch (error) {
+      if (error?.dialog) {
+        return outcome("error", { error: `the page is paused behind JavaScript ${error.dialog.type} dialog ${error.dialog.id}` });
+      }
+      if (Date.now() >= deadline) return outcome("error", { error: error.message || "evaluate failed" });
+      await sleep(Math.min(100, deadline - Date.now()));
+      continue;
+    }
+    if (!gone && value.found) return outcome("met");
+    let frames = { found: false, unread: 0 };
+    if (!(gone && value.found)) {
+      try {
+        frames = await textInFrames(p, text);
+      } catch (error) {
+        if (error?.dialog) {
+          return outcome("error", { error: `the page is paused behind JavaScript ${error.dialog.type} dialog ${error.dialog.id}` });
+        }
+      }
+    }
+    if (!gone && frames.found) return outcome("met", { frame: frames.frame });
+    if (gone && !value.found && !frames.found) {
+      return outcome("met", frames.unread ? { frames: frames.unread } : {});
+    }
+    if (value.shown === false && !redrawn && Date.now() < deadline) {
+      redrawn = true;
+      await redraw(p.tabId);
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      return outcome("timeout", {
+        ...(frames.unread ? { frames: frames.unread } : {}),
+        ...(value.shown === false ? { note: NOT_DRAWN_NOTE } : {}),
+      });
+    }
+    await sleep(Math.min(150, deadline - Date.now()));
+  }
+}
+
+/** browser_snapshot with query: every page of the snapshot, filtered, indices unchanged. */
+async function snapshotQuery(tabId, p) {
+  if (typeof p.query !== "string" || !p.query.trim() || p.query.length > 200) {
+    throw new Error("query must be nonempty text of at most 200 characters");
+  }
+  const want = p.query.trim().toLowerCase();
+  const limit = p.limit ?? 250;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 250) throw new Error("limit must be an integer from 1 to 250");
+  const matches = [];
+  let first;
+  let offset = 0;
+  for (let pass = 0; pass < 16; pass++) {
+    const page = await snapshot(tabId, { offset, limit: 250, access: p });
+    first ??= page;
+    const elements = page.elements ?? [];
+    for (const element of elements) {
+      const text = `${element.tag ?? ""} ${element.label ?? ""} ${element.state ?? ""}`.toLowerCase();
+      if (text.includes(want)) matches.push(element);
+    }
+    offset += elements.length;
+    if (!elements.length || offset >= (page.total ?? 0)) break;
+  }
+  const kept = matches.slice(0, limit);
+  const note = `${matches.length} of ${offset} elements match "${p.query.trim()}"` +
+    (matches.length > kept.length ? `; the first ${kept.length} are listed` : "") +
+    (offset < (first?.total ?? 0) ? `; only the first ${offset} of ${first.total} elements were searched` : "");
+  return {
+    ...first, elements: kept, offset: 0, limit, total: kept.length, truncated: false,
+    query: p.query.trim(), note: first?.note ? `${first.note}; ${note}` : note,
+  };
+}
+
+const SCROLL_DIRECTIONS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+
+/** An indexed element's centre after scrolling it into view, in its own document. */
+const ELEMENT_CENTRE_JS = (index) => `(() => {
+  const dom = (${pageDomInPage.toString()})();
+  const el = dom.byIndex(${index});
+  if (!el) return { ok: false, reason: 'element ${index} is no longer on the page' };
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  const label = String(el.getAttribute('aria-label') || el.innerText || el.getAttribute('title') || '')
+    .replace(/\\s+/g, ' ').trim().slice(0, 50);
+  return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase(), label,
+    rect: { left: r.left, top: r.top, width: r.width, height: r.height } };
+})()`;
+
+/**
+ * The scroll position of whatever scrolls at a viewport point (the nearest
+ * scrollable ancestor of the element there, else the page). With `to`, jump
+ * that container to its top or bottom first.
+ */
+const SCROLL_STATE_JS = (x, y, to, horizontal) => `(() => {
+  const at = document.elementFromPoint(${x}, ${y});
+  const page = document.scrollingElement || document.documentElement;
+  const scrolls = (el) => {
+    if (!(el instanceof Element) || el === document.body || el === document.documentElement) return false;
+    const style = getComputedStyle(el);
+    const overflow = ${horizontal ? "style.overflowX" : "style.overflowY"};
+    return /(auto|scroll|overlay)/.test(overflow) &&
+      (${horizontal ? "el.scrollWidth > el.clientWidth + 1" : "el.scrollHeight > el.clientHeight + 1"});
+  };
+  let box = at;
+  while (box && !scrolls(box)) box = box.parentElement || (box.getRootNode() instanceof ShadowRoot ? box.getRootNode().host : null);
+  const el = box || page;
+  const to = ${JSON.stringify(to ?? null)};
+  if (to === 'top') ${horizontal ? "el.scrollLeft = 0" : "el.scrollTop = 0"};
+  if (to === 'bottom') ${horizontal ? "el.scrollLeft = el.scrollWidth" : "el.scrollTop = el.scrollHeight"};
+  const name = el === page ? 'the page' : el.tagName.toLowerCase() +
+    (el.getAttribute('aria-label') ? ' "' + el.getAttribute('aria-label').slice(0, 40) + '"' : el.id ? '#' + el.id : '');
+  return {
+    target: name,
+    top: Math.round(el.scrollTop), left: Math.round(el.scrollLeft),
+    height: Math.round(el.scrollHeight), width: Math.round(el.scrollWidth),
+    viewHeight: Math.round(el === page ? innerHeight : el.clientHeight),
+    viewWidth: Math.round(el === page ? innerWidth : el.clientWidth),
+  };
+})()`;
+
+function scrollLine(direction, state) {
+  const vertical = direction === "up" || direction === "down";
+  const pos = vertical ? state.top : state.left;
+  const size = vertical ? state.height : state.width;
+  const view = vertical ? state.viewHeight : state.viewWidth;
+  const end = pos + view >= size - 2;
+  const start = pos <= 1;
+  const edge = vertical ? (end ? "; it is at the bottom" : start ? "; it is at the top" : "")
+    : (end ? "; it is at the right edge" : start ? "; it is at the left edge" : "");
+  return { line: `${state.target} is at ${pos} of ${size} px (${view} px in view)${edge}`, end, start };
+}
+
+/** Where a scroll or drag acts: an index, a viewport point, or the page's centre. */
+async function pointFor(tabId, p, { index, x, y }, what) {
+  if (index !== undefined) {
+    if (!Number.isInteger(index) || index < 0) throw new Error(`${what} index must be an element index from browser_snapshot`);
+    const frame = await liveFrameForIndex(tabId, index, p);
+    const found = await evaluateValue(tabId, ELEMENT_CENTRE_JS(index), `${what} failed`, frame);
+    if (!found.ok) throw new Error(found.reason);
+    const point = await pointInPage(tabId, frame, found.x, found.y);
+    if (point.why) throw new Error(`${describeTarget(index, found)} cannot be reached — ${point.why}`);
+    return { x: point.x, y: point.y, local: { x: found.x, y: found.y }, frame, label: describeTarget(index, found) };
+  }
+  if (x !== undefined || y !== undefined) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${what} needs both x and y (viewport CSS pixels)`);
+    return { x, y, local: { x, y }, label: `(${Math.round(x)}, ${Math.round(y)})` };
+  }
+  const view = await evaluateValue(tabId, "({ w: innerWidth, h: innerHeight })", `${what} failed`);
+  return { x: view.w / 2, y: view.h / 2, local: { x: view.w / 2, y: view.h / 2 }, label: null };
+}
+
+/** browser_scroll: wheel input at a point, or a jump to the top or bottom. */
+async function scrollTab(tabId, p) {
+  const direction = p.direction ?? (p.to === "top" ? "up" : "down");
+  if (!SCROLL_DIRECTIONS[direction]) throw new Error("direction must be up, down, left or right");
+  const amount = p.amount ?? 5;
+  if (!Number.isInteger(amount) || amount < 1 || amount > 50) throw new Error("amount must be an integer from 1 to 50");
+  if (p.to !== undefined && p.to !== "top" && p.to !== "bottom") throw new Error("to must be top or bottom");
+  const at = await pointFor(tabId, p, p, "scroll");
+  const horizontal = direction === "left" || direction === "right";
+  await paintCursor(tabId, at.x, at.y).catch(() => {});
+  let state;
+  let jumped = null;
+  if (p.to !== undefined) {
+    state = jumped = await evaluateValue(tabId, SCROLL_STATE_JS(at.local.x, at.local.y, p.to, horizontal), "scroll failed", at.frame);
+    await sleep(150);
+  } else {
+    const [dx, dy] = SCROLL_DIRECTIONS[direction];
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y, button: "none", buttons: 0, pointerType: "mouse" });
+    for (let step = 0; step < amount; step++) {
+      await send(tabId, "Input.dispatchMouseEvent", {
+        type: "mouseWheel", x: at.x, y: at.y, deltaX: dx * 100, deltaY: dy * 100, pointerType: "mouse",
+      });
+      await sleep(16);
+    }
+    await sleep(150);
+  }
+  // Measured at the same point, in its own document's coordinates.
+  state = await evaluateValue(tabId, SCROLL_STATE_JS(at.local.x, at.local.y, null, horizontal), "scroll failed", at.frame).catch(() => state);
+  await markTab(tabId);
+  const { line } = scrollLine(direction, state ?? { target: "the page", top: 0, left: 0, height: 0, width: 0, viewHeight: 0, viewWidth: 0 });
+  const what = p.to !== undefined ? `scrolled to the ${p.to}` : `scrolled ${direction} ${amount}`;
+  // An endless list loads more once the bottom is reached, so it is not at the
+  // bottom any more by the time it is measured: say that it grew.
+  const size = (s) => (horizontal ? s?.width : s?.height) ?? 0;
+  const grew = jumped && size(state) > size(jumped) + 2 ? `; it then grew from ${size(jumped)} to ${size(state)} px (it loads more as it is scrolled)` : "";
+  return { text: `${what} in tab ${tabId}${at.label ? ` at ${at.label}` : ""}: ${line}${grew}`, position: state };
+}
+
+/** tabId → resolver for the next Input.dragIntercepted (see dragInTab). */
+const dragWaiters = new Map();
+
+/**
+ * browser_drag: press, move in steps, release. With drag interception on,
+ * Chrome hands an HTML drag and drop to us instead of running it natively
+ * (which needs a real OS drag session a background tab never gets), and it is
+ * finished with Input.dispatchDragEvent at the target.
+ */
+async function dragInTab(tabId, p) {
+  const steps = p.steps ?? 12;
+  if (!Number.isInteger(steps) || steps < 1 || steps > 50) throw new Error("steps must be an integer from 1 to 50");
+  const from = await pointFor(tabId, p, { index: p.fromIndex, x: p.fromX, y: p.fromY }, "drag start");
+  if (p.fromIndex === undefined && p.fromX === undefined) throw new Error("give from_index, or from_x and from_y");
+  if (p.toIndex === undefined && p.toX === undefined) throw new Error("give to_index, or to_x and to_y");
+  const to = await pointFor(tabId, p, { index: p.toIndex, x: p.toX, y: p.toY }, "drop target");
+  const mouse = (type, at, extra = {}) => send(tabId, "Input.dispatchMouseEvent", {
+    type, x: at.x, y: at.y, button: type === "mouseMoved" && !extra.held ? "none" : "left",
+    buttons: extra.held ? 1 : 0, ...(type !== "mouseMoved" ? { clickCount: 1 } : {}), pointerType: "mouse",
+  });
+  let intercepted = null;
+  const caught = new Promise((resolve) => dragWaiters.set(tabId, resolve));
+  caught.then((data) => { intercepted = data; });
+  const intercepting = await send(tabId, "Input.setInterceptDrags", { enabled: true }).then(() => true, () => false);
+  let route = "mouse";
+  try {
+    await paintCursor(tabId, from.x, from.y).catch(() => {});
+    await mouse("mouseMoved", from);
+    await send(tabId, "Input.dispatchMouseEvent", {
+      type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1, pointerType: "mouse",
+    });
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps;
+      const at = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+      await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y, button: "left", buttons: 1, pointerType: "mouse" });
+      await sleep(16);
+      if (intercepted) break;
+    }
+    await sleep(30);
+    if (intercepted) {
+      route = "drag and drop";
+      for (const type of ["dragEnter", "dragOver"]) {
+        await send(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data: intercepted });
+      }
+      await send(tabId, "Input.dispatchDragEvent", { type: "drop", x: to.x, y: to.y, data: intercepted });
+    }
+    await send(tabId, "Input.dispatchMouseEvent", {
+      type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1, pointerType: "mouse",
+    });
+  } finally {
+    dragWaiters.delete(tabId);
+    if (intercepting) await send(tabId, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
+  }
+  await paintCursor(tabId, to.x, to.y).catch(() => {});
+  await markTab(tabId);
+  const name = (end) => end.label ?? `(${Math.round(end.x)}, ${Math.round(end.y)})`;
+  return { text: `dragged ${name(from)} to ${name(to)} in tab ${tabId} (${route}, ${steps} steps)`, route };
+}
+
+// Console: every level, from the same replay browser_page_errors takes (Runtime
+// on, replay, Runtime off), plus the logged errors captured since attach.
+const CONSOLE_KEEP = 1000;
+const CONSOLE_LEVELS = { log: "log", debug: "debug", info: "info", error: "error", warning: "warning", warn: "warning",
+  assert: "error", trace: "log", dir: "log", dirxml: "log", table: "log", clear: "log", count: "log",
+  timeEnd: "log", startGroup: "log", startGroupCollapsed: "log", endGroup: "log", profile: "debug", profileEnd: "debug" };
+
+function consoleEntry(method, params) {
+  if (method === "Runtime.consoleAPICalled") {
+    const level = CONSOLE_LEVELS[params?.type] ?? "log";
+    const parts = (params.args ?? []).map((arg) =>
+      arg.value !== undefined ? (typeof arg.value === "object" ? JSON.stringify(arg.value) : String(arg.value))
+        : String(arg.description ?? arg.unserializableValue ?? arg.type ?? "").split("\n")[0]);
+    const frame = params.stackTrace?.callFrames?.[0];
+    return { level, at: params.timestamp, text: redactText(parts.join(" ") || (params.type === "assert" ? "Assertion failed" : "")),
+      url: scriptPlace(frame?.url, frame?.lineNumber, frame?.columnNumber) };
+  }
+  if (method === "Runtime.exceptionThrown") {
+    const problem = pageProblem(method, params);
+    return problem ? { level: "error", at: problem.at, text: problem.text, url: problem.url } : null;
+  }
+  return null;
+}
+
+async function consoleMessages(tabId, p) {
+  const levels = p.levels ?? ["error", "warning", "info", "log", "debug"];
+  if (!Array.isArray(levels) || !levels.length || levels.some((l) => !["error", "warning", "info", "log", "debug"].includes(l))) {
+    throw new Error("levels must be a list of error, warning, info, log and debug");
+  }
+  const limit = p.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("limit must be an integer from 1 to 200");
+  if (p.pattern !== undefined && (typeof p.pattern !== "string" || p.pattern.length > 200)) throw new Error("pattern must be text of at most 200 characters");
+  const fresh = !attached.has(tabId);
+  if (fresh) await withDeadline(attach(tabId), "attaching to the tab");
+  if (dialogs.has(tabId)) throw new Error(`the console cannot be read while the page waits on JavaScript dialog ${dialogs.get(tabId).id}`);
+  const replay = { since: -Infinity, entries: [], dropped: 0, console: true };
+  replays.set(tabId, replay);
+  let failed;
+  try {
+    await withDeadline(chrome.debugger.sendCommand({ tabId }, "Runtime.enable"), "Runtime.enable", WATCH_TIMEOUT_MS);
+    await sleep(REPLAY_SETTLE_MS);
+  } catch {
+    failed = "Chrome did not hand over the page's console (the page did not answer)";
+  } finally {
+    if (replays.get(tabId) === replay) replays.delete(tabId);
+    await withDeadline(chrome.debugger.sendCommand({ tabId }, "Runtime.disable"), "Runtime.disable", WATCH_TIMEOUT_MS).catch(() => {});
+  }
+  const logged = (captures.get(tabId)?.entries ?? []).map((e) => ({ level: "error", at: e.at, text: e.text, url: e.url, repeats: e.repeats }));
+  const want = p.pattern?.trim().toLowerCase();
+  const all = [...replay.entries, ...logged].sort((a, b) => a.at - b.at)
+    .filter((e) => levels.includes(e.level) && (!want || `${e.text} ${e.url ?? ""}`.toLowerCase().includes(want)));
+  const kept = all.slice(-limit);
+  const now = Date.now();
+  const lines = kept.map((e) => `[${e.level} ${agoText(now - e.at)} ago] ${e.text}${e.url ? `  (${e.url})` : ""}${e.repeats ? ` ×${e.repeats}` : ""}`);
+  const head = `console of tab ${tabId}: ${kept.length} message${kept.length === 1 ? "" : "s"}` +
+    (all.length > kept.length ? ` (the newest of ${all.length})` : "") +
+    (want ? ` containing "${p.pattern.trim()}"` : "") + ", oldest first";
+  return {
+    text: [head + (failed ? ` — ${failed}` : "") + (fresh ? " — the agent attached just now; earlier messages are what Chrome kept" : ""),
+      ...(lines.length ? lines : ["(none)"])].join("\n"),
+    count: kept.length,
+  };
+}
+
+// Network: the requests a tab made. Chrome's resource timing lists what the
+// current document loaded since it started, without the Network domain (which
+// would stream every request's headers to the extension). The first
+// browser_network call on a tab also turns the Network domain on for as long as
+// the agent stays attached, so later requests are kept with their status and
+// their bodies can be read. Headers, cookies and query strings never leave here.
+/** tabId → { since, byId: Map(id → entry), order: [ids] } */
+const netCaptures = new Map();
+const NET_KEEP = 500;
+const NET_TYPES = new Set(["document", "script", "xhr", "fetch", "stylesheet", "image", "font", "media", "websocket"]);
+const netType = (type) => {
+  const t = String(type || "").toLowerCase();
+  return NET_TYPES.has(t) ? t : "other";
+};
+const PERF_TYPES = { navigation: "document", xmlhttprequest: "xhr", fetch: "fetch", script: "script", css: "stylesheet",
+  link: "stylesheet", img: "image", image: "image", video: "media", audio: "media", font: "font", iframe: "document" };
+
+function recordNetwork(tabId, method, params) {
+  const cap = netCaptures.get(tabId);
+  if (!cap || !params?.requestId) return;
+  const id = `n${params.requestId}`;
+  let entry = cap.byId.get(id);
+  if (method === "Network.requestWillBeSent") {
+    if (entry && params.redirectResponse) entry.status = params.redirectResponse.status;
+    const hadQuery = /\?/.test(params.request?.url ?? "");
+    entry = { id, requestId: params.requestId, method: params.request?.method ?? "GET",
+      url: redactUrl(params.request?.url) + (hadQuery ? "?…" : ""), type: netType(params.type),
+      at: Math.round((params.wallTime ?? Date.now() / 1000) * 1000), started: params.timestamp };
+    if (!cap.byId.has(id)) cap.order.push(id);
+    cap.byId.set(id, entry);
+    while (cap.order.length > NET_KEEP) cap.byId.delete(cap.order.shift());
+    return;
+  }
+  if (!entry) return;
+  if (method === "Network.responseReceived") {
+    entry.status = params.response?.status;
+    entry.mime = params.response?.mimeType;
+    entry.type = netType(params.type ?? entry.type);
+  } else if (method === "Network.loadingFinished") {
+    entry.size = params.encodedDataLength;
+    if (entry.started !== undefined) entry.ms = Math.round((params.timestamp - entry.started) * 1000);
+    entry.done = true;
+  } else if (method === "Network.loadingFailed") {
+    entry.failed = params.canceled ? "canceled" : (params.errorText || "failed");
+    if (entry.started !== undefined) entry.ms = Math.round((params.timestamp - entry.started) * 1000);
+  }
+}
+
+const PERF_ENTRIES_JS = `(() => {
+  const out = [];
+  for (const e of performance.getEntriesByType('navigation').concat(performance.getEntriesByType('resource'))) {
+    out.push({ url: e.name, type: e.initiatorType || e.entryType, at: Math.round(performance.timeOrigin + e.startTime),
+      ms: Math.round(e.duration), size: e.transferSize || e.encodedBodySize || 0, status: e.responseStatus || 0 });
+  }
+  return out.slice(-1000);
+})()`;
+
+function sizeText(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "-";
+  return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+async function networkRequests(tabId, p) {
+  const limit = p.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("limit must be an integer from 1 to 200");
+  const maxChars = p.maxChars ?? 20000;
+  if (!Number.isInteger(maxChars) || maxChars < 100 || maxChars > 100000) throw new Error("max_chars must be an integer from 100 to 100000");
+  if (p.types !== undefined && (!Array.isArray(p.types) || p.types.some((t) => !NET_TYPES.has(t) && t !== "other"))) {
+    throw new Error("types must be a list of document, script, xhr, fetch, stylesheet, image, font, media, websocket and other");
+  }
+  if (p.filter !== undefined && (typeof p.filter !== "string" || p.filter.length > 500)) throw new Error("filter must be text of at most 500 characters");
+  if (!attached.has(tabId)) await withDeadline(attach(tabId), "attaching to the tab");
+  let cap = netCaptures.get(tabId);
+  let started = false;
+  if (!cap) {
+    cap = { since: Date.now(), byId: new Map(), order: [] };
+    netCaptures.set(tabId, cap);
+    await withDeadline(send(tabId, "Network.enable", { maxTotalBufferSize: 20000000, maxResourceBufferSize: 5000000 }),
+      "Network.enable", WATCH_TIMEOUT_MS).catch(() => {});
+    started = true;
+  }
+  if (p.requestId !== undefined) return networkDetail(tabId, cap, p, maxChars);
+  let perf = [];
+  try {
+    perf = await evaluateValue(tabId, PERF_ENTRIES_JS, "could not read the page's resource timing");
+  } catch {}
+  const earlier = (perf ?? []).map((e, i) => ({ id: `r${i}`, method: "-", url: redactUrl(e.url) + (/\?/.test(e.url) ? "?…" : ""),
+    type: PERF_TYPES[e.type] ?? "other", at: e.at, ms: e.ms, size: e.size, status: e.status || undefined, earlier: true }))
+    .filter((e) => e.at < cap.since);
+  const captured = cap.order.map((id) => cap.byId.get(id));
+  const want = p.filter?.toLowerCase();
+  const rows = [...earlier, ...captured].sort((a, b) => a.at - b.at).filter((e) =>
+    (!want || e.url.toLowerCase().includes(want)) &&
+    (!p.types || p.types.includes(e.type)) &&
+    (!p.failedOnly || e.failed || (e.status ?? 0) >= 400));
+  const kept = rows.slice(-limit);
+  const now = Date.now();
+  const lines = kept.map((e) => [e.id, e.method, e.failed ? `failed: ${e.failed}` : String(e.status ?? (e.earlier ? "?" : "…")), e.type,
+    sizeText(e.size), Number.isFinite(e.ms) ? `${e.ms} ms` : "-", `${agoText(now - e.at)} ago`, e.url].join("  "));
+  const head = `network of tab ${tabId}: ${kept.length} request${kept.length === 1 ? "" : "s"}` +
+    (rows.length > kept.length ? ` (the newest of ${rows.length})` : "") + ", oldest first. " +
+    (started ? "Capture with status and bodies starts now (the first browser_network call on this tab); the rows below are from the page's own resource timing, without bodies. Repeat the action or reload, then list again to read bodies."
+      : `Ids starting with n were captured since ${agoText(now - cap.since)} ago and their bodies can be read with request_id and include_body; ids starting with r come from the page's resource timing, without bodies.`);
+  return { text: [head, ...(lines.length ? lines : ["(none)"])].join("\n"), count: kept.length };
+}
+
+async function networkDetail(tabId, cap, p, maxChars) {
+  if (typeof p.requestId !== "string" || !p.requestId) throw new Error("request_id must be an id from browser_network's list, such as n1234.5");
+  if (p.requestId.startsWith("r")) {
+    throw new Error(`${p.requestId} came from the page's resource timing, from before capture started, so its details and body are not available. Repeat the action or reload the page, then list again and use an id starting with n`);
+  }
+  const entry = cap.byId.get(p.requestId);
+  if (!entry) throw new Error(`no captured request ${p.requestId} in tab ${tabId} (the capture keeps the latest ${NET_KEEP}); list again`);
+  const lines = [`${entry.method} ${entry.url}`, `type ${entry.type}${entry.mime ? `, ${entry.mime}` : ""}`,
+    entry.failed ? `failed: ${entry.failed}` : `status ${entry.status ?? "pending"}`,
+    `size ${sizeText(entry.size)}${Number.isFinite(entry.ms) ? `, ${entry.ms} ms` : ""}`];
+  if (p.includeBody === true) {
+    if (!entry.done) {
+      lines.push("body: not available (the request has not finished, or failed)");
+    } else {
+      try {
+        const res = await withDeadline(send(tabId, "Network.getResponseBody", { requestId: entry.requestId }), "Network.getResponseBody", 5000);
+        const textual = !res.base64Encoded && /^(text\/|application\/(json|javascript|xml|x-www-form-urlencoded|ld\+json|graphql)|image\/svg)/i.test(entry.mime ?? "text/plain");
+        if (!textual) lines.push(`body: ${entry.mime || "binary"} content, not shown`);
+        else {
+          const body = String(res.body ?? "");
+          lines.push(`body (${body.length} characters${body.length > maxChars ? `, the first ${maxChars} shown` : ""}):`, body.slice(0, maxChars));
+        }
+      } catch (error) {
+        lines.push(`body: Chrome no longer holds it (${error?.message || "not available"})`);
+      }
+    }
+  }
+  return { text: lines.join("\n") };
+}
+
+/** browser_evaluate: an expression in the page, gated by the host's policy check. */
+async function evaluateInTab(tabId, p) {
+  if (p.evaluateAllowed !== true) {
+    throw new Error('browser_evaluate is off. The user can turn it on by setting "evaluate": "allow" in policy.json');
+  }
+  if (typeof p.expression !== "string" || !p.expression.trim() || p.expression.length > 20000) {
+    throw new Error("expression must be nonempty JavaScript of at most 20000 characters");
+  }
+  const timeout = p.timeoutMs ?? 5000;
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 10000) throw new Error("timeout_ms must be an integer from 0 to 10000");
+  const maxChars = p.maxChars ?? 10000;
+  if (!Number.isInteger(maxChars) || maxChars < 100 || maxChars > 100000) throw new Error("max_chars must be an integer from 100 to 100000");
+  let frame;
+  let prefix = "";
+  if (p.index !== undefined) {
+    if (!Number.isInteger(p.index) || p.index < 0) throw new Error("index must be an element index from browser_snapshot");
+    frame = await liveFrameForIndex(tabId, p.index, p);
+    prefix = `const el = (${pageDomInPage.toString()})().byIndex(${p.index}); if (!el) throw new Error('element ${p.index} is no longer on the page');\n`;
+  }
+  // A function body so `el` is in scope and statements are allowed; the last
+  // expression is what the caller wrote, returned and awaited.
+  const expression = `(async () => { ${prefix}return (${p.expression}\n); })()`;
+  const res = await evaluateIn(tabId, frame, {
+    expression, returnByValue: true, awaitPromise: true, userGesture: false,
+    ...(timeout > 0 ? { timeout } : {}),
+  });
+  if (res?.exceptionDetails) {
+    const ex = res.exceptionDetails;
+    throw new Error(`the expression threw: ${redactText(ex.exception?.description?.split("\n")[0] ?? ex.text ?? "error")}`);
+  }
+  const value = res?.result?.value;
+  let json;
+  try {
+    json = value === undefined ? (res?.result?.type === "undefined" ? "undefined" : String(res?.result?.description ?? "")) : JSON.stringify(value);
+  } catch {
+    json = String(value);
+  }
+  const cut = json.length > maxChars;
+  await markTab(tabId);
+  return { text: `${res?.result?.type ?? "value"}: ${cut ? json.slice(0, maxChars) + `… (${json.length} characters, cut at ${maxChars})` : json}` };
+}
+
 const handlers = {
   ping: async () => ({ pong: true }),
   open_tab: async (p) => {
@@ -5113,17 +5739,25 @@ const handlers = {
     // a confirm or an "unsaved changes" prompt would be answered without anyone
     // deciding to. The agent answers it first, explicitly.
     if (dialogs.has(p.tabId)) throw dialogPendingError(p.tabId, dialogs.get(p.tabId));
-    await checkSite(clientId, p.url, p.sites, "open");
-    return withState(p, await navigate(p.tabId, p.url));
+    const action = p.action ?? "url";
+    if (!["url", "back", "forward", "reload"].includes(action)) throw new Error("action must be url, back, forward or reload");
+    if (action === "url") {
+      if (typeof p.url !== "string" || !p.url) throw new Error("url is required to load a page (or pass action back, forward or reload)");
+      await checkSite(clientId, p.url, p.sites, "open");
+      return withState(p, { ...(await navigate(p.tabId, p.url)), action, text: `navigated tab ${p.tabId} to ${p.url}` });
+    }
+    if (p.url !== undefined) throw new Error(`url is only for action url, not ${action}`);
+    return withState(p, await moveInHistory(clientId, p, action));
   },
   snapshot: async (p) => {
     validateReadiness(p);
     const clientId = requireClientId(p);
     assertOwned(clientId, p.tabId);
     await checkTab(clientId, p.tabId, p.sites, "read");
-    const readiness = p.waitForSelector !== undefined ? await waitForReadiness(p) : undefined;
+    const readiness = hasWait(p) ? await waitForReadiness(p) : undefined;
     await checkTab(clientId, p.tabId, p.sites, "read");
-    const state = await snapshot(p.tabId, { offset: p.offset, limit: p.limit, access: p });
+    const state = p.query !== undefined ? await snapshotQuery(p.tabId, p)
+      : await snapshot(p.tabId, { offset: p.offset, limit: p.limit, access: p });
     return readiness ? { ...state, readiness } : state;
   },
   read: async (p) => {
@@ -5138,7 +5772,8 @@ const handlers = {
     assertOwned(clientId, p.tabId);
     await checkTab(clientId, p.tabId, p.sites, "click in");
     noteAgentInput(clientId, p.tabId);
-    const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p) : await clickAt(p.tabId, p.x, p.y);
+    const how = clickHow(p);
+    const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p, how) : await clickAt(p.tabId, p.x, p.y, how);
     return withState(p, result);
   },
   type: async (p) => {
@@ -5192,7 +5827,9 @@ const handlers = {
     const clientId = requireClientId(p);
     assertOwned(clientId, p.tabId);
     await checkTab(clientId, p.tabId, p.sites, "look at");
-    return screenshot(p.tabId, { format: p.format, quality: p.quality, maxWidth: p.maxWidth });
+    if (p.fullPage !== undefined && typeof p.fullPage !== "boolean") throw new Error("full_page must be true or false");
+    if (p.fullPage === true && p.index !== undefined) throw new Error("give full_page or index, not both");
+    return screenshot(p.tabId, { format: p.format, quality: p.quality, maxWidth: p.maxWidth, fullPage: p.fullPage === true, index: p.index, access: p });
   },
   handle_dialog: async (p) => {
     const clientId = requireClientId(p);
@@ -5211,6 +5848,40 @@ const handlers = {
     const fresh = !attached.has(p.tabId);
     if (fresh) await withDeadline(attach(p.tabId), "attaching to the tab");
     return pageProblems(p.tabId, fresh);
+  },
+  scroll: async (p) => {
+    validateReadiness(p, true);
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "scroll in");
+    noteAgentInput(clientId, p.tabId);
+    return withState(p, await scrollTab(p.tabId, p));
+  },
+  drag: async (p) => {
+    validateReadiness(p, true);
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "drag in");
+    noteAgentInput(clientId, p.tabId);
+    return withState(p, await dragInTab(p.tabId, p));
+  },
+  console: async (p) => {
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "read");
+    return consoleMessages(p.tabId, p);
+  },
+  network: async (p) => {
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "read");
+    return networkRequests(p.tabId, p);
+  },
+  evaluate: async (p) => {
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "run code in");
+    return evaluateInTab(p.tabId, p);
   },
   request_credentials: async (p) => {
     const clientId = requireClientId(p);

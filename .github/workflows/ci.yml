@@ -69,6 +69,7 @@ jobs:
           node scripts/mcp-protocol.test.mjs windows-linux/target/release/munim-computer-use
           chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
           node scripts/snapshot-dom.test.mjs --chrome "$chrome"
+          node scripts/browser-tools.test.mjs --chrome "$chrome"
           node scripts/e2e-browser.mjs --server "$PWD/windows-linux/target/release/munim-computer-use" --chrome "$chrome"
 
   swift:
@@ -96,6 +97,7 @@ jobs:
         working-directory: .
         run: |
           chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
+          node scripts/browser-tools.test.mjs --chrome "$chrome"
           node scripts/e2e-browser.mjs --server "$PWD/macos/.build/release/munim-computer-use" --chrome "$chrome"
 
   node:
