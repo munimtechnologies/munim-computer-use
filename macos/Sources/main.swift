@@ -1882,6 +1882,7 @@ func toolTypeText(_ args: [String: Any]) -> String {
 func toolPressKey(_ args: [String: Any]) -> String {
     guard let key = args["key"] as? String else { return "error: missing required argument 'key'" }
     let mods = (args["modifiers"] as? [String]) ?? []
+    if ["escape", "esc"].contains(key.lowercased()) { UserStop.shared.noteAgentEscape() }
     if RemoteControl.isEnabled {
         if let err = RemoteControl.pressKey(key, modifiers: mods) { return "error: \(err)" }
         return "pressed \(mods.isEmpty ? key : mods.joined(separator: "+") + "+" + key)"
@@ -2798,13 +2799,53 @@ func toolHover(_ args: [String: Any]) -> String {
     return "hovering at (\(Int(point.x)), \(Int(point.y))) by posting to pid \(pid) — call get_app_state or screenshot to see what appeared"
 }
 
+/// point_at: show the user where something is. Moves only the agent's own
+/// overlay pointer (with an optional caption) and sends no input anywhere.
+func toolPointAt(_ args: [String: Any]) -> String {
+    guard agentCursorEnabled else {
+        return "error: point_at needs the agent pointer, which is off (COMPUTER_USE_AGENT_CURSOR=0 or remote control)"
+    }
+    var seconds = 6.0
+    if let raw = args["seconds"], !(raw is NSNull) {
+        guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite, value > 0 else {
+            return "error: seconds must be a positive number"
+        }
+        seconds = min(value, 60)
+    }
+    var label = ((args["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if label.count > 80 { label = String(label.prefix(79)) + "…" }
+    let point: CGPoint
+    switch resolvePoint(args, xKey: "x", yKey: "y", idKey: "element_id") {
+    case .failure(let message):
+        return message
+    case .success(let resolved):
+        point = resolved
+    }
+    guard AgentCursor.shared.point(at: point, label: label.isEmpty ? nil : label, seconds: seconds) else {
+        return "error: the agent pointer could not be shown (its overlay app did not start; see the server's stderr)"
+    }
+    let caption = label.isEmpty ? "" : " with \"\(label)\""
+    return "pointing at (\(Int(point.x)), \(Int(point.y)))\(caption) for \(formatSeconds(seconds)) — no input was sent"
+}
+
+private func formatSeconds(_ seconds: Double) -> String {
+    seconds == seconds.rounded() ? "\(Int(seconds))s" : String(format: "%.1fs", seconds)
+}
+
 /// Blocks the request loop on purpose: the client is waiting on this call, and
 /// a pause the model asked for is exactly the time nothing else should happen.
 func toolWait(_ args: [String: Any]) -> String {
     let requested = (args["seconds"] as? Double) ?? 1
     guard requested.isFinite, requested > 0 else { return "error: seconds must be a positive number" }
     let seconds = min(requested, 30)
-    usleep(useconds_t(seconds * 1_000_000))
+    // In slices, so Escape-twice from the user ends the wait at once.
+    let deadline = Date().addingTimeInterval(seconds)
+    while true {
+        if UserStop.shared.isStopped { return UserStop.refusal }
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { break }
+        usleep(useconds_t(min(left, 0.05) * 1_000_000))
+    }
     return "waited \(String(format: "%.1f", seconds))s" + (seconds < requested ? " (capped at 30s)" : "")
 }
 
@@ -6169,6 +6210,7 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
     case "select_text": return toolSelectText(args)
     case "hover": return toolHover(args)
     case "wait": return toolWait(args)
+    case "point_at": return toolPointAt(args)
     case "clipboard_read": return toolClipboardRead(args)
     case "clipboard_write": return toolClipboardWrite(args)
     case "browser_open_tab": return toolBrowserOpenTab(args)
@@ -6277,7 +6319,9 @@ func runSteps(_ args: [String: Any]) -> [String: Any] {
     var failed: (number: Int, tool: String)?
     for (index, (tool, stepArgs)) in plan.enumerated() {
         let number = index + 1
-        let result = callTool(tool, stepArgs)
+        let result = UserStop.shared.isStopped && !isReadOnlyTool(tool)
+            ? textResult(UserStop.refusal, isError: true)
+            : callTool(tool, stepArgs)
         var items = result["content"] as? [[String: Any]] ?? []
         var text = "done"
         if let at = items.firstIndex(where: { ($0["type"] as? String) == "text" }) {
@@ -6625,6 +6669,10 @@ while let line = readLine(strippingNewline: true) {
             }
             let args = requestParams["arguments"] as? [String: Any] ?? [:]
 
+            if let refusal = UserStop.shared.admit(name) {
+                answer(textResult(refusal, isError: true))
+                break
+            }
             answer(name == "run_steps" ? runSteps(args) : callTool(name, args))
         }
 
@@ -6648,6 +6696,7 @@ while let line = readLine(strippingNewline: true) {
     exit(0)
 }
 
+UserStop.shared.start()
 // A dedicated thread: the loop blocks on stdin for the life of the process.
 spawnBlockingThread("mcp.stdin") { runJSONRPCLoop() }
 NSApp.run()
