@@ -682,6 +682,8 @@ try {
       evaluateIn: (tabId, _frame, params) => context.send(tabId, "Runtime.evaluate", params),
       childSessions: new Map(),
       frameIndexes: new Map(),
+      // Lives outside the slice, with the 0.19 page tools.
+      hasWait: (p) => p.waitForSelector !== undefined || p.waitForText !== undefined || p.waitForTextGone !== undefined,
     });
     vm.runInContext(
       between(start, "async function clickAt") +
