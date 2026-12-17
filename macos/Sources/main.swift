@@ -354,7 +354,73 @@ func truncate(_ s: String, _ n: Int) -> String {
 /// target process is known, callers refuse instead of falling back to a global
 /// takeover.
 func post(_ event: CGEvent?, to pid: pid_t) {
+    if let event { applyAgentMouseFlags(event) }
     event?.postToPid(pid)
+}
+
+/// Modifier keys the current mouse action holds (click, right_click, drag and
+/// scroll take `modifiers`). Set only for the length of one action, on the one
+/// thread that runs tools; stamped on the action's mouse and wheel events.
+var agentMouseFlags: CGEventFlags = []
+
+func applyAgentMouseFlags(_ event: CGEvent) {
+    guard !agentMouseFlags.isEmpty else { return }
+    switch event.type {
+    case .keyDown, .keyUp, .flagsChanged: return
+    default: event.flags = agentMouseFlags
+    }
+}
+
+/// Run `body` with `flags` held on its mouse events.
+func withMouseFlags<T>(_ flags: CGEventFlags, _ body: () -> T) -> T {
+    let previous = agentMouseFlags
+    agentMouseFlags = flags
+    defer { agentMouseFlags = previous }
+    return body()
+}
+
+/// The `modifiers` argument of a mouse tool: flags plus the canonical names, or
+/// the error. Same names press_key accepts.
+func parseMouseModifiers(_ args: [String: Any]) -> Result<(flags: CGEventFlags, names: [String]), String> {
+    guard let raw = args["modifiers"], !(raw is NSNull) else { return .success(([], [])) }
+    guard let list = raw as? [Any] else { return .failure("error: modifiers must be a list such as [\"shift\"]") }
+    var flags: CGEventFlags = []
+    var names: [String] = []
+    for item in list {
+        guard let name = (item as? String)?.lowercased() else {
+            return .failure("error: modifiers must be a list of names: cmd, ctrl, alt, shift")
+        }
+        let (flag, canonical): (CGEventFlags, String)
+        switch name {
+        case "cmd", "command": (flag, canonical) = (.maskCommand, "cmd")
+        case "ctrl", "control": (flag, canonical) = (.maskControl, "ctrl")
+        case "alt", "option": (flag, canonical) = (.maskAlternate, "alt")
+        case "shift": (flag, canonical) = (.maskShift, "shift")
+        default: return .failure("error: unknown modifier '\(name)' — use cmd, ctrl, alt or shift")
+        }
+        if !flags.contains(flag) { names.append(canonical) }
+        flags.insert(flag)
+    }
+    return .success((flags, names))
+}
+
+/// Which mouse button a click uses.
+enum ClickButton: String {
+    case left, middle, right
+
+    var down: CGEventType {
+        switch self { case .left: .leftMouseDown; case .right: .rightMouseDown; case .middle: .otherMouseDown }
+    }
+    var up: CGEventType {
+        switch self { case .left: .leftMouseUp; case .right: .rightMouseUp; case .middle: .otherMouseUp }
+    }
+    var cg: CGMouseButton {
+        switch self { case .left: .left; case .right: .right; case .middle: .center }
+    }
+    /// The event's button-number field.
+    var number: Int64 {
+        switch self { case .left: 0; case .right: 1; case .middle: 2 }
+    }
 }
 
 /// Source for every synthetic event. A private state keeps the user's own held
@@ -581,6 +647,7 @@ extension SkyLight {
         screen: CGPoint, clickState: Int64, button: Int64, subtype: Int64, groupID: Int64
     ) {
         guard let post = postToPid, let setField = setIntField, let setWindowLocation else { return }
+        applyAgentMouseFlags(event)
         let ptr = Unmanaged.passUnretained(event).toOpaque()
         setWindowLocation(ptr, CGPoint(x: screen.x - windowOrigin.x, y: screen.y - windowOrigin.y))
         let w = Int64(wid)
@@ -872,7 +939,7 @@ var clickGroupCounter: Int64 = 0x4000
 
 /// Background click. Returns false if the SkyLight path is unavailable, so the
 /// caller can fall back to the cursor-moving global tap.
-func backgroundClick(_ target: WindowTarget, at point: CGPoint, clickCount: Int) -> Bool {
+func backgroundClick(_ target: WindowTarget, at point: CGPoint, clickCount: Int, button: ClickButton = .left) -> Bool {
     guard SkyLight.available else { return false }
     CursorOverlay.shared.press(at: point)
     guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
@@ -893,15 +960,15 @@ func backgroundClick(_ target: WindowTarget, at point: CGPoint, clickCount: Int)
     var delivered = false
     guard clickCount > 0 else { return false }
     for i in 1...clickCount {
-        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+        if let down = CGEvent(mouseEventSource: src, mouseType: button.down, mouseCursorPosition: point, mouseButton: button.cg) {
             SkyLight.postMouse(down, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
-                               screen: point, clickState: Int64(i), button: 0, subtype: 3, groupID: group)
+                               screen: point, clickState: Int64(i), button: button.number, subtype: 3, groupID: group)
             delivered = true
         }
         usleep(28_000)
-        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+        if let up = CGEvent(mouseEventSource: src, mouseType: button.up, mouseCursorPosition: point, mouseButton: button.cg) {
             SkyLight.postMouse(up, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
-                               screen: point, clickState: Int64(i), button: 0, subtype: 3, groupID: group)
+                               screen: point, clickState: Int64(i), button: button.number, subtype: 3, groupID: group)
             delivered = true
         }
         if i < clickCount { usleep(80_000) }
@@ -939,6 +1006,7 @@ func backgroundScroll(_ target: WindowTarget, at point: CGPoint, dx: Int32, dy: 
         // wheel against the event location, so it must be anchored at the
         // target. Missing this is why a delivered scroll appears to do nothing.
         wheel.location = point
+        applyAgentMouseFlags(wheel)
 
         let ptr = Unmanaged.passUnretained(wheel).toOpaque()
         setWindowLocation(ptr, local)
@@ -1034,12 +1102,12 @@ func backgroundDrag(_ target: WindowTarget, from start: CGPoint, to end: CGPoint
 
 /// Plain per-process click, for when SkyLight window routing is unavailable.
 /// The app hit-tests the event's screen location itself; the cursor stays put.
-func postClick(at point: CGPoint, clickCount: Int = 1, pid: pid_t) {
+func postClick(at point: CGPoint, clickCount: Int = 1, pid: pid_t, button: ClickButton = .left) {
     CursorOverlay.shared.press(at: point)
     let src = agentEventSource()
     for i in 1...clickCount {
-        let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
-        let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+        let down = CGEvent(mouseEventSource: src, mouseType: button.down, mouseCursorPosition: point, mouseButton: button.cg)
+        let up = CGEvent(mouseEventSource: src, mouseType: button.up, mouseCursorPosition: point, mouseButton: button.cg)
         down?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         up?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         post(down, to: pid)
@@ -1434,6 +1502,7 @@ var lastAppStateArgs: [String: Any]?
 /// Tools that act on an app and accept `return_state`.
 let statefulActions: Set<String> = [
     "click", "type_text", "press_key", "scroll", "right_click", "drag", "set_value", "hover", "select_text",
+    "perform_action", "invoke_menu",
 ]
 
 func toolGetAppState(_ args: [String: Any]) -> String {
@@ -1665,9 +1734,16 @@ func toolClick(_ args: [String: Any]) -> String {
     guard clickCount > 0, clickCount <= 3 else {
         return "error: click_count must be an integer between 1 and 3"
     }
+    guard let button = ClickButton(rawValue: ((args["button"] as? String) ?? "left").lowercased()) else {
+        return "error: button must be left, middle or right"
+    }
+    if button == .right { return toolRightClick(args) }
+    // A plain left click may use the element's own press action; a middle
+    // click or one with modifiers has to be a real click at its position.
+    let plainPress = button == .left && agentMouseFlags.isEmpty
 
     if let id = args["element_id"] as? String {
-        if let text = Registry.text(id) { return clickText(id, text, clickCount: clickCount) }
+        if let text = Registry.text(id) { return clickText(id, text, clickCount: clickCount, button: button) }
         let el: AXUIElement
         switch Registry.fresh(id) {
         case .failure(let message):
@@ -1694,7 +1770,7 @@ func toolClick(_ args: [String: Any]) -> String {
                 at: CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
             )
         }
-        if axActions(el).contains(kAXPressAction as String), clickCount == 1, !isInWebContent(el) {
+        if plainPress, axActions(el).contains(kAXPressAction as String), clickCount == 1, !isInWebContent(el) {
             if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
                 let label = axString(el, kAXTitleAttribute as String) ?? axString(el, kAXDescriptionAttribute as String) ?? id
                 return "pressed \(id) \"\(label)\" via AXPress"
@@ -1714,15 +1790,16 @@ func toolClick(_ args: [String: Any]) -> String {
         case .failure(let message): return message
         case .success(let point): center = point
         }
-        let toggleBefore = toggleValue(el)
-        if let target = windowTarget(for: el), backgroundClick(target, at: center, clickCount: clickCount) {
+        // Only a plain click is expected to flip a checkbox.
+        let toggleBefore = plainPress ? toggleValue(el) : nil
+        if let target = windowTarget(for: el), backgroundClick(target, at: center, clickCount: clickCount, button: button) {
             return checkedToggle(el, id: id, before: toggleBefore, at: center)
                 ?? "clicked \(id) at (\(Int(center.x)), \(Int(center.y))) in background"
         }
         guard let pid = pidOf(el) else {
             return refuseGlobalInput("click \(id)", "Its app could not be identified; call get_app_state again.")
         }
-        postClick(at: center, clickCount: clickCount, pid: pid)
+        postClick(at: center, clickCount: clickCount, pid: pid, button: button)
         return checkedToggle(el, id: id, before: toggleBefore, at: center)
             ?? "clicked \(id) at (\(Int(center.x)), \(Int(center.y))) by posting to its app"
     }
@@ -1734,7 +1811,7 @@ func toolClick(_ args: [String: Any]) -> String {
         }
         let point = CGPoint(x: x, y: y)
         if RemoteControl.isEnabled {
-            RemoteControl.click(at: point, clickCount: clickCount)
+            RemoteControl.click(at: point, button: button.cg, clickCount: clickCount)
             return "clicked at (\(Int(x)), \(Int(y)))"
         }
         AgentCursor.shared.press(at: point)
@@ -1758,7 +1835,7 @@ func toolClick(_ args: [String: Any]) -> String {
                 target = under ?? pid.flatMap { windowTarget(forPid: $0, containing: point) }
             }
         }
-        if let target, backgroundClick(target, at: point, clickCount: clickCount) {
+        if let target, backgroundClick(target, at: point, clickCount: clickCount, button: button) {
             return "clicked at (\(Int(x)), \(Int(y))) in background"
         }
         guard let pid = target?.pid else {
@@ -1766,14 +1843,14 @@ func toolClick(_ args: [String: Any]) -> String {
                 "click (\(Int(x)), \(Int(y)))",
                 "No app window was found at that point. Pass `app`, or click an element_id from get_app_state.")
         }
-        postClick(at: point, clickCount: clickCount, pid: pid)
+        postClick(at: point, clickCount: clickCount, pid: pid, button: button)
         return "clicked at (\(Int(x)), \(Int(y))) by posting to pid \(pid)"
     }
     return "error: provide either element_id, or both x and y"
 }
 
 /// Click text read by OCR, in its window as it is now.
-func clickText(_ id: String, _ text: OCRText, clickCount: Int) -> String {
+func clickText(_ id: String, _ text: OCRText, clickCount: Int, button: ClickButton = .left) -> String {
     if let refusal = WindowParking.shared.reach(pid: text.pid, window: nil) {
         return "error: cannot click \(id): \(refusal)"
     }
@@ -1783,10 +1860,10 @@ func clickText(_ id: String, _ text: OCRText, clickCount: Int) -> String {
     let center = CGPoint(x: frame.midX, y: frame.midY)
     AgentCursor.shared.press(at: center)
     let where_ = "\(id) \"\(truncate(text.text, 60))\" at (\(Int(center.x)), \(Int(center.y)))"
-    if backgroundClick(target, at: center, clickCount: clickCount) {
+    if backgroundClick(target, at: center, clickCount: clickCount, button: button) {
         return "clicked \(where_) in background"
     }
-    postClick(at: center, clickCount: clickCount, pid: text.pid)
+    postClick(at: center, clickCount: clickCount, pid: text.pid, button: button)
     return "clicked \(where_) by posting to its app"
 }
 
@@ -1882,10 +1959,21 @@ func toolTypeText(_ args: [String: Any]) -> String {
 func toolPressKey(_ args: [String: Any]) -> String {
     guard let key = args["key"] as? String else { return "error: missing required argument 'key'" }
     let mods = (args["modifiers"] as? [String]) ?? []
+    var times = 1
+    if let raw = args["repeat"], !(raw is NSNull) {
+        guard let value = raw as? Int, (1...100).contains(value) else {
+            return "error: repeat must be an integer from 1 to 100"
+        }
+        times = value
+    }
+    let repeated = times > 1 ? " ×\(times)" : ""
     if ["escape", "esc"].contains(key.lowercased()) { UserStop.shared.noteAgentEscape() }
     if RemoteControl.isEnabled {
-        if let err = RemoteControl.pressKey(key, modifiers: mods) { return "error: \(err)" }
-        return "pressed \(mods.isEmpty ? key : mods.joined(separator: "+") + "+" + key)"
+        for index in 0..<times {
+            if index > 0 { usleep(15_000) }
+            if let err = RemoteControl.pressKey(key, modifiers: mods) { return "error: \(err)" }
+        }
+        return "pressed \(mods.isEmpty ? key : mods.joined(separator: "+") + "+" + key)\(repeated)"
     }
     let pid: pid_t
     switch resolveTargetPid(args) {
@@ -1908,15 +1996,25 @@ func toolPressKey(_ args: [String: Any]) -> String {
     if NSRunningApplication(processIdentifier: pid)?.isActive == false,
        let path = MenuShortcut.press(pid: pid, key: key, modifiers: mods)
     {
-        return "pressed \(chord) through the app's menu (\(path))"
+        for _ in 1..<times {
+            usleep(15_000)
+            _ = MenuShortcut.press(pid: pid, key: key, modifiers: mods)
+        }
+        return "pressed \(chord)\(repeated) through the app's menu (\(path))"
     }
     if let refusal = WindowParking.shared.reach(pid: pid, window: nil) {
         return "error: cannot press \(key): \(refusal)"
     }
     var err: String?
-    withKeyboardFocus(pid: pid, window: nil, keys: 1) { err = pressKey(key, modifiers: mods, pid: pid) }
+    withKeyboardFocus(pid: pid, window: nil, keys: times) {
+        for index in 0..<times {
+            if index > 0 { usleep(15_000) }
+            err = pressKey(key, modifiers: mods, pid: pid)
+            if err != nil { break }
+        }
+    }
     if let err { return "error: \(err)" }
-    return "pressed \(chord)"
+    return "pressed \(chord)\(repeated)"
 }
 
 /// Scroll through accessibility when events cannot be routed: step the scroll
@@ -2135,6 +2233,18 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     }
     let wait = (args["wait_seconds"] as? Double) ?? 10
     guard wait.isFinite, wait >= 0, wait <= 30 else { return "error: wait_seconds must be between 0 and 30" }
+    let items: [URL]
+    switch launchItems(args["open"]) {
+    case .failure(let message): return message
+    case .success(let urls): items = urls
+    }
+    var arguments: [String] = []
+    if let raw = args["args"], !(raw is NSNull) {
+        guard let list = raw as? [Any], list.count <= 50, list.allSatisfy({ $0 is String }) else {
+            return "error: args must be a list of at most 50 strings"
+        }
+        arguments = list.compactMap { $0 as? String }
+    }
     let app: InstalledApp
     if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) {
         app = InstalledApp(url: url, name: url.deletingPathExtension().lastPathComponent, bundleId: query)
@@ -2149,7 +2259,22 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
         (!app.bundleId.isEmpty && $0.bundleIdentifier == app.bundleId) || $0.bundleURL?.standardizedFileURL == target
     }) {
         let pid = running.processIdentifier
-        return "\(running.localizedName ?? app.name) is already running (pid \(pid)) — nothing was started. "
+        let name = running.localizedName ?? app.name
+        if !items.isEmpty {
+            if let refusal = PolicyStore.checkApp(running) { return refusal }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            configuration.addsToRecentItems = false
+            configuration.promptsUserIfNeeded = false
+            switch openItems(items, with: app.url, configuration) {
+            case .failure(let message): return "error: could not open \(itemsPhrase(items)) in \(name): \(message)"
+            case .success:
+                return "opened \(itemsPhrase(items)) in \(name), which was already running (pid \(pid)). "
+                    + "Read it with get_app_state app=\"\(pid)\""
+            }
+        }
+        let ignored = arguments.isEmpty ? "" : " (args only apply to a newly started app)"
+        return "\(name) is already running (pid \(pid)) — nothing was started\(ignored). "
             + "Read it with get_app_state app=\"\(pid)\", or bring it forward with activate_app"
     }
     if let refusal = PolicyStore.checkApp(name: app.name, id: app.bundleId.isEmpty ? app.name : app.bundleId) {
@@ -2160,18 +2285,28 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     configuration.activates = false
     configuration.addsToRecentItems = false
     configuration.promptsUserIfNeeded = false
-    let answered = DispatchSemaphore(value: 0)
-    let answer = LaunchAnswer()
-    NSWorkspace.shared.openApplication(at: app.url, configuration: configuration) { running, error in
-        answer.app = running
-        answer.error = error
-        answered.signal()
+    configuration.arguments = arguments
+    let opened: NSRunningApplication
+    if items.isEmpty {
+        let answered = DispatchSemaphore(value: 0)
+        let answer = LaunchAnswer()
+        NSWorkspace.shared.openApplication(at: app.url, configuration: configuration) { running, error in
+            answer.app = running
+            answer.error = error
+            answered.signal()
+        }
+        if answered.wait(timeout: .now() + 30) == .timedOut {
+            return "error: macOS did not answer the request to open \(app.name) within 30 s"
+        }
+        if let error = answer.error { return "error: could not open \(app.name): \(error.localizedDescription)" }
+        guard let running = answer.app else { return "error: macOS opened nothing for \(app.name)" }
+        opened = running
+    } else {
+        switch openItems(items, with: app.url, configuration) {
+        case .failure(let message): return "error: could not open \(itemsPhrase(items)) in \(app.name): \(message)"
+        case .success(let running): opened = running
+        }
     }
-    if answered.wait(timeout: .now() + 30) == .timedOut {
-        return "error: macOS did not answer the request to open \(app.name) within 30 s"
-    }
-    if let error = answer.error { return "error: could not open \(app.name): \(error.localizedDescription)" }
-    guard let opened = answer.app else { return "error: macOS opened nothing for \(app.name)" }
     let pid = opened.processIdentifier
     let deadline = Date().addingTimeInterval(wait)
     var windows = onScreenWindowCount(pid: pid)
@@ -2180,12 +2315,57 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
         windows = onScreenWindowCount(pid: pid)
     }
     let name = opened.localizedName ?? app.name
+    let opening = items.isEmpty ? "" : " to open \(itemsPhrase(items))"
     if windows > 0 {
-        return "launched \(app.name) — it is running as \(name) (pid \(pid)) with \(windows) window\(windows == 1 ? "" : "s"). "
+        return "launched \(app.name)\(opening) — it is running as \(name) (pid \(pid)) with \(windows) window\(windows == 1 ? "" : "s"). "
             + "Read it with get_app_state app=\"\(pid)\""
     }
     return "launched \(app.name) — it is running as \(name) (pid \(pid)), but showed no window within \(Int(wait)) s: "
         + "it may still be loading, or run without one. Call wait, then list_apps"
+}
+
+/// launch_app's `open`: existing files (a leading ~ is expanded) or URLs with a scheme.
+func launchItems(_ raw: Any?) -> Result<[URL], String> {
+    guard let raw, !(raw is NSNull) else { return .success([]) }
+    guard let list = raw as? [Any], list.count <= 20 else {
+        return .failure("error: open must be a list of at most 20 file paths or URLs")
+    }
+    var urls: [URL] = []
+    for item in list {
+        guard let text = (item as? String)?.trimmingCharacters(in: .whitespaces), !text.isEmpty else {
+            return .failure("error: open must be a list of file paths or URLs")
+        }
+        if let scheme = text.range(of: "^[A-Za-z][A-Za-z0-9+.-]*:", options: .regularExpression),
+           text[scheme].count > 2, let url = URL(string: text) {
+            urls.append(url)
+            continue
+        }
+        let path = (text as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else { return .failure("error: \(text) is not an absolute path or a URL") }
+        guard FileManager.default.fileExists(atPath: path) else { return .failure("error: no file at \(path)") }
+        urls.append(URL(fileURLWithPath: path))
+    }
+    return .success(urls)
+}
+
+func itemsPhrase(_ items: [URL]) -> String {
+    if items.count == 1 { return items[0].isFileURL ? items[0].lastPathComponent : items[0].absoluteString }
+    return "\(items.count) items"
+}
+
+/// Open `items` in the app at `appURL`, starting it if needed, without activating it.
+func openItems(_ items: [URL], with appURL: URL, _ configuration: NSWorkspace.OpenConfiguration) -> Result<NSRunningApplication, String> {
+    let answered = DispatchSemaphore(value: 0)
+    let answer = LaunchAnswer()
+    NSWorkspace.shared.open(items, withApplicationAt: appURL, configuration: configuration) { running, error in
+        answer.app = running
+        answer.error = error
+        answered.signal()
+    }
+    if answered.wait(timeout: .now() + 30) == .timedOut { return .failure("macOS did not answer within 30 s") }
+    if let error = answer.error { return .failure(error.localizedDescription) }
+    guard let running = answer.app else { return .failure("macOS opened nothing") }
+    return .success(running)
 }
 
 // MARK: - Screen capture
@@ -3510,7 +3690,8 @@ func browserCallTimeout(_ command: String, _ args: [String: Any], sitesAsk: Bool
     }
     // The extension's site approval prompt waits up to two minutes.
     if sitesAsk { timeout = max(timeout, 120 + promptGrace) }
-    if args["return_state"] as? Bool == true || args["wait_for_selector"] != nil { timeout += 15 }
+    if args["return_state"] as? Bool == true || args["wait_for_selector"] != nil
+        || args["wait_for_text"] != nil || args["wait_for_text_gone"] != nil { timeout += 15 }
     return timeout
 }
 
@@ -3519,6 +3700,8 @@ func withReturnState(_ params: [String: Any], _ args: [String: Any]) -> [String:
     var params = params
     if args["return_state"] as? Bool == true { params["returnState"] = true }
     if let selector = args["wait_for_selector"] { params["waitForSelector"] = selector }
+    if let text = args["wait_for_text"] { params["waitForText"] = text }
+    if let text = args["wait_for_text_gone"] { params["waitForTextGone"] = text }
     if let timeout = args["wait_timeout_ms"] { params["waitTimeoutMs"] = timeout }
     return params
 }
@@ -3545,6 +3728,7 @@ func describeReadiness(_ payload: [String: Any]) -> String {
     let elapsed = readiness["elapsedMs"] as? Int ?? 0
     var line = "readiness: \(status) (\(condition), \(elapsed) ms)"
     if let selector = readiness["selector"] as? String { line += " selector=\(selector)" }
+    if let text = readiness["text"] as? String { line += " text=\"\(text)\"" }
     if let frame = readiness["frame"] as? String { line += " in frame \"\(frame)\"" }
     if let error = readiness["error"] as? String { line += " — \(error)" }
     if let frames = readiness["frames"] as? Int, frames > 0 { line += " — not searched: \(framesPhrase(frames))" }
@@ -3755,9 +3939,19 @@ func describeBrowserScreenshot(_ tabId: Int, _ payload: [String: Any]) -> String
     if let width = number("width"), let height = number("height"),
        let cssWidth = number("cssWidth"), let cssHeight = number("cssHeight"), cssWidth > 0 {
         let ratio = String(format: "%.3f", width / cssWidth)
-        line += ": page \(Int(cssWidth.rounded()))×\(Int(cssHeight.rounded())) CSS px; image \(Int(width.rounded()))×\(Int(height.rounded())) px "
-            + "(\(ratio) px per CSS px). To click something seen at image pixel (px, py): browser_click x = px / \(ratio), "
-            + "y = py / \(ratio). Prefer an index from browser_snapshot when the target is listed there."
+        if let clip = payload["clip"] as? [String: Any],
+           let clipX = (clip["x"] as? NSNumber)?.doubleValue, let clipY = (clip["y"] as? NSNumber)?.doubleValue {
+            // A full-page or element capture: its top-left is not the viewport's.
+            let cx = formatCSS(clipX), cy = formatCSS(clipY)
+            line += ": region \(Int(cssWidth.rounded()))×\(Int(cssHeight.rounded())) CSS px whose top-left is at (\(cx), \(cy)) in the viewport; "
+                + "image \(Int(width.rounded()))×\(Int(height.rounded())) px (\(ratio) px per CSS px). To click something seen at image pixel (px, py): "
+                + "browser_click x = \(cx) + px / \(ratio), y = \(cy) + py / \(ratio) (viewport CSS px; a point outside the viewport needs browser_scroll first). "
+                + "Prefer an index from browser_snapshot when the target is listed there."
+        } else {
+            line += ": page \(Int(cssWidth.rounded()))×\(Int(cssHeight.rounded())) CSS px; image \(Int(width.rounded()))×\(Int(height.rounded())) px "
+                + "(\(ratio) px per CSS px). To click something seen at image pixel (px, py): browser_click x = px / \(ratio), "
+                + "y = py / \(ratio). Prefer an index from browser_snapshot when the target is listed there."
+        }
     } else {
         line += " (the Chrome extension is older than this server, so the image's scale is not reported — update it and reload it at chrome://extensions)."
     }
@@ -3780,6 +3974,8 @@ func browserScreenshotResult(_ args: [String: Any]) -> [String: Any] {
     if let value = args["format"] { params["format"] = value }
     if let value = args["quality"] { params["quality"] = value }
     if let value = args["max_width"] { params["maxWidth"] = value }
+    if let value = args["full_page"] { params["fullPage"] = value }
+    if let value = args["index"] { params["index"] = value }
     switch browserSessionCall("screenshot", params, args: args) {
     case .failure(let message):
         return textResult("error: \(message)", isError: true)
@@ -3929,7 +4125,7 @@ func toolBrowserSnapshot(_ args: [String: Any]) -> String {
     var params: [String: Any] = ["tabId": tabId]
     // Preserve invalid values too: the extension validates the same contract on
     // every platform instead of silently replacing a malformed request.
-    for key in ["offset", "limit"] {
+    for key in ["offset", "limit", "query"] {
         if let value = args[key] { params[key] = value }
     }
     return bridgeText(browserSessionCall("snapshot", withReturnState(params, args), args: args)) { payload in
@@ -4097,6 +4293,7 @@ func toolBrowserClick(_ args: [String: Any]) -> String {
     } else {
         return "error: provide either index (from browser_snapshot), or both x and y"
     }
+    passThrough(&params, args, [("button", "button"), ("click_count", "clickCount")])
     // The Chrome extension paints the same agent pointer into the page. Keep
     // that as the source of truth for tab clicks — background tabs are not
     // composited, so a desktop overlay at guessed screen coords would lie.
@@ -4362,10 +4559,94 @@ func toolBrowserCloseAllTabs(_ args: [String: Any]) -> String {
 
 func toolBrowserNavigate(_ args: [String: Any]) -> String {
     guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
-    guard let url = args["url"] as? String else { return "error: missing required argument 'url'" }
-    return bridgeText(browserSessionCall("navigate", withReturnState(["tabId": tabId, "url": url], args), args: args)) { payload in
-        withPageAfter("navigated tab \(tabId) to \(url)\(noteSuffix(payload))", payload)
+    let action = ((args["action"] as? String) ?? "url").lowercased()
+    guard ["url", "back", "forward", "reload"].contains(action) else {
+        return "error: action must be url, back, forward or reload"
     }
+    let url = args["url"] as? String
+    var params: [String: Any] = ["tabId": tabId, "action": action]
+    if action == "url" {
+        guard let url else { return "error: missing required argument 'url'" }
+        params["url"] = url
+    } else if url != nil {
+        return "error: url is only for action url — leave it out to go \(action)"
+    }
+    return bridgeText(browserSessionCall("navigate", withReturnState(params, args), args: args)) { payload in
+        let line = (payload["text"] as? String)
+            ?? (action == "url" ? "navigated tab \(tabId) to \(url ?? "")" : "\(action) in tab \(tabId)")
+        return withPageAfter(line + noteSuffix(payload), payload)
+    }
+}
+
+/// Integers print without a fraction, so formulas stay short.
+func formatCSS(_ value: Double) -> String {
+    value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+}
+
+/// A browser call whose reply carries a ready-made `text` line (scroll, drag,
+/// console, network, evaluate), plus the page after it for return_state.
+func browserTextCall(_ command: String, _ params: [String: Any], _ args: [String: Any], fallback: String) -> String {
+    bridgeText(browserSessionCall(command, withReturnState(params, args), args: args)) { payload in
+        withPageAfter(((payload["text"] as? String) ?? fallback) + noteSuffix(payload), payload)
+    }
+}
+
+/// Copy the listed tool arguments into extension params, renamed to camelCase,
+/// as given: the extension validates them the same on every platform.
+func passThrough(_ params: inout [String: Any], _ args: [String: Any], _ keys: [(String, String)]) {
+    for (tool, command) in keys {
+        if let value = args[tool], !(value is NSNull) { params[command] = value }
+    }
+}
+
+func toolBrowserScroll(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    if (args["x"] == nil) != (args["y"] == nil) { return "error: give x and y together" }
+    var params: [String: Any] = ["tabId": tabId]
+    passThrough(&params, args, [("index", "index"), ("x", "x"), ("y", "y"), ("direction", "direction"),
+                                ("amount", "amount"), ("to", "to")])
+    return browserTextCall("scroll", params, args, fallback: "scrolled tab \(tabId)")
+}
+
+func toolBrowserDrag(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    if args["from_index"] == nil && (args["from_x"] == nil || args["from_y"] == nil) {
+        return "error: give from_index, or both from_x and from_y"
+    }
+    if args["to_index"] == nil && (args["to_x"] == nil || args["to_y"] == nil) {
+        return "error: give to_index, or both to_x and to_y"
+    }
+    var params: [String: Any] = ["tabId": tabId]
+    passThrough(&params, args, [("from_index", "fromIndex"), ("from_x", "fromX"), ("from_y", "fromY"),
+                                ("to_index", "toIndex"), ("to_x", "toX"), ("to_y", "toY"), ("steps", "steps")])
+    return browserTextCall("drag", params, args, fallback: "dragged in tab \(tabId)")
+}
+
+func toolBrowserConsole(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    var params: [String: Any] = ["tabId": tabId]
+    passThrough(&params, args, [("levels", "levels"), ("pattern", "pattern"), ("limit", "limit")])
+    return browserTextCall("console", params, args, fallback: "(no console messages)")
+}
+
+func toolBrowserNetwork(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    var params: [String: Any] = ["tabId": tabId]
+    passThrough(&params, args, [("filter", "filter"), ("failed_only", "failedOnly"), ("types", "types"),
+                                ("limit", "limit"), ("request_id", "requestId"), ("include_body", "includeBody"),
+                                ("max_chars", "maxChars")])
+    return browserTextCall("network", params, args, fallback: "(no requests recorded)")
+}
+
+func toolBrowserEvaluate(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    guard let expression = args["expression"] as? String, !expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return "error: missing required argument 'expression'"
+    }
+    if let refusal = PolicyStore.checkEvaluate() { return refusal }
+    var params: [String: Any] = ["tabId": tabId, "expression": expression, "evaluateAllowed": true]
+    passThrough(&params, args, [("index", "index"), ("timeout_ms", "timeoutMs"), ("max_chars", "maxChars")])
+    return browserTextCall("evaluate", params, args, fallback: "(no value)")
 }
 
 /// Whole-browser tab list for the no-extension path. The accessibility
@@ -6825,6 +7106,35 @@ func dispatch(_ name: String, _ args: [String: Any]) -> String {
     return out + "\n\nstate after the action (earlier ids are no longer valid):\n" + state
 }
 
+/// click, right_click, drag and scroll with `modifiers` (and click's
+/// `button`): the flags ride on the action's mouse events, and the result
+/// says what was held.
+func withModifiers(_ name: String, _ args: [String: Any]) -> String {
+    let parsed: (flags: CGEventFlags, names: [String])
+    switch parseMouseModifiers(args) {
+    case .failure(let message): return message
+    case .success(let value): parsed = value
+    }
+    let out = withMouseFlags(parsed.flags) { () -> String in
+        switch name {
+        case "click": return toolClick(args)
+        case "right_click": return toolRightClick(args)
+        case "drag": return toolDrag(args)
+        default: return toolScroll(args)
+        }
+    }
+    guard !out.hasPrefix("error:") else { return out }
+    var held: [String] = []
+    if !parsed.names.isEmpty { held.append(parsed.names.joined(separator: "+")) }
+    if name == "click", let button = (args["button"] as? String)?.lowercased(), button == "middle" { held.append("middle") }
+    guard !held.isEmpty else { return out }
+    // Mark the first line only, so a return_state listing stays as it is.
+    if let newline = out.firstIndex(of: "\n") {
+        return out[..<newline] + " (" + held.joined(separator: ", ") + ")" + out[newline...]
+    }
+    return out + " (" + held.joined(separator: ", ") + ")"
+}
+
 /// The checks every browser_* call gets before it reaches Chrome: browser
 /// control on, a well-formed session_id, and an extension for a scoped call.
 /// The refusal, or nil to go ahead.
@@ -6854,22 +7164,31 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
         return refusal
     }
     switch name {
+    case "click", "right_click", "drag", "scroll":
+        return withModifiers(name, args)
     case "list_apps": return toolListApps()
     case "get_app_state": return toolGetAppState(args)
-    case "click": return toolClick(args)
     case "type_text": return toolTypeText(args)
     case "press_key": return toolPressKey(args)
-    case "scroll": return toolScroll(args)
     case "activate_app": return toolActivateApp(args)
     case "launch_app": return toolLaunchApp(args)
     case "list_displays": return toolListDisplays(args)
-    case "right_click": return toolRightClick(args)
-    case "drag": return toolDrag(args)
     case "set_value": return toolSetValue(args)
     case "select_text": return toolSelectText(args)
     case "hover": return toolHover(args)
     case "wait": return toolWait(args)
     case "point_at": return toolPointAt(args)
+    case "wait_for": return toolWaitFor(args)
+    case "perform_action": return toolPerformAction(args)
+    case "invoke_menu": return toolInvokeMenu(args)
+    case "list_windows": return toolListWindows(args)
+    case "set_window": return toolSetWindow(args)
+    case "quit_app": return toolQuitApp(args)
+    case "browser_scroll": return toolBrowserScroll(args)
+    case "browser_drag": return toolBrowserDrag(args)
+    case "browser_console": return toolBrowserConsole(args)
+    case "browser_network": return toolBrowserNetwork(args)
+    case "browser_evaluate": return toolBrowserEvaluate(args)
     case "clipboard_read": return toolClipboardRead(args)
     case "clipboard_write": return toolClipboardWrite(args)
     case "browser_open_tab": return toolBrowserOpenTab(args)

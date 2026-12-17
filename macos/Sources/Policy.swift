@@ -34,6 +34,8 @@ struct Policy {
     var sites: [(pattern: String, rule: PolicyRule)] = []
     /// Taking the foreground; nil means allow.
     var foreground: PolicyRule?
+    /// browser_evaluate: off unless the file says "evaluate": "allow".
+    var evaluate: PolicyRule?
     /// Why the file could not be used, when it exists but is not valid.
     var error: String?
 
@@ -42,7 +44,7 @@ struct Policy {
             return .failure("not valid JSON")
         }
         guard let object = root as? [String: Any] else {
-            return .failure("the top level must be an object with \"apps\", \"sites\" and/or \"foreground\"")
+            return .failure("the top level must be an object with \"apps\", \"sites\", \"foreground\" and/or \"evaluate\"")
         }
         var policy = Policy()
         if let value = object["foreground"], !(value is NSNull) {
@@ -50,6 +52,14 @@ struct Policy {
                   let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased())
             else { return .failure("\"foreground\" must be \"allow\", \"ask\" or \"block\"") }
             policy.foreground = rule
+        }
+        if let value = object["evaluate"], !(value is NSNull) {
+            // No ask: a prompt cannot show the user what the code will do.
+            guard let text = value as? String,
+                  let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased()),
+                  rule != .ask
+            else { return .failure("\"evaluate\" must be \"allow\" or \"block\"") }
+            policy.evaluate = rule
         }
         for key in ["apps", "sites"] {
             guard let value = object[key], !(value is NSNull) else { continue }
@@ -83,6 +93,9 @@ struct Policy {
     /// Whether the agent may take the foreground. A broken file blocks it,
     /// like everything else the file could have covered.
     var foregroundRule: PolicyRule { error != nil ? .block : (foreground ?? .allow) }
+
+    /// Whether browser_evaluate may run. Off by default, and off when the file is broken.
+    var evaluateAllowed: Bool { error == nil && evaluate == .allow }
 
     var hasAppRules: Bool { !apps.isEmpty || error != nil }
     var hasSiteRules: Bool { !sites.isEmpty }
@@ -130,6 +143,30 @@ enum PolicyStore {
         cachedStamp = stamp
         cached = policy
         return policy
+    }
+
+    /// nil when browser_evaluate may run; otherwise the refusal.
+    static func checkEvaluate() -> String? {
+        let policy = current()
+        if let error = policy.error { return "error: \(error) — fix it before using the browser" }
+        if policy.evaluateAllowed { return nil }
+        return "error: browser_evaluate is off. The user can turn it on by setting \"evaluate\": \"allow\" in policy.json (\(path ?? "policy.json")); site rules still apply."
+    }
+
+    /// Whether the app may be read without asking: allowed outright, or already
+    /// approved this session. For listings, which must not put up prompts.
+    static func quietlyAllowed(name: String, id: String) -> Bool {
+        let policy = current()
+        guard policy.hasAppRules else { return true }
+        if policy.error != nil { return false }
+        switch policy.appRule(name: name, id: id) {
+        case .allow: return true
+        case .block: return false
+        case .ask:
+            lock.lock()
+            defer { lock.unlock() }
+            return approved.contains(id.lowercased())
+        }
     }
 
     /// nil when the app may be used; otherwise the error line for the model.
