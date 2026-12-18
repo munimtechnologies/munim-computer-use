@@ -53,7 +53,7 @@
 
 **Computer Use** is an open-source [MCP](https://modelcontextprotocol.io) server — a computer-use agent (CUA) backend — that lets any coding agent use your computer the way a person does. It reads the screen through accessibility trees, clicks and types **in the background** so your mouse stays yours, shows an agent pointer where it is working, zooms in on small text, and drives tabs in your signed-in Chrome — on **macOS, Windows and Linux**.
 
-It is built to be fast. A click by element id takes about 9 ms on macOS (16 ms on Windows) in `fastest` mode, a live screenshot about 1 ms on macOS, and a window read 0.05–0.17 s on macOS and Windows (0.3–0.4 s on Linux), the fastest of every server we measured on each system ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, and stop the moment you press Escape twice. It also chooses menu items by path, runs an element's own accessibility actions, waits for an element instead of sleeping, manages windows, quits apps, clicks with any button and modifier, and in Chrome scrolls, drags, goes back and forward, and reads the console and network.
+It is built to be fast. With 0.20.0, a click by element id takes about 14 ms on macOS (11 ms on Windows) in `fastest` mode, and a window read 0.05–0.16 s on macOS, about 0.1 s on Windows and 0.20–0.27 s on Linux, the fastest of every server we measured on each system, though on Linux by only 0.03–0.08 s from 1,000 files up. A live screenshot takes about 1 ms on macOS ([Speed](#speed), [Benchmarks](#benchmarks)). It can watch the screen live, point out where to click with a caption, and stop the moment you press Escape twice. It also chooses menu items by path, runs an element's own accessibility actions, waits for an element instead of sleeping, manages windows, quits apps, clicks with any button and modifier, and in Chrome scrolls, drags, goes back and forward, and reads the console and network.
 
 **Works with Claude Code, Codex, Cursor and [MT Code](https://munimtech.com/mtcode)**, or any other MCP client, with any model — no vision model is required for interaction.
 
@@ -171,72 +171,72 @@ The chart counts the table above (`n/a` cells are left out), so it shares the ta
 
 ## Benchmarks
 
-Reading a window is the step an agent repeats most, so every server we could run reads the same file manager window on each system as the folder grows from 100 to 20,000 files: File Explorer on Windows, Finder on macOS and Thunar on Linux. munim-computer-use 0.19.0 ran against each competitor's latest release on 17 December 2026: Cua Driver 0.76.7, Windows-MCP 0.9.1, computer-use-mcp 8.0.1 (zavora), open-computer-use 1.1.7 and MacOS-MCP 0.4.7. munim-computer-use is the fastest at every folder size on all three systems, and its read is the smallest of every server on all three. On Linux the lead is narrow from 1,000 files up: Cua Driver reads within 0.1 s of it and open-computer-use within 0.16 s, though neither lists the files there.
+Reading a window is the step an agent repeats most, so every server we could run reads the same file manager window on each system as the folder grows from 100 to 20,000 files: File Explorer on Windows, Finder on macOS and Thunar on Linux. munim-computer-use 0.20.0 ran against each competitor's latest release on 17 December 2026: Cua Driver 0.76.7, Windows-MCP 0.9.1, computer-use-mcp 8.0.1 (zavora), open-computer-use 1.1.7 and MacOS-MCP 0.4.7. munim-computer-use is the fastest at every folder size on all three systems, and its read is the smallest of every server on all three. On Linux the lead is narrow from 1,000 files up: Cua Driver and open-computer-use read within 0.03–0.08 s of it (0.27 s against 0.30 s at 5,000 files), though neither lists the files there.
 
 ### Windows 11 · File Explorer
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./.github/resources/chart-scale-dark.svg">
-  <img alt="Five servers reading File Explorer with 100 to 20,000 files on Windows 11. Time per read: munim-computer-use 0.19.0 0.15 to 0.17 s, Cua Driver 0.76.7 0.24 to 0.28 s, zavora 8.0.1 0.70 to 0.91 s, Windows-MCP 0.9.1 1.0 to 1.2 s, open-computer-use 1.1.7 2.8 to 3.2 s. Tokens per read: munim about 2.9K, Windows-MCP about 5.4K, Cua Driver about 5.9K, open-computer-use about 8.8K, zavora about 12.6K." src="./.github/resources/chart-scale-light.svg" width="820">
+  <img alt="Five servers reading File Explorer with 100 to 20,000 files on Windows 11. Time per read: munim-computer-use 0.20.0 0.09 to 0.10 s, Cua Driver 0.76.7 0.16 s, zavora 8.0.1 0.48 to 0.50 s, Windows-MCP 0.9.1 0.61 to 0.66 s, open-computer-use 1.1.7 1.7 to 1.9 s. Tokens per read: munim about 2.9K, Windows-MCP about 5.4K, Cua Driver about 5.9K, open-computer-use about 8.8K, zavora about 12.6K." src="./.github/resources/chart-scale-light.svg" width="820">
 </picture>
 
 | Server | Read tool | 100 files | 1,000 | 5,000 | 20,000 | Tokens per read (≈) | Files listed |
 | ------ | --------- | --------- | ----- | ----- | ------ | ------------------- | ------------ |
-| **munim-computer-use 0.19.0** | `get_app_state` | **0.17 s** | **0.15 s** | **0.16 s** | **0.15 s** | **2.9K** | 30 |
-| munim-computer-use 0.16.5 | `get_app_state` | 0.18 s | 0.15 s | 0.16 s | 0.15 s | 2.9K | 30 |
-| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 0.28 s | 0.24 s | 0.28 s | 0.24 s | 5.9K | 31 |
-| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 0.91 s | 0.81 s | 0.84 s | 0.70 s | 12.6K | 31 |
-| Windows-MCP 0.9.1 | `Snapshot` | 1.16 s | 1.09 s | 1.11 s | 1.00 s | 5.3–5.4K | 31 |
-| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 3.16 s | 2.87 s | 2.95 s | 2.77 s | 8.8K | 31 |
+| **munim-computer-use 0.20.0** | `get_app_state` | **0.09 s** | **0.10 s** | **0.10 s** | **0.10 s** | **2.9K** | 30 |
+| munim-computer-use 0.16.5 | `get_app_state` | 0.09 s | 0.10 s | 0.10 s | 0.10 s | 2.9K | 30 |
+| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 0.16 s | 0.16 s | 0.16 s | 0.16 s | 5.9K | 31 |
+| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 0.50 s | 0.50 s | 0.49 s | 0.48 s | 12.6K | 31 |
+| Windows-MCP 0.9.1 | `Snapshot` | 0.61 s | 0.66 s | 0.65 s | 0.66 s | 5.4K | 31 |
+| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 1.89 s | 1.75 s | 1.74 s | 1.74 s | 8.8K | 31 |
 
-A Windows 11 laptop (Ryzen 9 5900HX, build 26200). It was busy during this run (another job held half its 16 threads, and the CPU load logged with each pass ran from 25 to 91%), so munim-computer-use and Cua Driver read more slowly than on 3 December (0.13 s and 0.20–0.23 s then). 0.16.5, read in the same passes, is within 7 ms of 0.19.0 at every size: the Windows read did not change. Windows-MCP's `Snapshot` reads the window in focus, so this time the folder window was put back in front before every pass; it then lists the files, which our 3 December run, with another window in focus, did not see. The 20,000-file row is a second run of that size for all six, after another app took the focus during the first.
+A Windows 11 laptop (Ryzen 9 5900HX, build 26300). It was quiet during this run (the CPU load logged with each pass ran from 6 to 43%), unlike the run with 0.19.0 earlier the same day (25 to 91%, with another job holding half its 16 threads), so every server read faster than in that run: munim-computer-use took 0.15–0.17 s then, Cua Driver 0.24–0.28 s and Windows-MCP 1.0–1.2 s. Cua Driver is the closest, about 60 ms behind at every size. 0.16.5, read in the same passes, is within 2 ms of 0.20.0 at every size: the Windows read did not change. Windows-MCP's `Snapshot` reads the window in focus, so the folder window was put back in front before every pass (it was in front for all 48), and it lists the files at every size.
 
 ### macOS 27 · Finder
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./.github/resources/chart-scale-macos-dark.svg">
-  <img alt="Five servers reading a Finder list view with 100 to 20,000 files on macOS 27. Time per read: munim-computer-use 0.19.0 0.05 to 0.14 s, Cua Driver 0.76.7 0.16 to 0.36 s, MacOS-MCP 0.4.7 0.6 s growing to 121 s, zavora 8.0.1 1.3 to 2.3 s, open-computer-use 1.1.7 1.4 s growing to 22 s. Tokens per read: munim about 1.0K, Cua Driver about 2.3K, MacOS-MCP about 2.6K, open-computer-use 2.4 to 20K, zavora about 22K." src="./.github/resources/chart-scale-macos-light.svg" width="820">
+  <img alt="Five servers reading a Finder list view with 100 to 20,000 files on macOS 27. Time per read: munim-computer-use 0.20.0 0.05 to 0.16 s, Cua Driver 0.76.7 0.13 to 0.42 s, MacOS-MCP 0.4.7 0.5 s growing to 128 s, zavora 8.0.1 1.2 to 2.3 s, open-computer-use 1.1.7 1.1 s growing to 23 s. Tokens per read: munim about 1.0K, Cua Driver about 2.3K, MacOS-MCP about 2.6K, open-computer-use 2.4 to 20K, zavora about 22K." src="./.github/resources/chart-scale-macos-light.svg" width="820">
 </picture>
 
 | Server | Read tool | 100 files | 1,000 | 5,000 | 20,000 | Tokens per read (≈) | Files listed |
 | ------ | --------- | --------- | ----- | ----- | ------ | ------------------- | ------------ |
-| **munim-computer-use 0.19.0** | `get_app_state`, `window: 0` | **0.06 s** | **0.05 s** | **0.08 s** | **0.14 s** | **1.0K** | 18 |
-| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 0.16 s | 0.16 s | 0.20 s | 0.36 s | 2.3K | 6 |
-| MacOS-MCP 0.4.7 | `Snapshot`, `use_vision: false` | 0.59 s | 4.92 s | 23.99 s | 121.09 s | 2.6K | 18 |
-| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 1.44 s | 1.32 s | 1.29 s | 2.26 s | 22.4K | 38 |
-| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 1.40 s | 12.14 s | 14.94 s | 22.45 s | 2.4–20.2K | 950 |
+| **munim-computer-use 0.20.0** | `get_app_state`, `window: 0` | **0.05 s** | **0.06 s** | **0.08 s** | **0.16 s** | **1.0K** | 18 |
+| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 0.13 s | 0.18 s | 0.20 s | 0.42 s | 2.3K | 6 |
+| MacOS-MCP 0.4.7 | `Snapshot`, `use_vision: false` | 0.52 s | 4.32 s | 20.28 s | 128.31 s | 2.6K | 18 |
+| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 1.20 s | 1.35 s | 1.18 s | 2.30 s | 22.4K | 38 |
+| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 1.11 s | 10.14 s | 12.93 s | 22.64 s | 2.4–20.2K | 950 |
 
-A MacBook Air (M1, 8 GB) on macOS 27.2.1, busy with other work during the run (1-minute load average 2.5 to 25). munim reads one window here (`window: 0`), as the others do; without it, `get_app_state` lists every Finder window. Cua Driver ran with `mcp --direct` and open-computer-use with `OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY=1`, their documented switches for running inside the process that holds the permissions. Cua Driver's read lists 6 of the 18 files in view; zavora and open-computer-use list rows scrolled out of view too. MacOS-MCP 0.4.7 now lists the 18 files in view, where our 3 December run saw none, but its read grows with the folder, to two minutes at 20,000 files. This time all five servers took turns, the slow ones included.
+A MacBook Air (M1, 8 GB) on macOS 27.2.1, busy with other work during the run (1-minute load average 2.8 to 6.7, against 2.5 to 25 in the run with 0.19.0 earlier the same day). munim reads one window here (`window: 0`), as the others do; without it, `get_app_state` lists every Finder window. Cua Driver ran with `mcp --direct` and open-computer-use with `OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY=1`, their documented switches for running inside the process that holds the permissions. Cua Driver's read lists 6 of the 18 files in view; zavora and open-computer-use list rows scrolled out of view too. MacOS-MCP 0.4.7 lists the 18 files in view, where our 3 December run saw none, but its read grows with the folder, to two minutes at 20,000 files. All five servers took turns, the slow ones included. Someone was using the Mac during the run, and partway through the 20,000-file size another app took the focus; from then on munim (`window: 0`, the frontmost Finder window), open-computer-use (the Finder app) and MacOS-MCP (the focused window) read other windows. The 20,000-file row is therefore the median of the 6 passes before that, in which all five servers read the folder window. Two reruns of that size, which put the folder window back in front before every read, still left MacOS-MCP reading another app's window, so they are not used for times; the row's token counts come from reads of the folder window in those reruns.
 
 ### Linux · Thunar
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./.github/resources/chart-scale-linux-dark.svg">
-  <img alt="Four servers reading Thunar's details view with 100 to 20,000 files on Linux. Time per read: munim-computer-use 0.19.0 0.32 to 0.40 s, Cua Driver 0.76.7 0.42 to 1.06 s, open-computer-use 1.1.7 0.47 to 1.62 s, zavora 8.0.1 1.26 to 1.57 s. Tokens per read: munim about 1.3K, Cua Driver 2.4 to 5.5K, open-computer-use 4.6 to 12.1K, zavora about 28.7K." src="./.github/resources/chart-scale-linux-light.svg" width="820">
+  <img alt="Four servers reading Thunar's details view with 100 to 20,000 files on Linux. Time per read: munim-computer-use 0.20.0 0.20 to 0.27 s, Cua Driver 0.76.7 0.29 to 0.63 s, open-computer-use 1.1.7 0.29 to 0.90 s, zavora 8.0.1 0.87 to 0.91 s. Tokens per read: munim about 1.3K, Cua Driver 2.4 to 5.7K, open-computer-use 4.6 to 12.1K, zavora about 28.7K." src="./.github/resources/chart-scale-linux-light.svg" width="820">
 </picture>
 
 | Server | Read tool | 100 files | 1,000 | 5,000 | 20,000 | Tokens per read (≈) | Files listed |
 | ------ | --------- | --------- | ----- | ----- | ------ | ------------------- | ------------ |
-| **munim-computer-use 0.19.0** | `get_app_state` | **0.35 s** | **0.32 s** | **0.40 s** | **0.38 s** | **1.3K** | 33 |
-| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 1.06 s | 0.42 s | 0.43 s | 0.44 s | 2.4–5.5K | 0 |
-| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 1.62 s | 0.47 s | 0.47 s | 0.49 s | 4.6–12.1K | 0 |
-| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 1.57 s | 1.26 s | 1.33 s | 1.32 s | 28.7K | 0 |
+| **munim-computer-use 0.20.0** | `get_app_state` | **0.20 s** | **0.21 s** | **0.27 s** | **0.24 s** | **1.3K** | 33 |
+| Cua Driver 0.76.7 | `get_window_state`, `include_screenshot: false` | 0.63 s | 0.29 s | 0.30 s | 0.29 s | 2.4–5.7K | 0 |
+| open-computer-use 1.1.7 | `get_app_state`, `include_screenshot: false` | 0.90 s | 0.29 s | 0.30 s | 0.30 s | 4.6–12.1K | 0 |
+| computer-use-mcp 8.0.1 (zavora) | `get_ui_tree` (`COMPUTER_USE_PROFILE=full`) | 0.87 s | 0.90 s | 0.91 s | 0.88 s | 28.7K | 0 |
 
-Ubuntu in WSL 2 on the Windows laptop above, X11 (Xvfb, 1920×1080) with bspwm and AT-SPI, during the same busy period (load average 8.6 to 9.2), so munim-computer-use, Cua Driver and zavora read more slowly than on 3 December (munim-computer-use took 0.25–0.34 s then). Thunar's default icon view tells assistive technology nothing about its files, so every server read its details view. Cua Driver and open-computer-use list files only at 100 files (23 and all 100 of them); from 1,000 files on, their reads are shorter and faster but carry none of the file names. zavora's tree lists none of them.
+Ubuntu in WSL 2 on the Windows laptop above, X11 (Xvfb, 1920×1080) with bspwm and AT-SPI, during the same quiet period (load average 1.1 to 2.3, against 8.6 to 9.2 in the run with 0.19.0 earlier the same day, when munim-computer-use took 0.32–0.40 s). Thunar's default icon view tells assistive technology nothing about its files, so every server read its details view. Cua Driver and open-computer-use list files only at 100 files (24 and all 100 of them); from 1,000 files on, their reads are shorter and faster but carry none of the file names. zavora's tree lists none of them.
 
 ### How it was measured
 
-The machines are shared and often busy, so a server timed alone could look slow or fast depending on what else ran at that moment. For each folder size a fresh file manager window was opened in front and every server was started once and kept running, called over stdio with its own read tool (text only where the tool has a switch for it). After one warm-up call each, the servers took turns: each pass calls every server once, in a newly shuffled order, so a busy moment lands on all of them alike. Each time is the median of 12 passes (10 on Linux), and the CPU load was logged with every pass. Tokens are estimates at 4 characters per token. "Files listed" counts the folder's file names in the 1,000-file read. [Terminator](https://github.com/mediar-ai/terminator) was left out: its `get_window_tree` picks the first `explorer` process, which is the taskbar, and it takes no pid. The scripts are in a scratch kit, not this repository; ask in an issue if you want them.
+The machines are shared and often busy, so a server timed alone could look slow or fast depending on what else ran at that moment. For each folder size a fresh file manager window was opened in front and every server was started once and kept running, called over stdio with its own read tool (text only where the tool has a switch for it). After one warm-up call each, the servers took turns: each pass calls every server once, in a newly shuffled order, so a busy moment lands on all of them alike. Each time is the median of 12 passes (10 on Linux, 6 for the macOS 20,000-file row), and the CPU load was logged with every pass. Tokens are estimates at 4 characters per token. "Files listed" counts the folder's file names in the 1,000-file read. [Terminator](https://github.com/mediar-ai/terminator) was left out: its `get_window_tree` picks the first `explorer` process, which is the taskbar, and it takes no pid. The scripts are in a scratch kit, not this repository; ask in an issue if you want them.
 
 ### Acting
 
-On the same Windows PC, on 17 December 2026: the five clicks of 1 + 2 = on Calculator (clear, 1, +, 2, =), each a separate call by element id, after one read. Median of 3 runs after a warm-up, the servers taking turns run by run.
+On the same Windows PC, on 17 December 2026, in the same quiet period as the reads above: the five clicks of 1 + 2 = on Calculator (clear, 1, +, 2, =), each a separate call by element id, after one read. Median of 3 runs after a warm-up, the servers taking turns run by run.
 
 | Server                                                  | Five clicks | Per click  |
 | ------------------------------------------------------- | ----------- | ---------- |
-| **munim-computer-use 0.19.0, `COMPUTER_USE_SPEED=fastest`** | **0.08 s**  | **16 ms**  |
-| munim-computer-use 0.19.0, default (`fast`)             | 0.80 s      | 161 ms     |
-| Cua Driver 0.76.7                                       | 2.03 s      | 406 ms     |
+| **munim-computer-use 0.20.0, `COMPUTER_USE_SPEED=fastest`** | **0.06 s**  | **11 ms**  |
+| munim-computer-use 0.20.0, default (`fast`)             | 0.78 s      | 157 ms     |
+| Cua Driver 0.76.7                                       | 1.99 s      | 398 ms     |
 
 Most of a click at the default speed is the agent pointer flying to the target so you can see where the agent acts; `fastest` stops waiting for it (see [Speed](#speed)), and `run_steps` sends all five in one call. A check run read the display after every sequence, and each one showed 3.
 
@@ -247,7 +247,7 @@ Most of a click at the default speed is the agent pointer flying to the target s
   <img alt="get_app_state on the same File Explorer window in every Windows release: about 0.4 s and 2.5K tokens from 0.2.0 through 0.6.1, about 0.25 s and 1.9K tokens from 0.7.0, and 0.16 s in 0.8.0; Windows-MCP 0.8.5 took 0.75 s and about 3.7K tokens" src="./.github/resources/chart-history-light.svg" width="820">
 </picture>
 
-The same window read by every Windows release, from the release binaries, in two rounds of all 17 with Windows-MCP in each round, plus 0.8.0 measured against 0.7.3 the same way, on 27 October 2026 (an earlier run than the ones above, on a smaller window, so the times differ; Windows reads did not change from 0.8.0 to 0.16.4, and 0.16.5 is the next step; 0.19.0 reads as 0.16.5 does, above). 0.7.0 is where `get_app_state` started reading only what is on screen and fetching each element's attributes in one request; 0.8.0 fetches the whole window in one request instead of one per element, with the same output.
+The same window read by every Windows release, from the release binaries, in two rounds of all 17 with Windows-MCP in each round, plus 0.8.0 measured against 0.7.3 the same way, on 27 October 2026 (an earlier run than the ones above, on a smaller window, so the times differ; Windows reads did not change from 0.8.0 to 0.16.4, and 0.16.5 is the next step; 0.20.0 reads as 0.16.5 does, above). 0.7.0 is where `get_app_state` started reading only what is on screen and fetching each element's attributes in one request; 0.8.0 fetches the whole window in one request instead of one per element, with the same output.
 
 <details>
 <summary>The numbers</summary>
@@ -281,7 +281,7 @@ The same window read by every Windows release, from the release binaries, in two
 ## Why it works well
 
 - **Accessibility first, pixels second.** `get_app_state` returns the app's accessibility tree with stable element ids, so the agent presses _the button_ instead of guessing at a coordinate. It costs a fraction of the tokens of a screenshot and it is what scores highest on OSWorld-style tasks. Screenshots are for verifying and for content the tree cannot describe.
-- **What is on screen, fast.** `get_app_state` lists what is in view: a list or table gives its visible rows, and anything scrolled away is skipped and counted (`offscreen: true` lists it too). Attributes are read in one request per element, and on Windows the whole window comes back in a single request. Rows of a list print one to a line. A Finder window reads in about 0.05–0.15 s, File Explorer in about 0.15 s and Thunar in about 0.3–0.4 s, faster than any other server we measured on each system (see [Benchmarks](#benchmarks)).
+- **What is on screen, fast.** `get_app_state` lists what is in view: a list or table gives its visible rows, and anything scrolled away is skipped and counted (`offscreen: true` lists it too). Attributes are read in one request per element, and on Windows the whole window comes back in a single request. Rows of a list print one to a line. A Finder window reads in about 0.05–0.16 s, File Explorer in about 0.1 s and Thunar in about 0.2–0.3 s, faster than any other server we measured on each system (see [Benchmarks](#benchmarks)).
 - **Dialogs first.** While a sheet, alert or popover blocks a window, only its controls are listed, with a note saying so, so the agent answers the dialog instead of clicking behind it.
 - **Electron and Chromium apps (macOS).** Slack, VS Code, Discord and other Chromium-based apps expose their tree only to a client that asks; `get_app_state` asks, and says so while a background app is still building it.
 - **Text the tree cannot describe.** When an app exposes no labelled controls, its window is read with on-device OCR (Apple Vision on macOS, Windows OCR on Windows) and the text is listed with ids that `click`, `hover`, `right_click` and `drag` accept. The image never leaves the machine. `ocr: "always"` or `"never"` overrides it.
@@ -375,7 +375,7 @@ An agent's time goes to the model and to the tools. This server cannot make a mo
 | **`fast`** (default) | 60–180 ms | until it lands | 0.72 s | 144 ms | 1.05 s | 209 ms |
 | `fastest` | 60–180 ms | not at all; the pointer catches up | **0.05 s** | **9 ms** | **0.19 s** | **37 ms** |
 
-The clicks are `1 + 2 =` on Calculator (clear, 1, +, 2, =), each its own `click` by element id, after one `get_app_state`, median of 3 runs with munim-computer-use 0.18.0: macOS on a MacBook Air (M1, macOS 27.2), Windows on the Ryzen 9 5900HX laptop from [Benchmarks](#benchmarks) (Windows 11, UI Automation Invoke). Every run left 3 on the display. Measured again with 0.19.0 on the Windows laptop on 17 December, against Cua Driver 0.76.7 (see [Acting](#acting)): 161 ms a click at `fast` and 16 ms at `fastest`. `run_steps` saves the round trips between calls as well. For comparison, OpenAI quotes 300 clicks a minute (200 ms a click) for Skydive's "fastest" mode, but that number includes its model deciding each click, so it is not the same measurement.
+The clicks are `1 + 2 =` on Calculator (clear, 1, +, 2, =), each its own `click` by element id, after one `get_app_state`, median of 3 runs with munim-computer-use 0.18.0: macOS on a MacBook Air (M1, macOS 27.2), Windows on the Ryzen 9 5900HX laptop from [Benchmarks](#benchmarks) (Windows 11, UI Automation Invoke). Every run left 3 on the display. Measured again with 0.20.0 on 17 December 2026: on the Windows laptop, against Cua Driver 0.76.7 (see [Acting](#acting)), 157 ms a click at `fast` (0.78 s for five) and 11 ms at `fastest` (0.06 s); on the MacBook Air, 229 ms at `fast` (1.15 s) and 14 ms at `fastest` (0.07 s), slower than the 0.18.0 row above. The Air was busy with other work this time (1-minute load average about 6), so we cannot say how much of that is the release. Every run again left 3 on the display. `run_steps` saves the round trips between calls as well. For comparison, OpenAI quotes 300 clicks a minute (200 ms a click) for Skydive's "fastest" mode, but that number includes its model deciding each click, so it is not the same measurement.
 
 **Watching the screen.** `screenshot` with `display` and `live: true` starts a live capture of that display (ScreenCaptureKit on macOS, Desktop Duplication on Windows) that stays open while the agent keeps calling, and stops 5 seconds after the last call. A frame then takes about 1 ms on macOS instead of a one-shot capture's 60–100 ms (on Windows, about half the one-shot time while the screen keeps changing). Every live result ends with a line such as `live: {"seq":12,"changed":true}`. Pass that `seq` back as `after`, with `wait_ms` up to 5000, and the call returns the moment the screen changes, or only the live line (no image, no tokens) if it did not:
 
@@ -390,7 +390,7 @@ On macOS the menu bar shows the screen-recording indicator while the capture run
 | macOS (M1 above) | 61 ms | 1 ms |
 | Windows (laptop above, screen changing between calls) | 62–72 ms | 30–37 ms |
 
-**Reading.** `get_app_state` reads only what is on screen, in one request per window on Windows: 0.05–0.14 s for Finder, 0.15–0.17 s for File Explorer and 0.32–0.40 s for Thunar (on 17 December 2026, with 0.19.0 on busy machines), the fastest of every server measured on each system (see [Benchmarks](#benchmarks)).
+**Reading.** `get_app_state` reads only what is on screen, in one request per window on Windows: 0.05–0.16 s for Finder, 0.09–0.10 s for File Explorer and 0.20–0.27 s for Thunar (on 17 December 2026, with 0.20.0; the Mac was busy, the Windows laptop quiet), the fastest of every server measured on each system (see [Benchmarks](#benchmarks)). On Linux the margin is small: Cua Driver and open-computer-use read within 0.03–0.08 s of it from 1,000 files up, without listing the files.
 
 ## Showing the user, and handing back control
 
