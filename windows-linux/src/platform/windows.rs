@@ -898,6 +898,25 @@ impl WindowsDesktop {
     }
 
     /// The portable actions an element's patterns support.
+    /// The expand/collapse pattern for an element: its own, or, for a header
+    /// button inside an expander, the expander's (up to two levels up).
+    fn expand_collapse_owner(&self, element: &UIElement) -> Option<UIExpandCollapsePattern> {
+        if let Ok(pattern) = element.get_pattern::<UIExpandCollapsePattern>() {
+            return Some(pattern);
+        }
+        element.get_pattern::<UITogglePattern>().ok()?;
+        let walker = self.automation.get_control_view_walker().ok()?;
+        let mut at = walker.get_parent(element).ok();
+        for _ in 0..2 {
+            let node = at?;
+            if let Ok(pattern) = node.get_pattern::<UIExpandCollapsePattern>() {
+                return Some(pattern);
+            }
+            at = walker.get_parent(&node).ok();
+        }
+        None
+    }
+
     fn supported_actions(element: &UIElement) -> Vec<ElementAction> {
         let mut supported = Vec::new();
         if element.get_pattern::<UIInvokePattern>().is_ok() {
@@ -2503,7 +2522,16 @@ impl Desktop for WindowsDesktop {
         };
         let role = element.get_control_type().map(|control| format!("{control:?}")).unwrap_or_default();
         let name = element.get_name().unwrap_or_default();
-        let unsupported = || unsupported_action(action, id, &role, &name, &Self::supported_actions(&element));
+        // A WPF or WinUI expander lists its header as a toggle button; the
+        // expand and collapse pattern is on the expander that holds it.
+        let expander = self.expand_collapse_owner(&element);
+        let unsupported = || {
+            let mut supported = Self::supported_actions(&element);
+            if expander.is_some() && !supported.contains(&ElementAction::Expand) {
+                supported.extend([ElementAction::Expand, ElementAction::Collapse]);
+            }
+            unsupported_action(action, id, &role, &name, &supported)
+        };
         let failed = |error: uiautomation::Error| DesktopError::new(format!("{} e{id} failed: {error}", action.name()));
         let done = |detail: String| format!("{} e{id}{detail}", action.past());
         match action {
@@ -2526,7 +2554,11 @@ impl Desktop for WindowsDesktop {
                 Ok(done(now.unwrap_or_default()))
             }
             ElementAction::Expand | ElementAction::Collapse => {
-                let pattern = element.get_pattern::<UIExpandCollapsePattern>().map_err(|_| unsupported())?;
+                let pattern = expander.as_ref().ok_or_else(unsupported)?;
+                let want = if action == ElementAction::Expand { "Expanded" } else { "Collapsed" };
+                if pattern.get_state().map(|state| format!("{state:?}")).is_ok_and(|state| state == want) {
+                    return Ok(format!("e{id} is already {}", want.to_lowercase()));
+                }
                 if action == ElementAction::Expand { pattern.expand() } else { pattern.collapse() }.map_err(failed)?;
                 Ok(done(String::new()))
             }
