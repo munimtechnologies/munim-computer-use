@@ -802,7 +802,10 @@ const HANDOVER_RETRY: &str = "retry in a few seconds (browser_list_tabs with the
 /// Browser commands that only look, so one the bridge lost on the way can be
 /// sent again without doing anything twice (#116).
 fn safe_to_repeat(command: &str) -> bool {
-    matches!(command, "list_tabs" | "snapshot" | "read" | "screenshot" | "page_errors" | "console" | "network")
+    matches!(
+        command,
+        "list_tabs" | "snapshot" | "read" | "screenshot" | "page_errors" | "console" | "network" | "list_downloads"
+    )
 }
 const RETRY_ONCE: &str ="retry once in a few seconds (browser_list_tabs with the same session_id shows the link is \
      back). The interrupted action may or may not have happened: check with browser_snapshot before repeating \
@@ -1500,6 +1503,11 @@ fn call_timeout(command: &str, args: &Value, sites_ask: bool) -> Duration {
     {
         timeout += Duration::from_secs(15);
     }
+    if command == "download" {
+        // The download itself may take up to its own timeout (at most 5 minutes).
+        let budget = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(60_000).clamp(1000, 300_000);
+        timeout = timeout.max(Duration::from_millis(budget) + Duration::from_secs(15));
+    }
     if command == "evaluate" {
         // The expression's own budget (at most 10 s) runs inside the call.
         let budget = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).min(10_000);
@@ -1575,7 +1583,7 @@ fn normalise(_command: &str, args: &Value) -> Value {
     for key in [
         "url", "text", "key", "modifiers", "index", "x", "y", "all", "query", "offset", "limit", "fields", "reason", "paths",
         "action", "format", "quality", "values", "button", "direction", "amount", "to", "steps", "levels", "pattern",
-        "filter", "types", "expression",
+        "filter", "types", "expression", "filename",
     ] {
         if let Some(value) = args.get(key) {
             map.insert(key.into(), value.clone());
@@ -1718,7 +1726,7 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
         }
         "snapshot" => format!("{}{}", describe_readiness(result), describe_snapshot(result)),
         // The extension words these itself, so both servers print the same.
-        "console" | "network" | "evaluate" => extension_text(command, result),
+        "console" | "network" | "evaluate" | "download" | "list_downloads" => extension_text(command, result),
         "read" => describe_read(result),
         "page_errors" => describe_page_errors(result, args),
         "handle_dialog" => describe_handled_dialog(result, args),
@@ -3361,6 +3369,21 @@ mod tests {
         assert_eq!(call_timeout("evaluate", &json!({ "timeout_ms": 60000 }), false), CALL_TIMEOUT + Duration::from_secs(10));
         assert!(super::safe_to_repeat("console") && super::safe_to_repeat("network"));
         assert!(!super::safe_to_repeat("evaluate") && !super::safe_to_repeat("scroll") && !super::safe_to_repeat("drag"));
+    }
+
+    #[test]
+    fn downloads_wait_their_own_timeout_and_the_list_is_safe_to_repeat() {
+        assert_eq!(call_timeout("download", &json!({}), false), Duration::from_secs(75));
+        assert_eq!(call_timeout("download", &json!({ "timeout_ms": 1_000_000 }), false), Duration::from_secs(315));
+        assert_eq!(call_timeout("download", &json!({ "timeout_ms": 2000 }), false), CALL_TIMEOUT);
+        assert!(super::safe_to_repeat("list_downloads") && !super::safe_to_repeat("download"));
+        let params = normalise("download", &json!({ "tab_id": 3, "index": 4, "filename": "a.pdf", "timeout_ms": 9000 }));
+        assert_eq!(params["tabId"], json!(3));
+        assert_eq!(params["filename"], json!("a.pdf"));
+        assert_eq!(params["timeoutMs"], json!(9000));
+        let text = describe("download", &json!({ "text": "downloaded a.pdf" }), &json!({}));
+        assert_eq!(text, "downloaded a.pdf");
+        assert_eq!(describe("list_downloads", &json!({ "text": "2 downloads" }), &json!({})), "2 downloads");
     }
 
     #[test]

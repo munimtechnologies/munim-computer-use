@@ -31,12 +31,15 @@ mod live;
 mod platform;
 mod policy;
 mod protocol;
+mod recording;
+mod script;
 #[cfg(windows)]
 mod secure_desktop;
 mod settle;
 mod speed;
 mod tools;
 mod user_stop;
+mod voice;
 
 use std::io::{self, BufRead, Write};
 
@@ -362,7 +365,7 @@ fn dispatch(
             "instructions": tools::SERVER_INSTRUCTIONS
         })),
         "tools/list" => Ok(json!({ "tools": tools::tool_defs() })),
-        "tools/call" => Ok(call_tool(params, desktop, browser)),
+        "tools/call" => Ok(recorded_call(params, desktop, browser)),
         // Ping is part of the base protocol and some clients probe with it.
         "ping" => Ok(json!({})),
         other => Err(method_not_found(other)),
@@ -376,6 +379,14 @@ fn text_result(text: impl Into<String>, is_error: bool) -> Value {
         "isError": is_error,
         "content": [{ "type": "text", "text": text.into() }]
     })
+}
+
+/// A text reply, or `error: …` for a failure.
+fn reply(outcome: Result<String, String>) -> Value {
+    match outcome {
+        Ok(text) => text_result(text, false),
+        Err(error) => text_result(format!("error: {error}"), true),
+    }
 }
 
 fn image_result(bytes: Vec<u8>, mime_type: &str, caption: String) -> Value {
@@ -440,9 +451,66 @@ fn point_from(args: &Value, element_key: &str, x_key: &str, y_key: &str) -> Resu
     }
 }
 
+/// A top-level tools/call: while a recording runs, the call is kept with its
+/// timing and, after an action that worked, a screenshot of what it acted on.
+fn recorded_call(
+    params: &Value,
+    mut desktop: Option<&mut (dyn Desktop + '_)>,
+    browser: &mut browser::BrowserBridge,
+) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !recording::is_active() || recording::is_control(&name) {
+        return call_tool(params, desktop, browser);
+    }
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let started = std::time::Instant::now();
+    let result = call_tool(params, desktop.as_deref_mut(), browser);
+    let ms = started.elapsed().as_millis();
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let shot = recording::after_call(&name, &args, is_error)
+        .map(|target| recording_shot(&target, &args, desktop.as_deref_mut(), browser));
+    recording::record(&name, &args, &result, ms, shot);
+    result
+}
+
+/// The screenshot a recording keeps after an action, through the same tools
+/// an agent would use.
+fn recording_shot(
+    target: &recording::ShotTarget,
+    args: &Value,
+    desktop: Option<&mut (dyn Desktop + '_)>,
+    browser: &mut browser::BrowserBridge,
+) -> Result<(Vec<u8>, String), String> {
+    let request = match target {
+        recording::ShotTarget::Tab(tab) => {
+            let mut shot_args = json!({ "tab_id": tab, "max_width": recording::SHOT_WIDTH });
+            if let Some(session) = args.get("session_id").filter(|session| session.is_string()) {
+                shot_args["session_id"] = session.clone();
+            }
+            json!({ "name": "browser_screenshot", "arguments": shot_args })
+        }
+        recording::ShotTarget::App(app) => {
+            json!({ "name": "screenshot", "arguments": { "app": app, "max_width": recording::SHOT_WIDTH } })
+        }
+    };
+    let result = call_tool(&request, desktop, browser);
+    let items = result.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(image) = items.iter().find(|item| item.get("type").and_then(Value::as_str) == Some("image")) {
+        let data = image.get("data").and_then(Value::as_str).unwrap_or_default();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|error| error.to_string())?;
+        let mime = image.get("mimeType").and_then(Value::as_str).unwrap_or("image/png").to_string();
+        return Ok((bytes, mime));
+    }
+    Err(items
+        .iter()
+        .find_map(|item| item.get("text").and_then(Value::as_str))
+        .unwrap_or("no image")
+        .to_string())
+}
+
 fn call_tool(
     params: &Value,
-    desktop: Option<&mut (dyn Desktop + '_)>,
+    mut desktop: Option<&mut (dyn Desktop + '_)>,
     browser: &mut browser::BrowserBridge,
 ) -> Value {
     let name = params
@@ -460,6 +528,27 @@ fn call_tool(
 
     if name == "run_steps" {
         return run_steps(&args, desktop, browser);
+    }
+    if name == "run_script" {
+        let request = match script::ScriptRequest::parse(&args) {
+            Ok(request) => request,
+            Err(error) => return text_result(format!("error: {error}; nothing was run"), true),
+        };
+        let outcome = script::run(&request, |tool, tool_args| {
+            call_tool(&json!({ "name": tool, "arguments": tool_args }), desktop.as_deref_mut(), browser)
+        });
+        return outcome.into_result();
+    }
+    match name.as_str() {
+        "start_recording" => return reply(recording::start(&args)),
+        "stop_recording" => return reply(recording::stop()),
+        "speak" => return reply(voice::SpeakRequest::parse(&args).and_then(|request| voice::speak(&request))),
+        "listen" => {
+            return reply(voice::ListenRequest::parse(&args).and_then(|request| {
+                voice::listen(&request).map(|heard| voice::heard_text(heard.as_deref(), request.seconds))
+            }));
+        }
+        _ => {}
     }
 
     if let Some(rest) = name.strip_prefix("browser_") {
@@ -689,6 +778,9 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
         };
         if tool == "run_steps" {
             return Err(format!("step {number}: run_steps cannot contain run_steps"));
+        }
+        if matches!(tool, "run_script" | "start_recording" | "stop_recording") {
+            return Err(format!("step {number}: {tool} cannot run inside run_steps"));
         }
         if !known.iter().any(|name| name == tool) {
             return Err(format!("step {number}: unknown tool '{tool}'"));
@@ -1690,6 +1782,12 @@ mod tests {
         let error = plan(json!({ "steps": [{ "tool": "click" }, { "tool": "clik" }] })).unwrap_err();
         assert_eq!(error, "step 2: unknown tool 'clik'");
         assert!(plan(json!({ "steps": [{ "tool": "run_steps" }] })).unwrap_err().contains("cannot contain run_steps"));
+        for tool in ["run_script", "start_recording", "stop_recording"] {
+            assert_eq!(
+                plan(json!({ "steps": [{ "tool": "wait" }, { "tool": tool }] })).unwrap_err(),
+                format!("step 2: {tool} cannot run inside run_steps")
+            );
+        }
         assert!(plan(json!({ "steps": [{ "tool": "click", "args": [1] }] })).unwrap_err().contains("args must be an object"));
         assert!(plan(json!({ "steps": [{ "args": {} }] })).unwrap_err().contains("step 1 has no tool"));
     }
