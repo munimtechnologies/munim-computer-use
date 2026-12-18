@@ -7260,7 +7260,7 @@ func advertisedToolDefs() -> [[String: Any]] {
 
 // MARK: - Server identity
 
-let serverVersion = "0.20.0"
+let serverVersion = "0.20.1"
 /// Who this server is, as `initialize` and every modern result say it.
 let serverInfo: [String: Any] = [
     "name": "mt-desktop",
@@ -7717,6 +7717,20 @@ if cliMode == "identity" {
         print(text)
     }
     exit(0)
+}
+// Find or build the agent pointer's overlay app and print where it is and
+// whether its signature holds, without starting it (for tests and embedders).
+if cliMode == "agent-cursor-app" {
+    guard let app = OverlayBundle.ensureApp() else { exit(1) }
+    let sealed = OverlayBundle.isSealed(app)
+    if let data = try? JSONSerialization.data(
+        withJSONObject: ["path": app.path, "sealed": sealed],
+        options: [.sortedKeys, .withoutEscapingSlashes]),
+        let text = String(data: data, encoding: .utf8)
+    {
+        print(text)
+    }
+    exit(sealed ? 0 : 1)
 }
 // Computer History background recorder (Skysight-style interaction events).
 if cliArguments.contains("computer-history") {

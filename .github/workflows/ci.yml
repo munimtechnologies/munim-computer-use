@@ -97,6 +97,9 @@ jobs:
       - name: Escape twice stops the agent
         working-directory: .
         run: node scripts/escape-stop.test.mjs macos/.build/release/munim-computer-use
+      - name: agent pointer overlay app is validly signed (#122)
+        working-directory: .
+        run: node scripts/agent-cursor-app.test.mjs macos/.build/release/munim-computer-use
       - name: bridge keeps serving new peers with many connected
         working-directory: .
         run: node scripts/bridge-peers.test.mjs macos/.build/release/munim-computer-use 120
