@@ -74,6 +74,7 @@ const pages = {
   "/tools19": `<title>Tools 0.19</title><body style="margin:0;font:16px sans-serif">
     <p id="loading">Loading…</p>
     <button id="dbl" style="padding:20px">Double me</button> <span id="dblout">none</span>
+    <a href="/report.txt">Get the report</a>
     <div id="feed"></div>
     <script>
       setTimeout(() => document.getElementById('loading').remove(), 700);
@@ -299,6 +300,9 @@ const site = http.createServer((req, res) => {
   const route = req.url.split("?")[0];
   // No icon, and no error for it: a clean page must have no failed requests.
   if (route === "/favicon.ico") return res.writeHead(204).end();
+  if (route === "/report.txt") {
+    return res.writeHead(200, { "content-type": "text/plain", "content-disposition": 'attachment; filename="report.txt"' }).end("e2e report\n");
+  }
   if (route === "/api/fail") return res.writeHead(500, { "content-type": "text/plain" }).end("failed");
   const body = pages[route]?.replaceAll("OTHER/", `http://localhost:${site.address().port}/`);
   res.writeHead(body ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
@@ -317,6 +321,12 @@ const built = JSON.parse(
   }),
 );
 const userDataDir = path.join(root, "chrome");
+// Downloads land in the run's scratch folder, never the user's own Downloads.
+const downloadDir = path.join(root, "downloads");
+fs.mkdirSync(downloadDir, { recursive: true });
+fs.mkdirSync(path.join(userDataDir, "Default"), { recursive: true });
+fs.writeFileSync(path.join(userDataDir, "Default", "Preferences"),
+  JSON.stringify({ download: { default_directory: downloadDir, prompt_for_download: false, directory_upgrade: true } }));
 const profilePath = path.join(root, "profile.json");
 fs.writeFileSync(
   profilePath,
@@ -1616,6 +1626,15 @@ check("0.19 tools through the server: text wait, double-click, scroll, console, 
   assert.match(back, /went back in tab \d+ to .*\/tools19/, back);
   const refused = await tool("browser_navigate", { tab_id: t, action: "reload", url: base });
   assert.equal(refused.isError, true);
+  await sleep(500);
+  const links = await ok("browser_snapshot", { tab_id: t, query: "report" });
+  const link = Number(/\[(\d+)\][^\n]*Get the report/.exec(links)?.[1]);
+  assert.ok(Number.isInteger(link), links);
+  const downloaded = await ok("browser_download", { tab_id: t, index: link, filename: "e2e-report.txt" });
+  assert.match(downloaded, /downloaded e2e-report\.txt/, downloaded);
+  assert.equal(fs.readFileSync(path.join(downloadDir, "e2e-report.txt"), "utf8"), "e2e report\n");
+  const listed = await ok("browser_list_downloads", {});
+  assert.match(listed, /complete .*e2e-report\.txt/, listed);
   await ok("browser_close_tab", { tab_id: t });
 });
 
