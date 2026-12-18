@@ -116,6 +116,7 @@ final class UserStop: @unchecked Sendable {
         guard stopped else { return }
         fputs("munim-computer-use: the user pressed Escape twice; actions are refused until the agent goes quiet\n", stderr)
         AgentCursor.shared.hide()
+        Speaker.shared.stop()
     }
 
     /// Called as each tools/call starts. Returns the refusal for a tool that
