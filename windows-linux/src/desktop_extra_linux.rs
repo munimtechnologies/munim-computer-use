@@ -45,6 +45,45 @@ impl X {
         self.conn.flush().map_err(x11_error)
     }
 
+    /// Whether the running window manager says it supports an EWMH hint.
+    fn supports(&self, name: &str) -> bool {
+        let (Ok(supported), Ok(wanted)) = (self.atom("_NET_SUPPORTED"), self.atom(name)) else { return false };
+        self.conn
+            .get_property(false, self.root, supported, AtomEnum::ATOM, 0, 1024)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|mut values| values.any(|atom| atom == wanted)))
+            .unwrap_or(false)
+    }
+
+    /// Move and/or resize the client window. With a window manager, ask it
+    /// (`_NET_MOVERESIZE_WINDOW`, static gravity: the coordinates are the
+    /// client's own); without one, configure the window directly.
+    fn move_resize(&self, window: u32, at: Option<(i32, i32)>, width: Option<u32>, height: Option<u32>) -> Result<()> {
+        if self.supports("_NET_MOVERESIZE_WINDOW") {
+            return self.message(window, "_NET_MOVERESIZE_WINDOW", moveresize_data(at, width, height));
+        }
+        let mut aux = ConfigureWindowAux::new();
+        if let Some((l, t)) = at {
+            aux = aux.x(l).y(t);
+        }
+        if let Some(w) = width {
+            aux = aux.width(w);
+        }
+        if let Some(h) = height {
+            aux = aux.height(h);
+        }
+        self.conn.configure_window(window, &aux).map_err(x11_error)?;
+        self.conn.flush().map_err(x11_error)
+    }
+
+    /// A round trip: everything sent so far has reached the X server and
+    /// been handled before this returns. Without it, closing the connection
+    /// right after sending a client message can drop the message.
+    fn sync(&self) {
+        let _ = self.conn.get_input_focus().ok().and_then(|cookie| cookie.reply().ok());
+    }
+
     fn states(&self, window: u32) -> Vec<u32> {
         let Ok(net_wm_state) = self.atom("_NET_WM_STATE") else { return Vec::new() };
         self.conn
@@ -80,6 +119,24 @@ impl X {
     }
 }
 
+/// `_NET_MOVERESIZE_WINDOW`'s data: gravity 10 (StaticGravity: the values are
+/// the client's own corner and size), bits 8-11 for which values are set, and
+/// bits 12-13 = 2 (a pager or taskbar asked).
+fn moveresize_data(at: Option<(i32, i32)>, width: Option<u32>, height: Option<u32>) -> [u32; 5] {
+    let mut flags = 10u32 | (2 << 12);
+    let (left, top) = at.unwrap_or((0, 0));
+    if at.is_some() {
+        flags |= (1 << 8) | (1 << 9);
+    }
+    if width.is_some() {
+        flags |= 1 << 10;
+    }
+    if height.is_some() {
+        flags |= 1 << 11;
+    }
+    [flags, left as u32, top as u32, width.unwrap_or(0), height.unwrap_or(0)]
+}
+
 /// Ask every window of the process to close (`_NET_CLOSE_WINDOW`, as a
 /// taskbar's close does), or send SIGTERM when it has none.
 pub fn request_quit(pid: u32) -> Result<usize> {
@@ -94,6 +151,7 @@ pub fn request_quit(pid: u32) -> Result<usize> {
     for window in &windows {
         x.message(*window as u32, "_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0])?;
     }
+    x.sync();
     Ok(windows.len())
 }
 
@@ -170,20 +228,38 @@ pub fn set_window(id: u64, row: &WindowRow, change: &WindowChange) -> Result<Str
         if x.states(window).contains(&vertical) {
             x.message(window, "_NET_WM_STATE", [0, vertical, horizontal, 2, 0])?;
         }
-        let mut aux = ConfigureWindowAux::new();
-        if let (Some(left), Some(top)) = (change.x, change.y) {
-            aux = aux.x(left.round() as i32).y(top.round() as i32);
+        let target = (change.x.zip(change.y).map(|(l, t)| (l.round() as i32, t.round() as i32)),
+            change.width.map(|w| w.round().max(1.0) as u32), change.height.map(|h| h.round().max(1.0) as u32));
+        x.move_resize(window, target.0, target.1, target.2)?;
+        // x and y are the client's own corner, as list_windows reports it. A
+        // window manager that places the frame there instead leaves the client
+        // off by its title bar and border: measure that and correct it once.
+        if let Some((left, top)) = target.0 {
+            std::thread::sleep(Duration::from_millis(150));
+            let ((now_x, now_y, _, _), _, _) = x.read_back(window)?;
+            let (dx, dy) = (now_x - left, now_y - top);
+            if (dx != 0 || dy != 0) && dx.abs() < 200 && dy.abs() < 200 {
+                x.move_resize(window, Some((left - dx, top - dy)), None, None)?;
+            }
         }
-        if let Some(width) = change.width {
-            aux = aux.width(width.round().max(1.0) as u32);
-        }
-        if let Some(height) = change.height {
-            aux = aux.height(height.round().max(1.0) as u32);
-        }
-        x.conn.configure_window(window, &aux).map_err(x11_error)?;
-        x.conn.flush().map_err(x11_error)?;
     }
+    x.sync();
     std::thread::sleep(Duration::from_millis(200));
     let (frame, minimized, maximized) = x.read_back(window)?;
     Ok(window_now(id, frame, minimized, maximized))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moveresize_data;
+
+    #[test]
+    fn move_resize_flags_name_only_the_values_given() {
+        // Move only: static gravity, x and y set, pager source.
+        assert_eq!(moveresize_data(Some((100, 80)), None, None), [10 | 0x300 | 0x2000, 100, 80, 0, 0]);
+        // Resize only.
+        assert_eq!(moveresize_data(None, Some(640), Some(420)), [10 | 0xC00 | 0x2000, 0, 0, 640, 420]);
+        // Negative coordinates survive as their two's-complement bits.
+        assert_eq!(moveresize_data(Some((-5, 0)), Some(1), None)[1] as i32, -5);
+    }
 }

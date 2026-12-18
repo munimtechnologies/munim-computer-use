@@ -391,7 +391,13 @@ fn start(app: &Installed, extra: &[String]) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn()
-        .map(|_| ())
+        // Reap it when it exits: a child nobody waits for stays a zombie under
+        // this server, listed by ps and holding its pid, for the server's life.
+        .map(|mut child| {
+            let _ = std::thread::Builder::new().name("launched-app-reaper".into()).spawn(move || {
+                let _ = child.wait();
+            });
+        })
         .map_err(|error| DesktopError::new(format!("could not start {}: {error}", app.name)))
 }
 

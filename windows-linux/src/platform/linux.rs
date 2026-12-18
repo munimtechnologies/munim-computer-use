@@ -523,6 +523,34 @@ impl LinuxDesktop {
         })
     }
 
+    /// Select a row or cell through its container's Selection interface (a GTK
+    /// tree view selects the row that holds the cell), without any input.
+    fn select_in_parent(&self, element: &ElementRef, id: u32) -> Result<String> {
+        let proxy = self.proxy(element)?;
+        let index = block_on(proxy.get_index_in_parent())
+            .map_err(|error| DesktopError::new(format!("could not tell where e{id} sits in its list: {error}")))?;
+        let parent = block_on(proxy.parent())
+            .map_err(|error| DesktopError::new(format!("e{id} has no parent to select it in: {error}")))?;
+        let parent = ElementRef {
+            bus: parent.name().map(|name| name.to_string()).unwrap_or_else(|| element.bus.clone()),
+            path: parent.path().to_string(),
+        };
+        let selection = block_on(
+            atspi::proxy::selection::SelectionProxy::builder(self.bus()?.connection())
+                .destination(parent.bus.clone())
+                .and_then(|builder| builder.path(parent.path.clone()))
+                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .map_err(|_| DesktopError::new("no Selection interface on its list"))?;
+        match block_on(selection.select_child(index)) {
+            Ok(true) => Ok(format!("selected e{id}")),
+            Ok(false) => Err(DesktopError::new(format!("its list refused to select e{id}"))),
+            Err(_) => Err(DesktopError::new("no Selection interface on its list")),
+        }
+    }
+
     fn point_coordinates(&self, target: Point) -> Result<(f64, f64)> {
         match target {
             Point::Screen(x, y) => {
@@ -882,6 +910,7 @@ impl LinuxDesktop {
                 | Role::PasswordText
                 | Role::RadioButton
                 | Role::Slider
+                | Role::SpinButton
                 | Role::Text
                 | Role::ToggleButton
                 | Role::TreeItem
@@ -1495,6 +1524,15 @@ impl Desktop for LinuxDesktop {
             // is a double-click (Thunar opens the file). A single click
             // selects, so it goes through the pointer like a person's would.
             let cell = self.registry.get(&id).is_some_and(|(_, recorded)| recorded.role == "TableCell");
+            // A text field's action does not move keyboard focus, which is what
+            // a click on it is for: focus it, so typing that follows lands there.
+            let field = self.registry.get(&id).is_some_and(|(_, recorded)| matches!(recorded.role.as_str(), "Text" | "Entry" | "PasswordText"));
+            if click_count <= 1 && field && self.grab_focus(&reference).unwrap_or(false) {
+                if let Ok((x, y)) = self.center(&reference) {
+                    AgentCursor::shared().press(x, y);
+                }
+                return Ok(format!("focused e{id}"));
+            }
             if click_count <= 1 && !cell {
                 // Wait for the agent pointer to land before invoking, matching Win/Mac.
                 // Skip native Wayland — AT-SPI bounds are window-relative and would mis-fly.
@@ -1662,6 +1700,13 @@ impl Desktop for LinuxDesktop {
         let menu = |name: &str| name.contains("menu") || name.contains("popup");
         let selector = |name: &str| name.contains("select");
         let value = self.value_proxy(&reference).filter(|proxy| block_on(proxy.current_value()).is_ok());
+        let states = self.proxy(&reference).ok().and_then(|proxy| block_on(proxy.get_state()).ok());
+        // GTK 3 reports an expander as a toggle button with the expandable state,
+        // and no expand action: its press opens or closes it.
+        let expandable = states.as_ref().is_some_and(|state| state.contains(State::Expandable));
+        let expanded = states.as_ref().is_some_and(|state| state.contains(State::Expanded));
+        // A row picked through its table or list's Selection interface.
+        let selectable_row = matches!(role, Role::TableCell | Role::ListItem | Role::TreeItem | Role::PageTab | Role::TableRow);
         let mut supported = Vec::new();
         if has(&pressable) {
             supported.push(ElementAction::Press);
@@ -1669,16 +1714,16 @@ impl Desktop for LinuxDesktop {
         if has(&|name| name.contains("toggle")) || (toggleable && has(&pressable)) {
             supported.push(ElementAction::Toggle);
         }
-        if has(&expander) {
+        if has(&expander) || (expandable && has(&pressable)) {
             supported.push(ElementAction::Expand);
         }
-        if has(&collapser) {
+        if has(&collapser) || (expandable && has(&pressable)) {
             supported.push(ElementAction::Collapse);
         }
         if has(&menu) {
             supported.push(ElementAction::ShowMenu);
         }
-        if has(&selector) {
+        if has(&selector) || selectable_row {
             supported.push(ElementAction::Select);
         }
         if value.is_some() {
@@ -1703,9 +1748,34 @@ impl Desktop for LinuxDesktop {
                     Err(unsupported())
                 }
             }
+            ElementAction::Expand | ElementAction::Collapse
+                if expandable && !(if action == ElementAction::Expand { has(&expander) } else { has(&collapser) }) =>
+            {
+                let want = action == ElementAction::Expand;
+                if expanded == want {
+                    return Ok(format!("e{id} is already {}", if want { "expanded" } else { "collapsed" }));
+                }
+                match self.run_named_action(&reference, pressable) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => return Err(error),
+                    None => return Err(unsupported()),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let now = self.proxy(&reference).ok().and_then(|proxy| block_on(proxy.get_state()).ok())
+                    .map(|state| state.contains(State::Expanded));
+                match now {
+                    Some(state) if state != want => Err(DesktopError::new(format!(
+                        "pressed e{id} to {} it, but it is still {}", action.name(), if state { "expanded" } else { "collapsed" }
+                    ))),
+                    _ => Ok(format!("{} e{id}", action.past())),
+                }
+            }
             ElementAction::Expand => run(&expander),
             ElementAction::Collapse => run(&collapser),
             ElementAction::ShowMenu => run(&menu),
+            ElementAction::Select if !has(&selector) && selectable_row => self.select_in_parent(&reference, id).map_err(|error| {
+                if error.to_string().contains("no Selection") { unsupported() } else { error }
+            }),
             ElementAction::Select => run(&selector),
             ElementAction::Increment | ElementAction::Decrement => {
                 let proxy = value.ok_or_else(unsupported)?;
@@ -1767,8 +1837,10 @@ impl Desktop for LinuxDesktop {
             // A GTK menu lists its items under a Menu child of the item.
             let mut items: Vec<ElementRef> = Vec::new();
             for child in self.children_of(&container) {
-                let (role, _) = self.role_and_name(&child);
-                if role == Role::Menu && index > 0 {
+                let (role, child_name) = self.role_and_name(&child);
+                // GTK 3 gives an item that opens a submenu the role Menu too, so
+                // only an unnamed Menu is the container of a level's items.
+                if role == Role::Menu && index > 0 && child_name.is_empty() {
                     items.extend(self.children_of(&child));
                 } else {
                     items.push(child);
