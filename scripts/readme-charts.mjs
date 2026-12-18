@@ -59,9 +59,9 @@ ${body}
 // folder of N files, text only where the server has a switch for it. Every
 // server stays running and they take turns call by call in a reshuffled order,
 // so a busy moment on a shared machine lands on all of them alike; median of
-// 12 passes (10 on Linux). Tokens are characters / 4. Measured 17 December
-// 2026 with 0.19.0 against each competitor's latest release; the README's
-// tables carry the same numbers.
+// 12 passes (10 on Linux; 6 for macOS at 20,000 files, see the README).
+// Tokens are characters / 4. Measured 17 December 2026 with 0.20.0 against
+// each competitor's latest release; the README's tables carry the same numbers.
 const SIZES = [100, 1000, 5000, 20000];
 const SCALE_RUNS = {
   windows: {
@@ -69,23 +69,24 @@ const SCALE_RUNS = {
     title: "Windows 11 · File Explorer",
     note: "Windows 11 laptop (Ryzen 9 5900HX).",
     series: [
-      { name: "munim-computer-use 0.19.0", short: "munim", ms: [171, 154, 163, 148], tokens: [2917, 2921, 2921, 2924] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [275, 241, 279, 239], tokens: [5882, 5885, 5885, 5888] },
-      { name: "Windows-MCP 0.9.1", short: "Windows-MCP", ms: [1163, 1085, 1107, 997], tokens: [5435, 5434, 5265, 5408] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [907, 813, 840, 702], tokens: [12582, 12584, 12584, 12587] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [3161, 2874, 2952, 2772], tokens: [8786, 8793, 8793, 8796] },
+      { name: "munim-computer-use 0.20.0", short: "munim", ms: [94, 95, 95, 95], tokens: [2918, 2920, 2921, 2924] },
+      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [157, 157, 161, 155], tokens: [5882, 5885, 5886, 5888] },
+      { name: "Windows-MCP 0.9.1", short: "Windows-MCP", ms: [612, 659, 645, 661], tokens: [5404, 5403, 5406, 5409] },
+      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [496, 496, 492, 478], tokens: [12582, 12584, 12584, 12587] },
+      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1885, 1752, 1744, 1736], tokens: [8786, 8793, 8790, 8792] },
     ],
   },
   macos: {
     file: "chart-scale-macos",
     title: "macOS 27 · Finder (list view)",
     note: "MacBook Air (M1), macOS 27.2.1.",
+    median: "6–12",
     series: [
-      { name: "munim-computer-use 0.19.0", short: "munim", ms: [56, 54, 78, 144], tokens: [979, 980, 980, 982] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [164, 155, 200, 358], tokens: [2332, 2334, 2334, 2335] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [1440, 1324, 1289, 2262], tokens: [22384, 22386, 22386, 22386] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1398, 12138, 14944, 22447], tokens: [2420, 16626, 20180, 20181] },
-      { name: "MacOS-MCP 0.4.7", short: "MacOS-MCP", ms: [592, 4923, 23988, 121085], tokens: [2563, 2563, 2563, 2554] },
+      { name: "munim-computer-use 0.20.0", short: "munim", ms: [51, 57, 79, 158], tokens: [979, 980, 981, 979] },
+      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [129, 176, 200, 423], tokens: [2333, 2334, 2334, 2335] },
+      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [1203, 1346, 1181, 2302], tokens: [22384, 22386, 22386, 22386] },
+      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1106, 10143, 12926, 22637], tokens: [2421, 16626, 20180, 19786] },
+      { name: "MacOS-MCP 0.4.7", short: "MacOS-MCP", ms: [516, 4324, 20282, 128310], tokens: [2553, 2553, 2553, 2563] },
     ],
   },
   linux: {
@@ -93,10 +94,10 @@ const SCALE_RUNS = {
     title: "Linux · Thunar (details view)",
     note: "Ubuntu in WSL 2 on the same laptop, X11 (Xvfb 1920×1080).",
     series: [
-      { name: "munim-computer-use 0.19.0", short: "munim", ms: [348, 318, 403, 377], tokens: [1268, 1269, 1269, 1270] },
-      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [1064, 415, 431, 438], tokens: [5544, 2384, 2384, 2384] },
-      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [1571, 1263, 1325, 1320], tokens: [28670, 28670, 28670, 28671] },
-      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [1623, 474, 466, 490], tokens: [12078, 4570, 4570, 4571] },
+      { name: "munim-computer-use 0.20.0", short: "munim", ms: [200, 212, 267, 238], tokens: [1268, 1269, 1269, 1270] },
+      { name: "Cua Driver 0.76.7", short: "Cua Driver", ms: [633, 292, 304, 293], tokens: [5660, 2384, 2384, 2384] },
+      { name: "computer-use-mcp 8.0.1 (zavora)", short: "zavora", ms: [871, 897, 910, 881], tokens: [28670, 28670, 28670, 28671] },
+      { name: "open-computer-use 1.1.7", short: "open-computer-use", ms: [900, 292, 296, 300], tokens: [12078, 4570, 4570, 4571] },
     ],
   },
 };
@@ -137,7 +138,7 @@ function scaleChart(t, mode, run) {
   ];
   const H = top + panels.length * plotH + gapH + 40;
   let body = text(20, 30, `Reading a window as the folder grows: ${run.title}`, { fill: t.ink, size: 16, weight: 600 });
-  body += text(20, 50, `Each server's read tool on a folder of 100 to 20,000 files; servers take turns, median of 10–12 warm calls. ${run.note}`, { fill: t.ink2, size: 12 });
+  body += text(20, 50, `Each server's read tool on a folder of 100 to 20,000 files; servers take turns, median of ${run.median ?? "10–12"} warm calls. ${run.note}`, { fill: t.ink2, size: 12 });
   body += text(20, 66, "Lower is better on both panels. A flat line means the server reads only what is on screen, however big the folder.", { fill: t.ink2, size: 12 });
   runs.forEach((s, i) => {
     const lx0 = 20 + (i % 3) * 250, ly = 92 + Math.floor(i / 3) * 20;
