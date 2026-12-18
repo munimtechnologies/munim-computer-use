@@ -5587,6 +5587,66 @@ let toolDefs: [[String: Any]] = [
         ],
     ],
     [
+        "name": "speak",
+        "description": "Say something out loud on this computer with the system's text-to-speech voice, to talk to the person at the computer while you work (a short status, a question before you continue). Sends no input to any app. Pair with listen for a spoken reply.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "text": [
+                    "type": "string",
+                    "description": "What to say (at most 1000 characters)",
+                ],
+                "voice": [
+                    "type": "string",
+                    "description": "Voice name or language code such as en-US (default: the system voice)",
+                ],
+                "rate": [
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 2,
+                    "description": "Speaking rate relative to normal (default 1)",
+                ],
+                "wait": [
+                    "type": "boolean",
+                    "description": "Return only after speaking ends (default true)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Speak",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false,
+        ],
+    ],
+    [
+        "name": "listen",
+        "description": "Listen to the person at the computer through the microphone and return what they said as text, for a spoken instruction or a spoken answer to a question (ask with speak first). Recognition runs on this computer. It stops after a pause in speech or at timeout_seconds. The first use may ask the user for microphone and speech-recognition permission. macOS and Windows; on Linux it returns an error.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "timeout_seconds": [
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "description": "Longest time to listen (default 10)",
+                ],
+                "language": [
+                    "type": "string",
+                    "description": "Language code such as en-US (default: the system language)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Listen",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false,
+        ],
+    ],
+    [
         "name": "wait",
         "description": "Pause before the next action so the UI can catch up: page loads, animations, dialogs opening, apps launching. Follow with get_app_state or screenshot to confirm the new state instead of guessing. Sends no input.",
         "inputSchema": [
@@ -5647,6 +5707,77 @@ let toolDefs: [[String: Any]] = [
             "destructiveHint": true,
             "idempotentHint": false,
             "openWorldHint": true,
+        ],
+    ],
+    [
+        "name": "run_script",
+        "description": "Run a short JavaScript program that calls this server's tools, for loops and branches that would otherwise cost a round trip each: retry until something appears, walk every row of a list, fill a table. Inside, call(tool, args) runs one tool with exactly the checks a direct call gets and returns {text, isError}; log(...) adds a line to the result; the script's return value (JSON) ends the result. Images from screenshots are attached to the result, at most four. The script has no file, network or process access, cannot call run_script or run_steps, stops at max_calls tool calls or timeout_ms, and stops at once when the user presses Escape twice.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "script": [
+                    "type": "string",
+                    "description": "JavaScript function body, e.g. for (let i = 0; i < 5; i++) { const r = call('wait_for', {app: 'Mail', query: 'Inbox', timeout_ms: 2000}); if (!r.isError) return 'ready'; } return 'gave up';",
+                ],
+                "max_calls": [
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "description": "Most tool calls the script may make (default 100)",
+                ],
+                "timeout_ms": [
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 120000,
+                    "description": "Stop the script after this many milliseconds (default 30000)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Run script",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true,
+        ],
+    ],
+    [
+        "name": "start_recording",
+        "description": "Start recording what the agent does: every tool call after this one is written to a folder with its arguments, result and timing, and (with screenshots, the default) a screenshot of the app or tab it acted on, until stop_recording. stop_recording also writes the actions as a run_steps list that can be replayed. Use it to show the user what was done, to debug a run, or to turn a working run into a repeatable one. Passwords never reach a recording: credentials prompts are recorded without values and password fields refuse typing anyway.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "dir": [
+                    "type": "string",
+                    "description": "Folder to write into (created if needed). Default: recordings/<date-time> in the server's support directory.",
+                ],
+                "screenshots": [
+                    "type": "boolean",
+                    "description": "Capture a screenshot after each action (default true)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Start recording",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false,
+        ],
+    ],
+    [
+        "name": "stop_recording",
+        "description": "Stop the recording started by start_recording and write its summary: steps.json (every call with its result and timing), replay.json (the actions as a run_steps list) and the screenshots. Returns the folder and what it holds.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [:] as [String: Any],
+        ],
+        "annotations": [
+            "title": "Stop recording",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
         ],
     ],
     [
@@ -6765,6 +6896,78 @@ let toolDefs: [[String: Any]] = [
             "title": "Attach files in browser",
             "readOnlyHint": false,
             "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        ],
+    ],
+    [
+        "name": "browser_download",
+        "description": "Download a file from one of the agent's tabs into the user's Downloads folder and wait for it to finish: the link at a browser_snapshot index (its href, or, for a button that starts a download, by pressing it), or a url. The result gives the saved path, size and type. Chrome's own safety checks apply: a download Chrome flags as dangerous is not kept, and nothing is opened. The user's site rules apply to where the file comes from.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "session_id": [
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+                ],
+                "tab_id": [
+                    "type": "integer",
+                    "description": "tab_id of one of the agent's tabs, from browser_open_tab or browser_list_tabs",
+                ],
+                "index": [
+                    "type": "integer",
+                    "description": "Link or button to download from, by browser_snapshot index",
+                ],
+                "url": [
+                    "type": "string",
+                    "description": "Address to download instead of an index",
+                ],
+                "filename": [
+                    "type": "string",
+                    "description": "File name to save as inside Downloads (no folders; default: the server's name)",
+                ],
+                "timeout_ms": [
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 300000,
+                    "description": "How long to wait for the download to finish (default 60000)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "Download file",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true,
+        ],
+    ],
+    [
+        "name": "browser_list_downloads",
+        "description": "List the downloads the agent started, newest last, with their saved path, size, state (in progress, complete, interrupted with why, or blocked as dangerous) and where they came from. Read-only.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "session_id": [
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Stable task or thread ID. Pass the same value on every browser call for this task. Different IDs isolate tabs and cleanup within one MCP process. Omit for the default process session.",
+                ],
+                "limit": [
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "At most this many (default 20)",
+                ],
+            ],
+        ],
+        "annotations": [
+            "title": "List downloads",
+            "readOnlyHint": true,
+            "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false,
         ],
