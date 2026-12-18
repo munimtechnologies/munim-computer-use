@@ -22,6 +22,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const extDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-ext-"));
 fs.cpSync(new URL("../chrome-extension", import.meta.url).pathname, extDir, { recursive: true });
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "cu-prof-"));
+// Downloads land in a scratch folder, never the user's own Downloads.
+const downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-dl-"));
+fs.mkdirSync(path.join(profile, "Default"), { recursive: true });
+fs.writeFileSync(path.join(profile, "Default", "Preferences"),
+  JSON.stringify({ download: { default_directory: downloadDir, prompt_for_download: false, directory_upgrade: true } }));
 
 const PAGE_A = `<!doctype html><title>Probe A</title><body style="margin:0;font:16px sans-serif">
 <h1>Probe page</h1>
@@ -33,6 +38,8 @@ const PAGE_A = `<!doctype html><title>Probe A</title><body style="margin:0;font:
   <div id="dst" style="width:200px;height:120px;background:#eed" role="region" aria-label="Done column">Done column</div>
 </div>
 <p id="dropout">not dropped</p>
+<a href="/file.txt" id="getfile">Get the report</a>
+<button id="blobdl">Export CSV</button>
 <div id="feed"></div>
 <a href="/b" id="link">to page B</a>
 <script>
@@ -46,10 +53,12 @@ const PAGE_A = `<!doctype html><title>Probe A</title><body style="margin:0;font:
   let n = 0; const more = () => { for (let i = 0; i < 30; i++) { const d = document.createElement('div'); d.textContent = 'Item ' + (++n); d.style.height = '40px'; feed.append(d); } };
   more(); addEventListener('scroll', () => { if (innerHeight + scrollY > document.body.scrollHeight - 200 && n < 150) more(); });
   console.log('hello log', 42); console.info('an info'); console.warn('a warning'); console.error('an error'); console.debug('dbg');
+  blobdl.addEventListener('click', () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['a,b\\n1,2\\n'], { type: 'text/csv' })); a.download = 'export.csv'; document.body.append(a); a.click(); a.remove(); });
   fetch('/api/items?token=SECRET').then(r => r.json()).then(j => window.items = j);
 </script></body>`;
 const PAGE_B = `<!doctype html><title>Probe B</title><body><h1>Page B</h1></body>`;
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith("/file.txt")) { res.setHeader("content-type", "text/plain"); res.setHeader("content-disposition", 'attachment; filename="report.txt"'); return res.end("quarterly report\n"); }
   if (req.url.startsWith("/api/items")) { res.setHeader("content-type", "application/json"); return res.end(JSON.stringify({ items: [1, 2, 3], name: "probe" })); }
   res.setHeader("content-type", "text/html");
   res.end(req.url.startsWith("/b") ? PAGE_B : PAGE_A);
@@ -222,6 +231,27 @@ await check("navigate url, back, forward, reload, errors", async () => {
   const tab = await sweval(`chrome.tabs.get(${tabId}).then(t => t.url)`);
   assert.match(tab, /\/b$/);
 });
+await check("downloads: link by index, page-made blob by button, url, list", async () => {
+  await call("navigate", { tabId, url: base + "/" });
+  await sleep(800);
+  const page = await call("snapshot", { tabId });
+  const at = (re) => page.elements.find((e) => re.test(`${e.tag} ${e.label}`))?.i;
+  const link = await call("download", { tabId, index: at(/Get the report/) });
+  assert.ok(!link.error, link.error);
+  assert.match(link.text, /downloaded report\.txt .* to .*report\.txt/, link.text);
+  assert.equal(fs.readFileSync(link.path, "utf8"), "quarterly report\n");
+  assert.ok(link.path.startsWith(downloadDir), link.path);
+  const blob = await call("download", { tabId, index: at(/Export CSV/) });
+  assert.ok(!blob.error, blob.error);
+  assert.match(blob.text, /downloaded export.*\.csv/, blob.text);
+  const named = await call("download", { tabId, url: base + "/file.txt", filename: "renamed.txt" });
+  assert.match(named.text ?? named.error, /downloaded renamed\.txt/);
+  const bad = await call("download", { tabId, url: base + "/file.txt", filename: "../escape.txt" });
+  assert.match(bad.error, /plain file name/);
+  const list = await call("list_downloads", {});
+  assert.match(list.text, /downloads the agent started: 3/, list.text);
+  results.push("  downloads:\n    " + list.text.split("\n").join("\n    "));
+});
 await check("click count / button validation", async () => {
   const r = await call("click", { tabId, x: 10, y: 10, clickCount: 4 });
   assert.match(r.error, /click_count must be 1, 2 or 3/);
@@ -234,5 +264,6 @@ socket.close();
 chrome.kill();
 server.close();
 try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+try { fs.rmSync(downloadDir, { recursive: true, force: true }); } catch {}
 fs.rmSync(extDir, { recursive: true, force: true });
 process.exit(results.some((r) => r.startsWith("FAIL")) ? 1 : 0);

@@ -5674,6 +5674,147 @@ async function evaluateInTab(tabId, p) {
   return { text: `${res?.result?.type ?? "value"}: ${cut ? json.slice(0, maxChars) + `… (${json.length} characters, cut at ${maxChars})` : json}` };
 }
 
+// ── 0.20: downloads ─────────────────────────────────────────────────────────
+//
+// Downloads go to the user's Downloads folder through chrome.downloads, with
+// Chrome's own safety checks: a file Chrome flags as dangerous is cancelled,
+// never accepted, and nothing is ever opened. The agent's downloads are
+// remembered (per client, for this service worker's life) for
+// browser_list_downloads.
+
+/** downloadId → { clientId, tabId, at, source } */
+const agentDownloads = new Map();
+const DOWNLOAD_KEEP = 200;
+
+const DOWNLOAD_TARGET_JS = (index) => `(() => {
+  const dom = (${pageDomInPage.toString()})();
+  const el = dom.byIndex(${index});
+  if (!el) return { ok: false, reason: 'element ${index} is no longer on the page' };
+  const link = el.closest('a[href],area[href]');
+  const label = String(el.getAttribute('aria-label') || el.innerText || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+  return { ok: true, href: link ? link.href : null, name: link ? link.getAttribute('download') : null,
+    tag: el.tagName.toLowerCase(), label };
+})()`;
+
+function checkFilename(name) {
+  if (name === undefined) return undefined;
+  if (typeof name !== "string" || !name.trim() || name.length > 200 || /[\\/]/.test(name) || name === "." || name === ".." ||
+      /[<>:"|?*\u0000-\u001f]/.test(name)) {
+    throw new Error("filename must be a plain file name (no folders or special characters), at most 200 characters");
+  }
+  return name.trim();
+}
+
+const downloadItem = async (id) => (await chrome.downloads.search({ id }))[0];
+
+function describeDownload(item) {
+  const name = item.filename ? item.filename.split(/[\\/]/).pop() : "(unnamed)";
+  const size = sizeText(item.fileSize > 0 ? item.fileSize : item.totalBytes);
+  const state = item.state === "complete" ? "complete"
+    : item.state === "interrupted" ? `interrupted (${item.error || "unknown"})`
+    : item.danger && !["safe", "accepted"].includes(item.danger) ? `held by Chrome as ${item.danger}`
+    : item.totalBytes > 0 ? `in progress, ${Math.round((100 * item.bytesReceived) / item.totalBytes)}%` : "in progress";
+  return { name, size, state, path: item.filename || "", source: redactUrl(item.finalUrl || item.url) };
+}
+
+/** Wait for a download to end, cancelling it if Chrome calls it dangerous. */
+async function settleDownload(id, deadline) {
+  while (true) {
+    const item = await downloadItem(id);
+    if (!item) throw new Error("the download disappeared (it was removed from Chrome's list)");
+    if (item.danger && !["safe", "accepted"].includes(item.danger) && item.state !== "complete") {
+      await chrome.downloads.cancel(id).catch(() => {});
+      return { item, blocked: item.danger };
+    }
+    if (item.state !== "in_progress" || Date.now() >= deadline) return { item };
+    await sleep(250);
+  }
+}
+
+async function downloadInTab(clientId, p) {
+  const timeout = p.timeoutMs ?? 60000;
+  if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 300000) throw new Error("timeout_ms must be an integer from 1000 to 300000");
+  const filename = checkFilename(p.filename);
+  if ((p.index === undefined) === (p.url === undefined)) throw new Error("give index (from browser_snapshot) or url, not both");
+  const start = Date.now();
+  let id;
+  let source;
+  if (p.url !== undefined) {
+    if (typeof p.url !== "string" || !/^(https?|data):/i.test(p.url)) throw new Error("url must be an http, https or data address");
+    await checkSite(clientId, p.url, p.sites, "download from");
+    source = p.url;
+  } else {
+    if (!Number.isInteger(p.index) || p.index < 0) throw new Error("index must be an element index from browser_snapshot");
+    const frame = await liveFrameForIndex(p.tabId, p.index, p);
+    const found = await evaluateValue(p.tabId, DOWNLOAD_TARGET_JS(p.index), "could not read the element", frame);
+    if (!found.ok) throw new Error(found.reason);
+    if (found.href && /^(https?|data):/i.test(found.href)) {
+      await checkSite(clientId, found.href, p.sites, "download from");
+      source = found.href;
+    } else {
+      // A button (or a blob: link) that makes the page start the download:
+      // press it and take the download Chrome creates within a few seconds.
+      const created = new Promise((resolve) => {
+        const timer = setTimeout(() => { chrome.downloads.onCreated.removeListener(seen); resolve(null); }, 10000);
+        function seen(item) {
+          clearTimeout(timer);
+          chrome.downloads.onCreated.removeListener(seen);
+          resolve(item);
+        }
+        chrome.downloads.onCreated.addListener(seen);
+      });
+      noteAgentInput(clientId, p.tabId);
+      await clickElement(p.tabId, p.index, p);
+      const item = await created;
+      if (!item) throw new Error(`pressing [${p.index}] did not start a download within 10 s; nothing was saved`);
+      id = item.id;
+      const from = item.finalUrl || item.url;
+      if (/^https?:/i.test(from)) {
+        try {
+          await checkSite(clientId, from, p.sites, "download from");
+        } catch (error) {
+          await chrome.downloads.cancel(id).catch(() => {});
+          await chrome.downloads.erase({ id }).catch(() => {});
+          throw error;
+        }
+      }
+    }
+  }
+  if (id === undefined) {
+    id = await chrome.downloads.download({ url: source, conflictAction: "uniquify", saveAs: false, ...(filename ? { filename } : {}) });
+  }
+  agentDownloads.set(id, { clientId, tabId: p.tabId, at: Date.now() });
+  while (agentDownloads.size > DOWNLOAD_KEEP) agentDownloads.delete(agentDownloads.keys().next().value);
+  const { item, blocked } = await settleDownload(id, start + timeout);
+  const d = describeDownload(item);
+  if (blocked) {
+    throw new Error(`Chrome flagged the download from ${d.source} as ${blocked}, so it was cancelled and not kept. Nothing was opened`);
+  }
+  if (item.state === "interrupted") throw new Error(`the download from ${d.source} was interrupted (${item.error || "unknown reason"})`);
+  if (item.state !== "complete") {
+    return { text: `still downloading ${d.name} after ${Math.round(timeout / 1000)} s (${d.state}); browser_list_downloads shows how it ends`, id };
+  }
+  return { text: `downloaded ${d.name} (${d.size}${item.mime ? `, ${item.mime}` : ""}) to ${d.path} from ${d.source}`, id, path: d.path };
+}
+
+async function listDownloads(clientId, p) {
+  const limit = p.limit ?? 20;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("limit must be an integer from 1 to 100");
+  const mine = [...agentDownloads.entries()].filter(([, entry]) => entry.clientId === clientId).slice(-limit);
+  const now = Date.now();
+  const lines = [];
+  for (const [id, entry] of mine) {
+    const item = await downloadItem(id);
+    if (!item) {
+      lines.push(`#${id}  removed from Chrome's list`);
+      continue;
+    }
+    const d = describeDownload(item);
+    lines.push(`#${id}  ${d.state}  ${d.size}  ${agoText(now - entry.at)} ago  ${d.path || d.name}  from ${d.source}`);
+  }
+  return { text: [`downloads the agent started: ${lines.length}, oldest first`, ...(lines.length ? lines : ["(none)"])].join("\n") };
+}
+
 const handlers = {
   ping: async () => ({ pong: true }),
   open_tab: async (p) => {
@@ -5883,6 +6024,13 @@ const handlers = {
     await checkTab(clientId, p.tabId, p.sites, "run code in");
     return evaluateInTab(p.tabId, p);
   },
+  download: async (p) => {
+    const clientId = requireClientId(p);
+    assertOwned(clientId, p.tabId);
+    await checkTab(clientId, p.tabId, p.sites, "download from");
+    return downloadInTab(clientId, p);
+  },
+  list_downloads: async (p) => listDownloads(requireClientId(p), p),
   request_credentials: async (p) => {
     const clientId = requireClientId(p);
     assertOwned(clientId, p.tabId);
