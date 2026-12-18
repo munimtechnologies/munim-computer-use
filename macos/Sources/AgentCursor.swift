@@ -1,5 +1,7 @@
 import AppKit
+import CryptoKit
 import Foundation
+import Security
 
 // The agent's own pointer.
 //
@@ -448,26 +450,33 @@ final class AgentCursor {
     }
 }
 
-/// Builds or locates the overlay `.app` next to the MCP binary (or under
-/// Application Support for a bare SwiftPM build).
-private enum OverlayBundle {
+/// Finds or builds the overlay `.app` the pointer runs from.
+///
+/// Launch Services refuses a bundle whose signature does not cover it, and
+/// Gatekeeper says so to the person at the screen: "MunimAgentCursor.app is
+/// damaged and can't be opened" (#122). A copied binary keeps the signature it
+/// was given as a lone file, which binds no Info.plist and seals no resources,
+/// so every bundle used here is either shipped sealed or sealed by us.
+enum OverlayBundle {
+    /// Holds a fingerprint of the binary and Info.plist a bundle was built from.
+    private static let stampName = "munim-overlay-source"
+
     static func ensureApp() -> URL? {
         let fm = FileManager.default
-        let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let selfURL = sourceExecutable()
 
-        // Staged artifact: `…/munim-computer-use/MunimAgentCursor.app` beside the binary.
-        let sibling = selfURL.deletingLastPathComponent().appendingPathComponent(overlayAppName)
-        if isValidApp(sibling) {
-            do {
-                try refreshExecutable(in: sibling, from: selfURL)
-                return sibling
-            } catch {
-                return isValidApp(sibling) ? sibling : nil
-            }
+        // Shipped beside the binary (an embedding app's signed bundle, or one a
+        // person put there): used exactly as shipped while its signature holds.
+        // Copying our bytes into it would break that seal.
+        let sibling = selfURL.deletingLastPathComponent().appendingPathComponent(overlayAppName, isDirectory: true)
+        if hasBundleLayout(sibling) {
+            if isSealed(sibling) { return sibling }
+            fputs("munim-computer-use: agent cursor: \(sibling.path) is not validly signed; "
+                + "using a sealed copy in the support directory\n", stderr)
         }
 
-        // Dev / unsigned: materialise under the support directory (Application
-        // Support) so Launch Services sees a stable path across rebuilds.
+        // Otherwise build one in the support directory, where Launch Services
+        // sees a stable path across rebuilds.
         let dir = Identity.current.supportDirectory
         let appURL = dir.appendingPathComponent(overlayAppName, isDirectory: true)
         do {
@@ -475,71 +484,133 @@ private enum OverlayBundle {
             try materialize(at: appURL, executable: selfURL)
             return appURL
         } catch {
-            return nil
+            fputs("munim-computer-use: agent cursor: could not build \(appURL.path) (\(error.localizedDescription))\n", stderr)
+            return hasBundleLayout(appURL) ? appURL : nil
         }
     }
 
-    private static func isValidApp(_ appURL: URL) -> Bool {
-        let fm = FileManager.default
-        let exe = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent(overlayExecutableName)
-        let plist = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("Info.plist")
-        return fm.fileExists(atPath: exe.path) && fm.fileExists(atPath: plist.path)
+    /// The installed binary. argv[0] names it even after `PrivateExecutable`
+    /// re-executes from a private copy; a bare command name falls back to the
+    /// running image.
+    private static func sourceExecutable() -> URL {
+        let named = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        if FileManager.default.isExecutableFile(atPath: named.path) { return named }
+        return Bundle.main.executableURL?.resolvingSymlinksInPath() ?? named
     }
 
+    private static func hasBundleLayout(_ appURL: URL) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: executableURL(in: appURL).path)
+            && fm.fileExists(atPath: contentsURL(of: appURL).appendingPathComponent("Info.plist").path)
+    }
+
+    private static func contentsURL(of appURL: URL) -> URL {
+        appURL.appendingPathComponent("Contents", isDirectory: true)
+    }
+
+    private static func executableURL(in appURL: URL) -> URL {
+        contentsURL(of: appURL)
+            .appendingPathComponent("MacOS", isDirectory: true)
+            .appendingPathComponent(overlayExecutableName)
+    }
+
+    private static func stampURL(in appURL: URL) -> URL {
+        contentsURL(of: appURL)
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent(stampName)
+    }
+
+    /// What `codesign --verify --strict` checks: the executable's signature,
+    /// a bound Info.plist and sealed resources, for every architecture.
+    static func isSealed(_ appURL: URL) -> Bool {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &code) == errSecSuccess, let code else {
+            return false
+        }
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures)
+            | UInt32(kSecCSStrictValidate) | UInt32(kSecCSCheckNestedCode))
+        return SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess
+    }
+
+    /// Keeps the bundle at `appURL` if it was built from this binary and is
+    /// still sealed; otherwise builds a new one and swaps it in whole.
     private static func materialize(at appURL: URL, executable: URL) throws {
         let fm = FileManager.default
-        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
-        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
-        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
-
-        let plistURL = contents.appendingPathComponent("Info.plist")
-        if !fm.fileExists(atPath: plistURL.path) {
-            try overlayInfoPlist().write(to: plistURL, atomically: true, encoding: .utf8)
+        let plist = overlayInfoPlist()
+        let stamp = try fingerprint(executable: executable, plist: plist)
+        if hasBundleLayout(appURL),
+           (try? String(contentsOf: stampURL(in: appURL), encoding: .utf8)) == stamp,
+           isSealed(appURL)
+        {
+            return
         }
 
-        try refreshExecutable(in: appURL, from: executable)
+        // Assembled and sealed beside the destination, then swapped in, so
+        // another session launching the overlay never sees a half-built or
+        // half-signed bundle.
+        let staging = appURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(overlayExecutableName).\(getpid()).\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        let built = staging.appendingPathComponent(overlayAppName, isDirectory: true)
+        let exe = executableURL(in: built)
+        try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: stampURL(in: built).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try plist.write(to: contentsURL(of: built).appendingPathComponent("Info.plist"), atomically: false, encoding: .utf8)
+        try stamp.write(to: stampURL(in: built), atomically: false, encoding: .utf8)
+        try fm.copyItem(at: executable, to: exe)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        // A downloaded binary's quarantine flag travels with the copy; on a
+        // copy signed here it would turn the launch into a Gatekeeper prompt.
+        _ = removexattr(exe.path, "com.apple.quarantine", 0)
+        if !seal(built) {
+            fputs("munim-computer-use: agent cursor: could not sign \(built.path); "
+                + "macOS may call the overlay damaged\n", stderr)
+        }
+        try install(built, at: appURL)
     }
 
-    /// Keep the bundled binary in sync with the running MCP server so a rebuild
-    /// is picked up without a manual wipe of Application Support.
-    private static func refreshExecutable(in appURL: URL, from executable: URL) throws {
-        let fm = FileManager.default
-        let dest = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent(overlayExecutableName)
-        // Skip the copy when we *are* the bundled binary (overlay relaunching).
-        if executable.resolvingSymlinksInPath() == dest.resolvingSymlinksInPath() { return }
+    /// Ad-hoc signs the bundle, which binds its Info.plist and seals its
+    /// resources. The copy loses the Developer ID signature it had as a lone
+    /// file; a locally made bundle needs only a valid one.
+    private static func seal(_ appURL: URL) -> Bool {
+        let codesign = Process()
+        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        codesign.arguments = ["--force", "--sign", "-", appURL.path]
+        codesign.standardInput = FileHandle.nullDevice
+        codesign.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        codesign.standardError = errors
+        do {
+            try codesign.run()
+        } catch {
+            fputs("munim-computer-use: agent cursor: codesign: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+        let output = errors.fileHandleForReading.readDataToEndOfFile()
+        codesign.waitUntilExit()
+        if codesign.terminationStatus != 0 {
+            fputs("munim-computer-use: agent cursor: codesign: \(String(decoding: output, as: UTF8.self))", stderr)
+            return false
+        }
+        return isSealed(appURL)
+    }
 
-        let needsCopy: Bool
-        if !fm.fileExists(atPath: dest.path) {
-            needsCopy = true
-        } else {
-            // Compare size + contents — equal mtimes after a rebuild must not
-            // leave a stale overlay binary in place.
-            let srcData = try Data(contentsOf: executable)
-            let dstData = (try? Data(contentsOf: dest)) ?? Data()
-            needsCopy = srcData != dstData
+    /// Moves `built` to `appURL`, swapping atomically with any bundle there
+    /// (whose leftovers stay in `built`'s staging directory to be removed).
+    private static func install(_ built: URL, at appURL: URL) throws {
+        if rename(built.path, appURL.path) == 0 { return }
+        // rename(2) will not replace a non-empty directory.
+        guard errno == ENOTEMPTY || errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if renamex_np(built.path, appURL.path, UInt32(RENAME_SWAP)) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard needsCopy else { return }
-        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Unique temp name so concurrent MCP sessions cannot clobber each other.
-        let temp = dest.deletingLastPathComponent()
-            .appendingPathComponent(".\(overlayExecutableName).\(getpid()).\(UUID().uuidString).new")
-        defer { try? fm.removeItem(at: temp) }
-        try fm.copyItem(at: executable, to: temp)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: temp.path)
-        // Atomic replace: overwrite dest in place via replaceItem when possible.
-        if fm.fileExists(atPath: dest.path) {
-            _ = try fm.replaceItemAt(dest, withItemAt: temp)
-        } else {
-            try fm.moveItem(at: temp, to: dest)
-        }
+    }
+
+    private static func fingerprint(executable: URL, plist: String) throws -> String {
+        var hasher = SHA256()
+        hasher.update(data: try Data(contentsOf: executable, options: .mappedIfSafe))
+        hasher.update(data: Data(plist.utf8))
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static var overlayDisplayName: String {
