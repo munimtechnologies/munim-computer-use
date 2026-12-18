@@ -167,6 +167,8 @@ pub fn start() {
                 );
                 #[cfg(any(windows, target_os = "linux"))]
                 crate::platform::agent_cursor::AgentCursor::shared().hide();
+                // A speech still playing stops with the agent.
+                crate::voice::stop_speaking();
             }
             was_down = down;
         }

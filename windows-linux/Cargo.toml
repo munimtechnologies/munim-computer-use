@@ -28,6 +28,9 @@ fast_image_resize = "6.1.0"
 # JPEG screenshots: SIMD (AVX2, run-time detected) and RGBA in, about a third
 # of the `image` crate's JPEG encoder time.
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+# run_script: a sandboxed JavaScript engine (QuickJS) with no modules, files,
+# network or processes; scripts reach the computer only through call().
+rquickjs = "=0.15.0"
 
 [target.'cfg(windows)'.dependencies]
 # Friendly wrapper over the UI Automation COM API. Raw `windows` bindings would
