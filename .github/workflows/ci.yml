@@ -57,6 +57,10 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: .
         run: node scripts/run-steps.test.mjs windows-linux/target/debug/munim-computer-use.exe
+      - name: run_script over stdio
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: node scripts/run-script.test.mjs windows-linux/target/debug/munim-computer-use.exe
       - name: MCP protocol eras over stdio (2026-07-28 and legacy)
         if: runner.os == 'Windows'
         working-directory: .
@@ -84,6 +88,9 @@ jobs:
       - name: run_steps over stdio
         working-directory: .
         run: node scripts/run-steps.test.mjs macos/.build/release/munim-computer-use
+      - name: run_script over stdio
+        working-directory: .
+        run: node scripts/run-script.test.mjs macos/.build/release/munim-computer-use
       - name: MCP protocol eras over stdio (2026-07-28 and legacy)
         working-directory: .
         run: node scripts/mcp-protocol.test.mjs macos/.build/release/munim-computer-use

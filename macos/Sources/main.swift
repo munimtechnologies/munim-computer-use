@@ -3688,6 +3688,9 @@ func browserCallTimeout(_ command: String, _ args: [String: Any], sitesAsk: Bool
     if command == "request_credentials" {
         timeout = TimeInterval(min(max((args["timeout_seconds"] as? Int) ?? credentialWaitSeconds, 10), credentialMaxWaitSeconds)) + promptGrace
     }
+    if command == "download" {
+        timeout = TimeInterval(min(max((args["timeout_ms"] as? Int) ?? 60000, 1000), 300_000)) / 1000 + promptGrace
+    }
     // The extension's site approval prompt waits up to two minutes.
     if sitesAsk { timeout = max(timeout, 120 + promptGrace) }
     if args["return_state"] as? Bool == true || args["wait_for_selector"] != nil
@@ -4620,6 +4623,27 @@ func toolBrowserDrag(_ args: [String: Any]) -> String {
     passThrough(&params, args, [("from_index", "fromIndex"), ("from_x", "fromX"), ("from_y", "fromY"),
                                 ("to_index", "toIndex"), ("to_x", "toX"), ("to_y", "toY"), ("steps", "steps")])
     return browserTextCall("drag", params, args, fallback: "dragged in tab \(tabId)")
+}
+
+func toolBrowserDownload(_ args: [String: Any]) -> String {
+    guard let tabId = args["tab_id"] as? Int else { return "error: missing required argument 'tab_id'" }
+    let hasIndex = args["index"] != nil && !(args["index"] is NSNull)
+    let hasUrl = args["url"] != nil && !(args["url"] is NSNull)
+    if !hasIndex && !hasUrl { return "error: give index (from browser_snapshot) or url" }
+    if hasIndex && hasUrl { return "error: give index or url, not both" }
+    var params: [String: Any] = ["tabId": tabId]
+    passThrough(&params, args, [("index", "index"), ("url", "url"), ("filename", "filename"), ("timeout_ms", "timeoutMs")])
+    return bridgeText(browserSessionCall("download", params, args: args)) { payload in
+        ((payload["text"] as? String) ?? "downloaded in tab \(tabId)") + noteSuffix(payload)
+    }
+}
+
+func toolBrowserListDownloads(_ args: [String: Any]) -> String {
+    var params: [String: Any] = [:]
+    passThrough(&params, args, [("limit", "limit")])
+    return bridgeText(browserSessionCall("list_downloads", params, args: args)) { payload in
+        (payload["text"] as? String) ?? "(no downloads)"
+    }
 }
 
 func toolBrowserConsole(_ args: [String: Any]) -> String {
@@ -7396,6 +7420,10 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
     case "clipboard_write": return toolClipboardWrite(args)
     case "browser_open_tab": return toolBrowserOpenTab(args)
     case "browser_list_tabs": return toolBrowserListTabs(args)
+    case "browser_download": return toolBrowserDownload(args)
+    case "browser_list_downloads": return toolBrowserListDownloads(args)
+    case "speak": return toolSpeak(args)
+    case "listen": return toolListen(args)
     case "browser_use_tab": return toolBrowserUseTab(args)
     case "browser_release_tab": return toolBrowserReleaseTab(args)
     case "browser_select_tab": return toolBrowserSelectTab(args)
@@ -7461,6 +7489,9 @@ func planSteps(_ args: [String: Any]) -> Result<[(String, [String: Any])], StepP
             return .failure(StepPlanError("step \(number) has no tool — each step is {\"tool\": name, \"args\": {...}}"))
         }
         if tool == "run_steps" { return .failure(StepPlanError("step \(number): run_steps cannot contain run_steps")) }
+        if scriptForbiddenTools.contains(tool) {
+            return .failure(StepPlanError("step \(number): \(tool) cannot run inside run_steps"))
+        }
         guard known.contains(tool) else { return .failure(StepPlanError("step \(number): unknown tool '\(tool)'")) }
         var stepArgs: [String: Any] = [:]
         if let raw = step["args"], !(raw is NSNull) {
@@ -7484,6 +7515,18 @@ func planSteps(_ args: [String: Any]) -> Result<[(String, [String: Any])], StepP
 struct StepPlanError: Error {
     let message: String
     init(_ message: String) { self.message = message }
+}
+
+/// A tools/call from the client: the batch and recording tools run here, the
+/// rest through `callTool`, which is also what run_steps and run_script use.
+func topLevelCall(_ name: String, _ args: [String: Any]) -> [String: Any] {
+    switch name {
+    case "run_steps": return runSteps(args)
+    case "run_script": return runScript(args)
+    case "start_recording": return Recorder.shared.start(args)
+    case "stop_recording": return Recorder.shared.stop()
+    default: return callTool(name, args)
+    }
 }
 
 /// Run each step through `callTool`, so a step gets exactly the checks a
@@ -7613,7 +7656,8 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     // list_displays / browser_* do not need Accessibility — Screen
     // Recording / Chrome bridge only. Keep them ahead of the AX gate so
     // the Screen Recording-only flow can still recover (Bot finding).
-    if name == "list_displays" || name == "launch_app" || name.hasPrefix("browser_") || name.hasPrefix("clipboard_") {
+    if name == "list_displays" || name == "launch_app" || name.hasPrefix("browser_") || name.hasPrefix("clipboard_")
+        || name == "speak" || name == "listen" {
         let out = dispatch(name, args)
         return textResult(out, isError: out.hasPrefix("error:"))
     }
@@ -7662,6 +7706,8 @@ if cliArguments.contains("native-host") { NativeHost.run() }
 // Register this binary with Chrome for the current identity.
 if cliMode == "install-native-host" { NativeHostInstaller.run(Array(cliArguments.dropFirst(2))) }
 // Print the resolved identity (paths, names) as JSON, for embedders to check.
+// listen's first permission request, in a child (see `requestListenPermissions`).
+if cliMode == "authorize-listen" { ListenPermissions.authorizeAndExit() }
 if cliMode == "identity" {
     if let data = try? JSONSerialization.data(
         withJSONObject: Identity.current.describe(),
@@ -7854,7 +7900,12 @@ while let line = readLine(strippingNewline: true) {
                 answer(textResult(refusal, isError: true))
                 break
             }
-            answer(name == "run_steps" ? runSteps(args) : callTool(name, args))
+            let began = Date()
+            let result = topLevelCall(name, args)
+            if name != "start_recording" && name != "stop_recording" {
+                Recorder.shared.record(name, args, result, ms: Int(Date().timeIntervalSince(began) * 1000))
+            }
+            answer(result)
         }
 
     case "ping":
@@ -7871,6 +7922,7 @@ while let line = readLine(strippingNewline: true) {
     }
 }
     // stdin closed: the client is gone, so the process should follow.
+    Recorder.shared.flushOnExit()
     cleanupAgentBrowserTabsOnExit()
     AgentCursor.shared.hide()
     PrivateExecutable.removeLink()
