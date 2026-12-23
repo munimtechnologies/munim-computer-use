@@ -725,7 +725,12 @@ pub fn wait_timeout_text(state: WaitState, query: &str, app: &str, elapsed: Dura
         state.verb()
     );
     match state {
-        WaitState::Appear => text.push_str(" — nothing matched"),
+        WaitState::Appear => {
+            text.push_str(" — nothing matched");
+            if listing.contains("off-screen elements were not searched") {
+                text.push_str(" on screen; pass offscreen: true to search content scrolled out of view too");
+            }
+        }
         WaitState::Gone => {
             let still = matching_lines(listing);
             if !still.is_empty() {
@@ -1002,6 +1007,8 @@ mod tests {
         let text = wait_timeout_text(WaitState::Gone, "Display", "Calc", Duration::from_millis(500), &listing(1));
         assert!(text.starts_with("timed out after 500 ms waiting for \"Display\" to be gone in Calc — still there:"), "{text}");
         assert!(wait_timeout_text(WaitState::Appear, "x", "Calc", Duration::from_millis(5), "").ends_with("nothing matched"));
+        let skipped = "(no on-screen element matches; off-screen elements were not searched: pass offscreen=true to include them)";
+        assert!(wait_timeout_text(WaitState::Appear, "x", "Calc", Duration::from_millis(5), skipped).contains("pass offscreen: true"));
         assert!(WaitState::parse(Some("vanish")).is_err());
     }
 

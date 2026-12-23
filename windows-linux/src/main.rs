@@ -52,7 +52,7 @@ use platform::{Desktop, DesktopError, Point, ScrollDirection, StateOptions};
 const SERVER_NAME: &str = "mt-desktop";
 const SERVER_TITLE: &str = "Munim Computer Use";
 const SERVER_WEBSITE: &str = "https://munimtech.com/munim-computer-use";
-const SERVER_VERSION: &str = "0.20.1";
+const SERVER_VERSION: &str = "0.20.2";
 
 /// Keeps the agent pointer up for the duration of a `tools/call`, then
 /// schedules a fade once Computer Use tools stop for the task.
@@ -1107,12 +1107,16 @@ fn read_app_state(
         None => options,
     };
     let outline = desktop.get_app_state(app, &walk)?;
-    *LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner()) =
-        Some(LastRead { app: app.to_string(), options });
+    remember_read(app, options);
     Ok(match query {
         Some(query) => filter_app_state(&outline, query, options.max_elements),
         None => outline,
     })
+}
+
+fn remember_read(app: &str, options: StateOptions) {
+    *LAST_READ.lock().unwrap_or_else(|poison| poison.into_inner()) =
+        Some(LastRead { app: app.to_string(), options });
 }
 
 fn last_read() -> Option<(String, StateOptions)> {
@@ -1211,6 +1215,20 @@ fn repeated(text: &str, key: &str, repeat: u64) -> String {
     }
 }
 
+/// get_app_state's and wait_for's max_depth, when given.
+fn max_depth_arg(args: &Value) -> Option<usize> {
+    arg_i64(args, "max_depth").map(|depth| depth.clamp(1, 60) as usize)
+}
+
+/// get_app_state's and wait_for's offscreen, when given.
+fn offscreen_arg(args: &Value) -> Option<bool> {
+    args.get("offscreen").and_then(Value::as_bool)
+}
+
+fn same_pid(desktop: &mut dyn Desktop, a: &str, b: &str) -> bool {
+    matches!((desktop.resolve_pid(a), desktop.resolve_pid(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// wait_for: read the app with the query every 200 ms until something matches
 /// (appear) or nothing does (gone). Each read is a get_app_state, so its ids
 /// replace the earlier ones.
@@ -1229,12 +1247,33 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
     };
     let app = resolve_app_query(app)?;
     check_app_policy(desktop, &app)?;
-    let options = StateOptions { max_depth: 18, max_elements: 800, offscreen: false, ocr: OcrMode::parse(None)? };
+    let options = StateOptions {
+        max_depth: max_depth_arg(args).unwrap_or(18),
+        max_elements: 800,
+        offscreen: offscreen_arg(args).unwrap_or(false),
+        ocr: OcrMode::parse(None)?,
+    };
+    // The wait must not undo how the last get_app_state read the same app
+    // (#124): return_state keeps those options, with the wait's own max_depth
+    // and offscreen on top.
+    let before = match last_read() {
+        Some((last, before)) if last == app || same_pid(desktop, &last, &app) => before,
+        _ => options,
+    };
+    let after = StateOptions {
+        max_depth: max_depth_arg(args).unwrap_or(before.max_depth),
+        offscreen: offscreen_arg(args).unwrap_or(before.offscreen),
+        ..before
+    };
     let outcome = desktop_extra::poll_until(
         state,
         std::time::Duration::from_millis(timeout),
         std::time::Duration::from_millis(200),
-        || read_app_state(desktop, &app, options, Some(query)),
+        || {
+            let listing = read_app_state(desktop, &app, options, Some(query))?;
+            remember_read(&app, after);
+            Ok(listing)
+        },
         user_stop::stopped,
     );
     match outcome {
@@ -1272,9 +1311,9 @@ fn run_desktop_tool(
             let app = resolve_app_query(app)?;
             check_app_policy(desktop, &app)?;
             let options = StateOptions {
-                max_depth: arg_i64(args, "max_depth").unwrap_or(18).clamp(1, 60) as usize,
+                max_depth: max_depth_arg(args).unwrap_or(18),
                 max_elements: arg_i64(args, "max_elements").unwrap_or(800).clamp(1, 5000) as usize,
-                offscreen: args.get("offscreen").and_then(Value::as_bool).unwrap_or(false),
+                offscreen: offscreen_arg(args).unwrap_or(false),
                 ocr: OcrMode::parse(arg_str(args, "ocr"))?,
             };
             read_app_state(desktop, &app, options, arg_str(args, "query"))?
@@ -1713,6 +1752,9 @@ mod tests {
         reads: usize,
         /// max_elements of the latest read.
         walked: usize,
+        /// max_depth and offscreen of the latest read.
+        depth: usize,
+        offscreen: bool,
     }
 
     impl crate::platform::Desktop for FakeDesktop {
@@ -1722,6 +1764,7 @@ mod tests {
         fn get_app_state(&mut self, app: &str, options: &crate::platform::StateOptions) -> crate::platform::Result<String> {
             self.reads += 1;
             self.walked = options.max_elements;
+            (self.depth, self.offscreen) = (options.max_depth, options.offscreen);
             Ok(format!("{app} [fake] pid=1\n\n── window 0: \"Main\"\n  [e1] Button \"Save\"\n  [e2] Button \"Cancel {}\"", self.reads))
         }
         fn activate_app(&mut self, _: &str) -> crate::platform::Result<String> { Ok("activated".into()) }
@@ -1770,6 +1813,29 @@ mod tests {
         .unwrap();
         let text = text_of(&filtered);
         assert!(text.contains("[e1] Button \"Save\"") && !text.contains("Cancel"), "{text}");
+
+        // wait_for reads with its own max_depth and offscreen, and return_state
+        // then still reads the way the last get_app_state did (#124).
+        let click = json!({ "element_id": "e1", "return_state": true });
+        super::run_desktop_tool("get_app_state", &json!({ "app": "Fake", "max_depth": 40, "offscreen": true }), &mut desktop).unwrap();
+        super::run_desktop_tool("wait_for", &json!({ "app": "Fake", "query": "save" }), &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (18, false), "a plain wait reads with the defaults");
+        super::run_desktop_tool("click", &click, &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (40, true), "and leaves return_state's read alone");
+
+        // The same app under another name (every FakeDesktop app is pid 1).
+        super::run_desktop_tool("wait_for", &json!({ "app": "1", "query": "save", "max_depth": 25 }), &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (25, false));
+        super::run_desktop_tool("click", &click, &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (25, true), "what the wait was given carries over");
+
+        // With no read before it, the wait's own options are what is repeated.
+        *super::LAST_READ.lock().unwrap() = None;
+        let deep = json!({ "app": "Fake", "query": "save", "max_depth": 99, "offscreen": true });
+        super::run_desktop_tool("wait_for", &deep, &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (60, true), "clamped like get_app_state's");
+        super::run_desktop_tool("click", &click, &mut desktop).unwrap();
+        assert_eq!((desktop.depth, desktop.offscreen), (60, true));
     }
 
     #[test]
