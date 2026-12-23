@@ -4889,6 +4889,14 @@ let toolDefs: [[String: Any]] = [
                     "maximum": 30000,
                     "description": "How long to wait, in milliseconds (default 5000, maximum 30000). 0 checks once.",
                 ],
+                "max_depth": [
+                    "type": "integer",
+                    "description": "Maximum nesting depth to search (default 18), like get_app_state's. Raise it for content deep in a web view.",
+                ],
+                "offscreen": [
+                    "type": "boolean",
+                    "description": "Also match elements scrolled out of view (default false), like get_app_state's. Without it, content scrolled away counts as gone.",
+                ],
             ],
         ],
         "annotations": [

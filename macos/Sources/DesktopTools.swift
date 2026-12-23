@@ -14,6 +14,16 @@ func filteredMatchCount(_ out: String) -> Int? {
     return Int(digits)
 }
 
+/// What return_state reads after a wait_for. The wait reads the app in its own
+/// way, which must not undo how the last get_app_state read the same app (#124):
+/// those arguments stay, with the wait's own max_depth and offscreen on top.
+/// Only window is dropped, because the match can be in another window.
+func argsAfterWait(before: [String: Any]?, wait: [String: Any]?, given: [String: Any]) -> [String: Any]? {
+    guard var kept = before, let app = wait?["app"] as? String, kept["app"] as? String == app else { return wait }
+    kept["window"] = nil
+    return kept.merging(given) { _, new in new }
+}
+
 func toolWaitFor(_ args: [String: Any]) -> String {
     guard let app = args["app"] as? String else { return "error: missing required argument 'app'" }
     guard let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
@@ -29,11 +39,15 @@ func toolWaitFor(_ args: [String: Any]) -> String {
         timeout = value
     }
     let name = resolveApp(app)?.app.localizedName ?? app
+    let given = args.filter { ["max_depth", "offscreen"].contains($0.key) && !($0.value is NSNull) }
+    let reading = given.merging(["app": app, "query": query]) { _, new in new }
+    let before = lastAppStateArgs
     let started = Date()
     while true {
         if UserStop.shared.isStopped { return UserStop.refusal }
-        let out = toolGetAppState(["app": app, "query": query])
+        let out = toolGetAppState(reading)
         if out.hasPrefix("error:") { return out }
+        lastAppStateArgs = argsAfterWait(before: before, wait: lastAppStateArgs, given: given)
         let count = filteredMatchCount(out) ?? 0
         let elapsed = Int(Date().timeIntervalSince(started) * 1000)
         if state == "appear", count > 0 {
@@ -45,6 +59,8 @@ func toolWaitFor(_ args: [String: Any]) -> String {
         if elapsed >= timeout {
             if state == "appear" {
                 return "error: timed out after \(elapsed) ms waiting for \"\(query)\" to appear in \(name) — nothing matched"
+                    + (out.contains("off-screen elements were not searched")
+                        ? " on screen; pass offscreen: true to search content scrolled out of view too" : "")
             }
             return "error: timed out after \(elapsed) ms waiting for \"\(query)\" to go from \(name); still there:\n" + out
         }
