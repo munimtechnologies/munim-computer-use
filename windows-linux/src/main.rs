@@ -52,7 +52,7 @@ use platform::{Desktop, DesktopError, InputAt, Point, ScrollDirection, StateOpti
 const SERVER_NAME: &str = "mt-desktop";
 const SERVER_TITLE: &str = "Munim Computer Use";
 const SERVER_WEBSITE: &str = "https://munimtech.com/munim-computer-use";
-const SERVER_VERSION: &str = "0.20.2";
+const SERVER_VERSION: &str = "0.20.3";
 
 /// Keeps the agent pointer up for the duration of a `tools/call`, then
 /// schedules a fade once Computer Use tools stop for the task.
