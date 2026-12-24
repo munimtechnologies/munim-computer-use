@@ -75,6 +75,17 @@ pub enum Point {
     Screen(f64, f64),
 }
 
+/// Where input that names no element is about to go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputAt {
+    /// Keys: the window they will be typed into.
+    Keyboard,
+    /// The wheel: whatever is under the pointer.
+    Pointer,
+    /// A click, hover or drag at screen coordinates.
+    Screen(f64, f64),
+}
+
 /// Scroll axis and sign, already normalised away from the tool's string enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollDirection {
@@ -168,7 +179,13 @@ pub fn unescape_app_field(value: &str) -> String {
 /// Several instances of one app (two Chrome profiles, say) share a name, so the
 /// name alone is ambiguous: each such row also carries its main window title,
 /// and a closing note says to pick by pid (#29). FRONTMOST stays the last token.
-pub fn format_app_list(mut apps: Vec<AppInfo>) -> String {
+pub fn format_app_list(apps: Vec<AppInfo>) -> String {
+    format_app_list_with(apps, |app| crate::policy::listing_note(app.pid, &app.name, &app.id))
+}
+
+/// `note` is what the user's rules say about an app they keep from the agent:
+/// its line then has that and none of its windows (#126).
+fn format_app_list_with(mut apps: Vec<AppInfo>, note: impl Fn(&AppInfo) -> Option<&'static str>) -> String {
     if apps.is_empty() {
         return "no running applications with windows".to_string();
     }
@@ -177,6 +194,15 @@ pub fn format_app_list(mut apps: Vec<AppInfo>) -> String {
     let mut lines: Vec<String> = apps
         .iter()
         .map(|app| {
+            if let Some(note) = note(app) {
+                return format!(
+                    "{}  [{}]  pid={}  ({note}){}",
+                    escape_app_field(&app.name),
+                    escape_app_field(&app.id),
+                    app.pid,
+                    if app.frontmost { "  FRONTMOST" } else { "" }
+                );
+            }
             let window = if instances(&app.id) > 1 && !app.title.trim().is_empty() {
                 format!("  window=\"{}\"", escape_app_field(&outline::truncate(&app.title, 80)))
             } else {
@@ -316,6 +342,14 @@ pub trait Desktop {
     ) -> Result<String>;
     fn set_value(&mut self, element: u32, value: &str) -> Result<String>;
     fn select_text(&mut self, element: u32, start: usize, length: Option<usize>) -> Result<String>;
+    /// The process input would reach, for the user's app rules (#126). None
+    /// when no window is there or the system does not say whose it is.
+    fn receiver(&mut self, at: InputAt) -> Option<u32> {
+        let _ = at;
+        None
+    }
+    /// Bring `apps::accessible_name` up to date before app rules are matched.
+    fn learn_names(&mut self) {}
     /// Resolve an app query to a pid so shared capture can find its windows.
     fn resolve_pid(&mut self, app: &str) -> Result<u32>;
 }
@@ -340,7 +374,25 @@ pub fn backend() -> Result<Box<dyn Desktop>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppInfo, ScrollDirection, format_app_list};
+    use super::{AppInfo, ScrollDirection, format_app_list, format_app_list_with};
+
+    #[test]
+    fn an_app_the_rules_block_is_named_without_its_windows() {
+        let app = |name: &str, pid, frontmost| AppInfo {
+            id: name.to_lowercase(),
+            name: name.into(),
+            pid,
+            windows: 2,
+            frontmost,
+            title: format!("{name} secret {pid}"),
+        };
+        let rendered = format_app_list_with(vec![app("Bank", 1, true), app("Bank", 2, false), app("Notes", 3, false)], |app| {
+            (app.id == "bank").then_some("blocked by the user's rules")
+        });
+        assert!(rendered.contains("Bank  [bank]  pid=1  (blocked by the user's rules)  FRONTMOST"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(rendered.contains("Notes  [notes]  pid=3  windows=2"), "{rendered}");
+    }
 
     #[test]
     fn scroll_directions_accept_short_and_long_forms() {

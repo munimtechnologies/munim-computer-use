@@ -11,6 +11,21 @@ use xcap::Window;
 
 use crate::platform::{AppInfo, DesktopError, Result};
 
+/// Names the accessibility bus gives running apps, by pid. Linux only: there
+/// they are what list_apps shows, and can differ from the window class the
+/// window list reports. The Linux backend replaces them on every bus listing.
+static ACCESSIBLE_NAMES: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn remember_accessible_names(names: Vec<(u32, String)>) {
+    *ACCESSIBLE_NAMES.lock().unwrap_or_else(|poison| poison.into_inner()) = names;
+}
+
+pub fn accessible_name(pid: u32) -> Option<String> {
+    let names = ACCESSIBLE_NAMES.lock().unwrap_or_else(|poison| poison.into_inner());
+    names.iter().find(|(owner, name)| *owner == pid && !name.is_empty()).map(|(_, name)| name.clone())
+}
+
 struct Group {
     name: String,
     pid: u32,

@@ -47,7 +47,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use platform::outline::OcrMode;
-use platform::{Desktop, DesktopError, Point, ScrollDirection, StateOptions};
+use platform::{Desktop, DesktopError, InputAt, Point, ScrollDirection, StateOptions};
 
 const SERVER_NAME: &str = "mt-desktop";
 const SERVER_TITLE: &str = "Munim Computer Use";
@@ -629,6 +629,9 @@ fn call_tool(
     // window list rather than the accessibility tree.
     #[cfg(any(windows, target_os = "linux"))]
     if matches!(name.as_str(), "list_windows" | "set_window" | "quit_app") {
+        if let Some(desktop) = desktop.as_deref_mut().filter(|_| policy::current().has_app_rules()) {
+            desktop.learn_names();
+        }
         return match window_tool(&name, &args) {
             Ok(text) => text_result(text, false),
             Err(error) => text_result(format!("error: {error}"), true),
@@ -700,7 +703,12 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
 #[cfg(any(windows, target_os = "linux"))]
 fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
     match name {
-        "list_windows" => desktop_extra::list_windows(arg_str(args, "app")),
+        "list_windows" => {
+            if args.get("app").is_some_and(|app| !app.is_null() && !app.is_string()) {
+                return Err(DesktopError::new("app must be a string"));
+            }
+            desktop_extra::list_windows(arg_str(args, "app"))
+        }
         "set_window" => {
             let id = args
                 .get("window_id")
@@ -739,7 +747,7 @@ fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
                     }
                 }
             };
-            policy::check_app(&label, &app_id)?;
+            policy::check_running(pid, &label, &app_id)?;
             desktop_extra::quit_app(pid, &label, hint, force)
         }
         other => Err(DesktopError::new(format!("unknown tool '{other}'"))),
@@ -1088,11 +1096,55 @@ fn check_app_policy(desktop: &mut dyn Desktop, app: &str) -> Result<(), DesktopE
     if !current.has_app_rules() {
         return Ok(());
     }
+    desktop.learn_names();
     let pid = desktop.resolve_pid(app)?;
     match apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid)) {
-        Some(info) => policy::check_app(&info.name, &info.id),
-        None => policy::check_app(app, app),
+        Some(info) => policy::check_running(pid, &info.name, &info.id),
+        None => policy::check_running(pid, app, app),
     }
+}
+
+/// Where an action sends input that no element id aims. An element comes from
+/// a snapshot the app rules allowed, so it needs no second check.
+fn unaimed_input(name: &str, args: &Value) -> Vec<InputAt> {
+    let point = |id: &str, x: &str, y: &str| match point_from(args, id, x, y) {
+        Ok(Point::Screen(x, y)) => vec![InputAt::Screen(x, y)],
+        _ => Vec::new(),
+    };
+    let no_element = arg_str(args, "element_id").is_none();
+    match name {
+        "click" | "right_click" | "hover" => point("element_id", "x", "y"),
+        "drag" => [point("from_element_id", "from_x", "from_y"), point("to_element_id", "to_x", "to_y")].concat(),
+        "press_key" => vec![InputAt::Keyboard],
+        "type_text" if no_element => vec![InputAt::Keyboard],
+        "scroll" if no_element => vec![InputAt::Pointer],
+        _ => Vec::new(),
+    }
+}
+
+/// Apply the user's app rules to the app that input without an element would
+/// reach (#126). Remote control is exempt: there the user is the one driving.
+fn check_receivers(desktop: &mut dyn Desktop, name: &str, args: &Value) -> Result<(), DesktopError> {
+    if identity::remote_control() || !policy::current().has_app_rules() {
+        return Ok(());
+    }
+    let mut pids: Vec<u32> = unaimed_input(name, args).into_iter().filter_map(|at| desktop.receiver(at)).collect();
+    pids.dedup();
+    if pids.is_empty() {
+        return Ok(());
+    }
+    desktop.learn_names();
+    let running = apps::list_apps().unwrap_or_default();
+    for pid in pids {
+        match running.iter().find(|info| info.pid == pid) {
+            Some(info) => policy::check_running(pid, &info.name, &info.id)?,
+            None => {
+                let label = format!("the app there (pid {pid})");
+                policy::check_running(pid, &label, &label)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_app_state(
@@ -1302,6 +1354,7 @@ fn run_desktop_tool(
 ) -> Result<Value, DesktopError> {
     let wants_state =
         STATEFUL_ACTIONS.contains(&name) && args.get("return_state").and_then(Value::as_bool) == Some(true);
+    check_receivers(desktop, name, args)?;
     let watch = if wants_state { watch_for_state(desktop) } else { None };
     let text = match name {
         "list_apps" => desktop.list_apps()?,
@@ -1836,6 +1889,25 @@ mod tests {
         assert_eq!((desktop.depth, desktop.offscreen), (60, true), "clamped like get_app_state's");
         super::run_desktop_tool("click", &click, &mut desktop).unwrap();
         assert_eq!((desktop.depth, desktop.offscreen), (60, true));
+    }
+
+    #[test]
+    fn input_no_element_aims_is_checked_where_it_lands() {
+        use crate::platform::InputAt::{Keyboard, Pointer, Screen};
+        let at = |name: &str, args: serde_json::Value| super::unaimed_input(name, &args);
+        for tool in ["click", "right_click", "hover"] {
+            assert_eq!(at(tool, json!({ "x": 5, "y": 6 })), vec![Screen(5.0, 6.0)]);
+            assert_eq!(at(tool, json!({ "element_id": "e1" })), vec![]);
+        }
+        let drag = json!({ "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4 });
+        assert_eq!(at("drag", drag), vec![Screen(1.0, 2.0), Screen(3.0, 4.0)]);
+        assert_eq!(at("drag", json!({ "from_element_id": "e1", "to_x": 3, "to_y": 4 })), vec![Screen(3.0, 4.0)]);
+        for tool in ["type_text", "press_key"] {
+            assert_eq!(at(tool, json!({ "text": "a", "key": "a" })), vec![Keyboard]);
+            assert_eq!(at(tool, json!({ "text": "a", "element_id": "e1" })), if tool == "press_key" { vec![Keyboard] } else { vec![] });
+        }
+        assert_eq!(at("scroll", json!({ "direction": "down" })), vec![Pointer]);
+        assert_eq!(at("get_app_state", json!({ "app": "x" })), vec![]);
     }
 
     #[test]

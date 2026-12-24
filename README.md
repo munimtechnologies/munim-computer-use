@@ -348,12 +348,13 @@ You decide which apps and websites the agent may touch. Put a `policy.json` in t
 ```
 
 - **`allow`**, **`ask`** or **`block`** per app or site. `ask` shows the user a prompt the first time the agent reaches for it (a system dialog for apps, a small Chrome window for sites), and an approval lasts until that agent task ends. An unanswered prompt counts as no after two minutes.
-- **Apps** match their name or bundle id, ignoring case. The rule applies when the agent reads, captures or activates the app. Actions then target elements from a snapshot that was allowed.
+- **Apps** match their name or bundle id, ignoring case. On Linux an app can go by two names, the one `list_apps` shows and its window class; either works. The rule applies when the agent reads, captures or activates the app, and to input sent without an element id: a click, hover, drag or scroll is checked against the app whose window is there, and keys against the app that would get them. Actions on an element id need no second check, because the id comes from a snapshot that was allowed. `list_apps` names an app the rules block or ask about, without its windows, and `list_windows` leaves it out.
 - **Sites** match a host and all its subdomains, and the most specific pattern wins. They are checked on every browser action against the page the tab is showing at that moment, so following a link into a blocked site does not get around it.
 - **`*`** sets the default, which is otherwise `allow`, so `{"apps": {"*": "block", "Notes": "allow"}}` is an allow-list.
 - **`"foreground"`** is one rule for the whole screen, not per app. Set it to `"block"` to keep the agent in the background, so it never takes the screen from you. It covers:
   - `activate_app`, and `launch_app` on Windows and Linux, where a new app's window may come to the front;
   - `browser_select_tab` with `bring_to_front`;
+  - `perform_action` with `raise`;
   - on Windows, typing into a window that is not in front, and any action that would fall back to your real pointer;
   - on Linux, every pointer action (they all move the real pointer).
 
@@ -361,7 +362,7 @@ You decide which apps and websites the agent may touch. Put a `policy.json` in t
 - **`"evaluate"`** turns `browser_evaluate` on (`"allow"`) or keeps it off (`"block"`, the default). The code runs in the page as the signed-in user, so it stays off unless you choose it; site rules still apply, and `"ask"` is not accepted.
 - Changes apply at once, with no restart. A file that is not valid blocks everything rather than being ignored, so a typo cannot quietly turn a block into an allow.
 
-This is a guard rail for an agent that follows its instructions, not a sandbox. A coordinate click lands wherever it points, and a whole-display screenshot shows every window.
+This is a guard rail for an agent that follows its instructions, not a sandbox. A whole-display screenshot shows every window, and input at coordinates can only be checked where the system says whose window is there (not over native Wayland windows, for example).
 
 ## Speed
 

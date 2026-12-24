@@ -1463,9 +1463,16 @@ func toolListApps() -> String {
     for app in apps { instances[key(app), default: []].append(app.processIdentifier) }
 
     for app in apps {
+        let name = app.localizedName ?? "?"
+        let start = "\(name)  [\(app.bundleIdentifier ?? "-")]  pid=\(app.processIdentifier)"
+        // An app the rules keep from the agent is named, never read (#126).
+        if let note = PolicyStore.listingNote(name: name, id: app.bundleIdentifier ?? name) {
+            out.append(start + "  (\(note))" + (app.isActive ? "  FRONTMOST" : ""))
+            continue
+        }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         let windows = (axCopy(ax, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
-        var line = "\(app.localizedName ?? "?")  [\(app.bundleIdentifier ?? "-")]  pid=\(app.processIdentifier)  windows=\(windows.count)"
+        var line = start + "  windows=\(windows.count)"
         if instances[key(app)]!.count > 1 {
             let main = axElement(ax, kAXMainWindowAttribute as String) ?? windows.first
             if let title = main.flatMap({ axString($0, kAXTitleAttribute as String) }), !title.isEmpty {
@@ -1718,14 +1725,18 @@ var lastReadUsedOCR = false
 /// the caller's intent, and the last inspected app is the sensible default.
 /// Returning nil means global delivery, which moves the real cursor.
 /// An explicit `app` that does not resolve is an error — never fall through.
+/// The user's app rules are checked here, on the process that will get the input
+/// (#126); an element came from a snapshot that passed them.
 func resolveTargetPid(_ args: [String: Any], element: AXUIElement? = nil) -> Result<pid_t?, String> {
     if let element, let pid = pidOf(element) { return .success(pid) }
     if let query = args["app"] as? String {
         guard let resolved = resolveApp(query) else {
             return .failure("error: no running app matching \(query)")
         }
+        if let refusal = PolicyStore.checkApp(resolved.app) { return .failure(refusal) }
         return .success(resolved.app.processIdentifier)
     }
+    if let pid = Registry.targetPid, let refusal = PolicyStore.checkReceiver(pid) { return .failure(refusal) }
     return .success(Registry.targetPid)
 }
 
@@ -1814,7 +1825,6 @@ func toolClick(_ args: [String: Any]) -> String {
             RemoteControl.click(at: point, button: button.cg, clickCount: clickCount)
             return "clicked at (\(Int(x)), \(Int(y)))"
         }
-        AgentCursor.shared.press(at: point)
         // Prefer the window under the point. Only constrain to an app PID when the
         // caller passed `app` explicitly — Registry.targetPid from get_app_state
         // must not discard a same-desktop under-point window.
@@ -1824,6 +1834,7 @@ func toolClick(_ args: [String: Any]) -> String {
             guard let resolved = resolveApp(query) else {
                 return "error: no running app matching \(query)"
             }
+            if let refusal = PolicyStore.checkApp(resolved.app) { return refusal }
             let appPid = resolved.app.processIdentifier
             target = under.flatMap { $0.pid == appPid ? $0 : nil }
                 ?? windowTarget(forPid: appPid, containing: point)
@@ -1835,6 +1846,8 @@ func toolClick(_ args: [String: Any]) -> String {
                 target = under ?? pid.flatMap { windowTarget(forPid: $0, containing: point) }
             }
         }
+        if let target, let refusal = PolicyStore.checkReceiver(target.pid) { return refusal }
+        AgentCursor.shared.press(at: point)
         if let target, backgroundClick(target, at: point, clickCount: clickCount, button: button) {
             return "clicked at (\(Int(x)), \(Int(y))) in background"
         }
@@ -2965,6 +2978,7 @@ func toolHover(_ args: [String: Any]) -> String {
             target = pid.flatMap { windowTarget(forPid: $0, containing: point) }
         }
     }
+    if element == nil, let target, let refusal = PolicyStore.checkReceiver(target.pid) { return refusal }
     if let target, backgroundHover(target, at: point) {
         return "hovering at (\(Int(point.x)), \(Int(point.y))) in background — call get_app_state or screenshot to see what appeared"
     }
@@ -3058,12 +3072,14 @@ func toolDrag(_ args: [String: Any]) -> String {
         guard let resolved = resolveApp(query) else {
             return "error: no running app matching \(query)"
         }
+        if let refusal = PolicyStore.checkApp(resolved.app) { return refusal }
         let appPid = resolved.app.processIdentifier
         target = underStart.flatMap { $0.pid == appPid ? $0 : nil }
             ?? windowTarget(forPid: appPid, containing: start)
     } else {
         target = underStart
     }
+    if element == nil, let target, let refusal = PolicyStore.checkReceiver(target.pid) { return refusal }
     // Reject element→element drags across windows even when the destination
     // center still lies inside the source frame (overlapping windows).
     if let target,
@@ -4805,7 +4821,7 @@ func obj(_ d: [String: Any]) -> [String: Any] { d }
 let toolDefs: [[String: Any]] = [
     [
         "name": "list_apps",
-        "description": "List running applications with their bundle id, pid, window count, and which one is frontmost. Call it first to learn the exact `app` value that get_app_state, screenshot and activate_app accept. One app can have several running instances and only some own windows, so prefer the instance that has windows. Instances that share a name each show their main window title, and a closing note lists their pids: pass the pid to choose one. Read-only: no window or input is touched.",
+        "description": "List running applications with their bundle id, pid, window count, and which one is frontmost. Call it first to learn the exact `app` value that get_app_state, screenshot and activate_app accept. One app can have several running instances and only some own windows, so prefer the instance that has windows. Instances that share a name each show their main window title, and a closing note lists their pids: pass the pid to choose one. An app the user's rules block, or ask about first, is named without its windows. Read-only: no window or input is touched.",
         "inputSchema": [
             "type": "object",
             "properties": [:] as [String: Any],
@@ -5441,7 +5457,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "perform_action",
-        "description": "Run one of an element's own accessibility actions: expand or collapse a disclosure or tree row, toggle a checkbox or switch, select a row or tab, increment or decrement a slider or stepper, open its context menu (show_menu), scroll it into view, confirm or cancel a dialog field, or raise a window. It works on background windows and moves nothing on screen. If the element does not support the action, the error lists the ones it does. Use click for an ordinary press.",
+        "description": "Run one of an element's own accessibility actions: expand or collapse a disclosure or tree row, toggle a checkbox or switch, select a row or tab, increment or decrement a slider or stepper, open its context menu (show_menu), scroll it into view, confirm or cancel a dialog field, or raise a window. It works on background windows, and only raise moves anything on screen. If the element does not support the action, the error lists the ones it does. Use click for an ordinary press.",
         "inputSchema": [
             "type": "object",
             "properties": [

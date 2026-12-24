@@ -115,17 +115,22 @@ impl Policy {
         Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, evaluate, error: None })
     }
 
-    /// The rule for an app, matched on its name or id.
-    pub fn app_rule(&self, name: &str, id: &str) -> Rule {
+    /// The rule for an app, matched on any name it goes by. When rules for two
+    /// of its names disagree, the stricter one holds.
+    pub fn app_rule(&self, names: &[&str]) -> Rule {
         if self.error.is_some() {
             return Rule::Block;
         }
-        let (name, id) = (name.trim().to_lowercase(), id.trim().to_lowercase());
-        self.apps
-            .iter()
-            .find(|(pattern, _)| pattern != "*" && (*pattern == name || *pattern == id))
-            .or_else(|| self.apps.iter().find(|(pattern, _)| pattern == "*"))
-            .map_or(Rule::Allow, |(_, rule)| *rule)
+        let names: Vec<String> = names.iter().map(|name| name.trim().to_lowercase()).collect();
+        let named = self.apps.iter().filter(|(pattern, _)| pattern != "*" && names.contains(pattern)).map(|(_, rule)| *rule);
+        named
+            .max_by_key(|rule| match rule {
+                Rule::Allow => 0,
+                Rule::Ask => 1,
+                Rule::Block => 2,
+            })
+            .or_else(|| self.apps.iter().find(|(pattern, _)| pattern == "*").map(|(_, rule)| *rule))
+            .unwrap_or(Rule::Allow)
     }
 
     /// Whether anything about apps needs checking: rules, or a broken file.
@@ -234,11 +239,43 @@ fn approved() -> &'static Mutex<HashSet<String>> {
 
 /// Refuse an app the policy blocks, and ask the user about one it marks `ask`.
 pub fn check_app(name: &str, id: &str) -> Result<()> {
+    check_names(name, id, &[name, id])
+}
+
+/// The same for a running app, which on Linux also goes by the name its
+/// accessibility tree gives, the one list_apps shows (#126).
+pub fn check_running(pid: u32, name: &str, id: &str) -> Result<()> {
+    match crate::apps::accessible_name(pid) {
+        Some(shown) => check_names(&shown, id, &[&shown, name, id]),
+        None => check_app(name, id),
+    }
+}
+
+/// What a listing says instead of an app's windows when the rules keep them
+/// from the agent; None when they may be listed. Never prompts.
+pub fn listing_note(pid: u32, name: &str, id: &str) -> Option<&'static str> {
+    let policy = current();
+    if !policy.has_app_rules() {
+        return None;
+    }
+    let shown = crate::apps::accessible_name(pid).unwrap_or_default();
+    match policy.app_rule(&[&shown, name, id]) {
+        Rule::Allow => None,
+        Rule::Block => Some("blocked by the user's rules"),
+        Rule::Ask => {
+            let key = id.trim().to_lowercase();
+            let known = approved().lock().unwrap_or_else(|poison| poison.into_inner()).contains(&key);
+            (!known).then_some("the user's rules ask before it is used")
+        }
+    }
+}
+
+fn check_names(name: &str, id: &str, names: &[&str]) -> Result<()> {
     let policy = current();
     if let Some(error) = policy.error() {
         return Err(DesktopError::new(format!("{error} — fix it before using apps")));
     }
-    match policy.app_rule(name, id) {
+    match policy.app_rule(names) {
         Rule::Allow => Ok(()),
         Rule::Block => Err(DesktopError::new(format!(
             "{name} is blocked by the user's Computer Use policy — do not try to reach it another way"
@@ -366,22 +403,30 @@ mod tests {
     #[test]
     fn apps_match_name_or_id_ignoring_case_and_fall_back_to_star() {
         let policy = Policy::parse(r#"{"apps": {"Keychain Access": "block", "com.apple.MobileSMS": "ask", "*": "allow"}}"#).unwrap();
-        assert_eq!(policy.app_rule("keychain access", "com.apple.keychainaccess"), Rule::Block);
-        assert_eq!(policy.app_rule("Messages", "com.apple.mobilesms"), Rule::Ask);
-        assert_eq!(policy.app_rule("Notes", "com.apple.notes"), Rule::Allow);
+        assert_eq!(policy.app_rule(&["keychain access", "com.apple.keychainaccess"]), Rule::Block);
+        assert_eq!(policy.app_rule(&["Messages", "com.apple.mobilesms"]), Rule::Ask);
+        assert_eq!(policy.app_rule(&["Notes", "com.apple.notes"]), Rule::Allow);
     }
 
     #[test]
     fn star_can_make_block_the_default() {
         let policy = Policy::parse(r#"{"apps": {"*": "block", "Notes": "allow"}}"#).unwrap();
-        assert_eq!(policy.app_rule("Notes", "notes"), Rule::Allow);
-        assert_eq!(policy.app_rule("Terminal", "terminal"), Rule::Block);
+        assert_eq!(policy.app_rule(&["Notes", "notes"]), Rule::Allow);
+        assert_eq!(policy.app_rule(&["Terminal", "terminal"]), Rule::Block);
+    }
+
+    #[test]
+    fn any_name_an_app_goes_by_matches_and_the_stricter_rule_holds() {
+        let policy = Policy::parse(r#"{"apps": {"gnome-calculator": "block", "org.gnome.Calculator": "allow", "*": "ask"}}"#).unwrap();
+        assert_eq!(policy.app_rule(&["gnome-calculator", "org.gnome.Calculator"]), Rule::Block);
+        assert_eq!(policy.app_rule(&["org.gnome.Calculator"]), Rule::Allow);
+        assert_eq!(policy.app_rule(&["xterm"]), Rule::Ask);
     }
 
     #[test]
     fn no_rules_means_allow() {
         let policy = Policy::parse("{}").unwrap();
-        assert_eq!(policy.app_rule("Anything", "anything"), Rule::Allow);
+        assert_eq!(policy.app_rule(&["Anything", "anything"]), Rule::Allow);
         assert!(!policy.has_site_rules());
     }
 
@@ -431,7 +476,7 @@ mod tests {
     #[test]
     fn an_invalid_file_blocks_instead_of_allowing() {
         let policy = Policy { error: Some("bad".into()), ..Policy::default() };
-        assert_eq!(policy.app_rule("Notes", "notes"), Rule::Block);
+        assert_eq!(policy.app_rule(&["Notes", "notes"]), Rule::Block);
     }
 
     #[test]
