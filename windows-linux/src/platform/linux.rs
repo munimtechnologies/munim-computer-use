@@ -23,7 +23,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use xcap::Window;
 
-use super::{Button, Desktop, DesktopError, ElementAction, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use super::{Button, Desktop, DesktopError, ElementAction, InputAt, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
 use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, OcrMode, truncate};
@@ -622,6 +622,52 @@ impl LinuxDesktop {
         })
     }
 
+    /// The process a window says it belongs to (_NET_WM_PID).
+    fn window_pid(&self, window: u32) -> Option<u32> {
+        let (connection, _) = self.x11().ok()?;
+        let atom = connection.intern_atom(true, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
+        if atom == 0 {
+            return None;
+        }
+        let reply = connection.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+        reply.value32().and_then(|mut values| values.next()).filter(|pid| *pid != 0)
+    }
+
+    /// The process whose window is on top at a point, from the X server's own
+    /// hit test, which passes over click-through windows. Goes down through the
+    /// window manager's frames: the innermost window that names a process wins.
+    fn pid_at(&self, x: i16, y: i16) -> Option<u32> {
+        let (connection, screen) = self.x11().ok()?;
+        let root = connection.setup().roots[*screen].root;
+        let (mut window, mut found) = (root, None);
+        for _ in 0..16 {
+            let child = connection.translate_coordinates(root, window, x, y).ok()?.reply().ok()?.child;
+            if child == 0 {
+                break;
+            }
+            window = child;
+            found = self.window_pid(window).or(found);
+        }
+        found.filter(|pid| *pid != std::process::id())
+    }
+
+    /// The process that has the X keyboard focus.
+    fn focused_pid(&self) -> Option<u32> {
+        let (connection, _) = self.x11().ok()?;
+        let mut window = connection.get_input_focus().ok()?.reply().ok()?.focus;
+        // 0 and 1 are None and PointerRoot, not windows.
+        for _ in 0..16 {
+            if window <= 1 {
+                return None;
+            }
+            if let Some(pid) = self.window_pid(window) {
+                return Some(pid);
+            }
+            window = connection.query_tree(window).ok()?.reply().ok()?.parent;
+        }
+        None
+    }
+
     fn move_pointer(&self, x: f64, y: f64) -> Result<()> {
         // Every pointer action here moves the real pointer (#55).
         crate::policy::check_foreground("act there with the real pointer")?;
@@ -1065,6 +1111,7 @@ impl LinuxDesktop {
             });
             applications.push((reference, name, pid));
         }
+        apps::remember_accessible_names(applications.iter().map(|(_, name, pid)| (*pid, name.clone())).collect());
         Ok(applications)
     }
 }
@@ -1309,11 +1356,17 @@ fn format_linux_app_list(accessible: Vec<(String, u32)>, windows: Vec<super::App
         .map(|(name, pid)| {
             let frontmost = focused_pid == Some(*pid);
             let marker = if frontmost { "  FRONTMOST" } else { "" };
+            let class = merged.iter().find(|app| *pid != 0 && app.pid == *pid);
+            let (class, id) = class.map_or(("", ""), |app| (&app.name, &app.id));
+            let note = crate::policy::listing_note(*pid, name, id)
+                .or_else(|| crate::policy::listing_note(*pid, class, id))
+                .map(|note| format!("  ({note})"))
+                .unwrap_or_default();
             let name = super::escape_app_field(name);
             let line = if *pid == 0 {
-                format!("{name}  [a11y]{marker}")
+                format!("{name}  [a11y]{note}{marker}")
             } else {
-                format!("{name}  [a11y]  pid={pid}{marker}")
+                format!("{name}  [a11y]  pid={pid}{note}{marker}")
             };
             (frontmost, line)
         })
@@ -1347,6 +1400,25 @@ impl Desktop for LinuxDesktop {
             return Ok(format_app_list(windows?));
         }
         Ok(format_linux_app_list(accessible, windows.unwrap_or_default()))
+    }
+
+    fn learn_names(&mut self) {
+        let _ = self.applications();
+    }
+
+    fn receiver(&mut self, at: InputAt) -> Option<u32> {
+        match at {
+            InputAt::Keyboard => self
+                .focused_pid()
+                .or_else(|| apps::list_apps().ok()?.into_iter().find(|app| app.frontmost).map(|app| app.pid)),
+            InputAt::Pointer => {
+                let (connection, screen) = self.x11().ok()?;
+                let root = connection.setup().roots[*screen].root;
+                let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
+                self.pid_at(pointer.root_x, pointer.root_y)
+            }
+            InputAt::Screen(x, y) => self.pid_at(to_xtest_coord(x, "x").ok()?, to_xtest_coord(y, "y").ok()?),
+        }
     }
 
     fn resolve_pid(&mut self, app: &str) -> Result<u32> {

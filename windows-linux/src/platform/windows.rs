@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible,
-    GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    GetCursorPos, GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
     SendMessageTimeoutW, WM_NULL,
     SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, GWL_STYLE,
@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, Listed, OcrMode, OcrText, truncate};
 use super::typed;
-use super::{Button, Desktop, DesktopError, ElementAction, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use super::{Button, Desktop, DesktopError, ElementAction, InputAt, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
 use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use crate::apps;
 use crate::identity;
@@ -2109,6 +2109,27 @@ impl Desktop for WindowsDesktop {
 
     fn resolve_pid(&mut self, app: &str) -> Result<u32> {
         apps::resolve_pid(app)
+    }
+
+    fn receiver(&mut self, at: InputAt) -> Option<u32> {
+        let window = match at {
+            // Where type_text and press_key send keys: the window last clicked
+            // or activated, else the one in front.
+            InputAt::Keyboard => self
+                .input_window
+                .map(|raw| HWND(raw as *mut _))
+                .filter(|window| unsafe { IsWindow(Some(*window)) }.as_bool())
+                .unwrap_or_else(|| unsafe { GetForegroundWindow() }),
+            InputAt::Pointer => {
+                let mut point = POINT::default();
+                unsafe { GetCursorPos(&mut point) }.ok()?;
+                Self::root_at(f64::from(point.x), f64::from(point.y))?
+            }
+            InputAt::Screen(x, y) => Self::root_at(x, y)?,
+        };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        (pid != 0).then_some(pid)
     }
 
     fn get_app_state(&mut self, app: &str, options: &StateOptions) -> Result<String> {

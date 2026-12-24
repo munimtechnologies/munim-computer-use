@@ -188,6 +188,8 @@ func toolPerformAction(_ args: [String: Any]) -> String {
         fallthrough
     default:
         guard let name = directActions[action], actions.contains(name) else { return unsupported() }
+        // The one action that brings a window forward (#126).
+        if action == "raise", let refusal = PolicyStore.checkForeground("bring a window to the front") { return refusal }
         return perform(name)
     }
 }
@@ -311,7 +313,9 @@ func windowLine(_ w: ListedWindow) -> String {
 
 func toolListWindows(_ args: [String: Any]) -> String {
     var apps: [NSRunningApplication]
-    if let query = args["app"] as? String {
+    if let raw = args["app"], !(raw is NSNull), !(raw is String) { return "error: app must be a string" }
+    let query = args["app"] as? String
+    if let query {
         guard let resolved = resolveApp(query) else { return "error: no running app matching \(query)" }
         if let refusal = PolicyStore.checkApp(resolved.app) { return refusal }
         apps = [resolved.app]
@@ -322,7 +326,7 @@ func toolListWindows(_ args: [String: Any]) -> String {
     var leftOut = 0
     for app in apps {
         let name = app.localizedName ?? "?"
-        if args["app"] == nil, !PolicyStore.quietlyAllowed(name: name, id: app.bundleIdentifier ?? name) {
+        if query == nil, !PolicyStore.quietlyAllowed(name: name, id: app.bundleIdentifier ?? name) {
             leftOut += 1
             continue
         }

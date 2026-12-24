@@ -74,7 +74,7 @@ fn all_tool_defs() -> Value {
     json!([
         {
             "name": "list_apps",
-            "description": "List running applications with their bundle id, pid, window count, and which one is frontmost. Call it first to learn the exact `app` value that get_app_state, screenshot and activate_app accept. One app can have several running instances and only some own windows, so prefer the instance that has windows. Instances that share a name each show their main window title, and a closing note lists their pids: pass the pid to choose one. Read-only: no window or input is touched.",
+            "description": "List running applications with their bundle id, pid, window count, and which one is frontmost. Call it first to learn the exact `app` value that get_app_state, screenshot and activate_app accept. One app can have several running instances and only some own windows, so prefer the instance that has windows. Instances that share a name each show their main window title, and a closing note lists their pids: pass the pid to choose one. An app the user's rules block, or ask about first, is named without its windows. Read-only: no window or input is touched.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -710,7 +710,7 @@ fn all_tool_defs() -> Value {
         },
         {
             "name": "perform_action",
-            "description": "Run one of an element's own accessibility actions: expand or collapse a disclosure or tree row, toggle a checkbox or switch, select a row or tab, increment or decrement a slider or stepper, open its context menu (show_menu), scroll it into view, confirm or cancel a dialog field, or raise a window. It works on background windows and moves nothing on screen. If the element does not support the action, the error lists the ones it does. Use click for an ordinary press.",
+            "description": "Run one of an element's own accessibility actions: expand or collapse a disclosure or tree row, toggle a checkbox or switch, select a row or tab, increment or decrement a slider or stepper, open its context menu (show_menu), scroll it into view, confirm or cancel a dialog field, or raise a window. It works on background windows, and only raise moves anything on screen. If the element does not support the action, the error lists the ones it does. Use click for an ordinary press.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

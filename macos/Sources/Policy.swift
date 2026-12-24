@@ -90,6 +90,12 @@ struct Policy {
         return apps.first(where: { $0.pattern == "*" })?.rule ?? .allow
     }
 
+    /// Whether a rule names this app, rather than only "*" covering it.
+    func names(name: String, id: String) -> Bool {
+        let name = name.lowercased(), id = id.lowercased()
+        return apps.contains { $0.pattern != "*" && ($0.pattern == name || $0.pattern == id) }
+    }
+
     /// Whether the agent may take the foreground. A broken file blocks it,
     /// like everything else the file could have covered.
     var foregroundRule: PolicyRule { error != nil ? .block : (foreground ?? .allow) }
@@ -167,6 +173,25 @@ enum PolicyStore {
             defer { lock.unlock() }
             return approved.contains(id.lowercased())
         }
+    }
+
+    /// What list_apps says instead of an app's windows when the rules keep
+    /// them from being read; nil when they may be.
+    static func listingNote(name: String, id: String) -> String? {
+        if quietlyAllowed(name: name, id: id) { return nil }
+        return current().appRule(name: name, id: id) == .ask ? "the user's rules ask before it is used" : "blocked by the user's rules"
+    }
+
+    /// checkApp for the process about to receive input, by pid. A process that
+    /// is not an ordinary app (a menu bar extra, the service that draws another
+    /// app's open and save panels) is held to rules that name it, not to "*".
+    static func checkReceiver(_ pid: pid_t) -> String? {
+        let policy = current()
+        guard policy.hasAppRules, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        let name = app.localizedName ?? "this app"
+        guard policy.error != nil || app.activationPolicy == .regular
+            || policy.names(name: name, id: app.bundleIdentifier ?? name) else { return nil }
+        return checkApp(app)
     }
 
     /// nil when the app may be used; otherwise the error line for the model.

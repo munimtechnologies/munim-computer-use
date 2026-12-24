@@ -349,7 +349,10 @@ pub fn window_matches_app(row: &WindowRow, query: &str) -> bool {
     }
     let wanted = query.to_lowercase();
     let name = row.app.to_lowercase();
-    name == wanted || row.app_id == wanted || name.contains(&wanted)
+    name == wanted
+        || row.app_id == wanted
+        || name.contains(&wanted)
+        || crate::apps::accessible_name(row.pid).is_some_and(|shown| shown.to_lowercase().contains(&wanted))
 }
 
 /// The whole list_windows reply: lines in front-to-back order of the
@@ -365,7 +368,7 @@ pub fn format_window_list(rows: &[WindowRow], hidden: usize, app: Option<&str>) 
     };
     if hidden > 0 {
         out.push_str(&format!(
-            "\n({hidden} window{} of apps the user's rules block {} left out)",
+            "\n({hidden} window{} of apps the user's rules block or ask about first {} left out)",
             if hidden == 1 { "" } else { "s" },
             if hidden == 1 { "is" } else { "are" }
         ));
@@ -514,7 +517,11 @@ pub fn list_windows(app: Option<&str>) -> Result<String> {
         rows.retain(|row| window_matches_app(row, app));
     }
     let before = rows.len();
-    rows.retain(|row| crate::policy::check_app(&row.app, &row.app_id).is_ok());
+    // Naming an app may prompt for it; listing everything never does.
+    rows.retain(|row| match app {
+        Some(_) => crate::policy::check_running(row.pid, &row.app, &row.app_id).is_ok(),
+        None => crate::policy::listing_note(row.pid, &row.app, &row.app_id).is_none(),
+    });
     let hidden = before - rows.len();
     Ok(format_window_list(&rows, hidden, app))
 }
@@ -532,7 +539,7 @@ pub fn window_row(id: u64) -> Result<WindowRow> {
 #[cfg(any(windows, target_os = "linux"))]
 pub fn set_window(id: u64, change: &WindowChange) -> Result<String> {
     let row = window_row(id)?;
-    crate::policy::check_app(&row.app, &row.app_id)?;
+    crate::policy::check_running(row.pid, &row.app, &row.app_id)?;
     sys::set_window(id, &row, change)
 }
 
@@ -926,7 +933,7 @@ mod tests {
         assert!(!window_matches_app(&first, "notepad"));
         let listed = format_window_list(&[first, second], 1, None);
         assert_eq!(listed.lines().count(), 3);
-        assert!(listed.ends_with("(1 window of apps the user's rules block is left out)"));
+        assert!(listed.ends_with("(1 window of apps the user's rules block or ask about first is left out)"));
         assert!(format_window_list(&[], 0, Some("Foo")).contains("no open windows for 'Foo'"));
         assert_eq!(window_now(5, (1, 2, 3, 4), false, true), "w5 is now at (1, 2) 3×4, maximized");
     }
