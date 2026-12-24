@@ -689,10 +689,25 @@ func windowTarget(for element: AXUIElement) -> WindowTarget? {
     return makeWindowTarget(pid: pid, window: window)
 }
 
+/// Whether a window above the ordinary ones takes clicks at a point, or lets
+/// them through to what is below. The window list does not say, but the system's
+/// own hit test does: it answers with the process that would get the click.
+/// macOS 27.3's Dock keeps an invisible window over the whole screen, which
+/// otherwise took every click, hover and drag at coordinates.
+func overlayTakesClicks(_ pid: pid_t, at point: CGPoint) -> Bool {
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(
+        AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element) == .success,
+        let element, let owner = pidOf(element)
+    else { return true }
+    return owner == pid
+}
+
 /// The frontmost on-screen window containing `point`.
 ///
 /// `CGWindowListCopyWindowInfo` returns windows front to back, so the first
-/// hit is the one a person clicking there would reach.
+/// hit is the one a person clicking there would reach, once click-through
+/// overlays are passed over.
 func windowTarget(under point: CGPoint) -> WindowTarget? {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
@@ -726,6 +741,8 @@ func windowTarget(under point: CGPoint) -> WindowTarget? {
             continue
         }
         if CGRect(x: x, y: y, width: width, height: height).contains(point) {
+            let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer > 0, !overlayTakesClicks(pid, at: point) { continue }
             return WindowTarget(
                 pid: pid,
                 wid: number,
