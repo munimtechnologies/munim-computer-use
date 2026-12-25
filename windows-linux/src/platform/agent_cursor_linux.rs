@@ -48,7 +48,7 @@ static UI_LIVE: AtomicBool = AtomicBool::new(false);
 static HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 enum Cmd {
-    Move { x: f64, y: f64, press: bool },
+    Move { x: f64, y: f64 },
     Hide,
 }
 
@@ -72,13 +72,13 @@ impl AgentCursor {
 
     pub fn show(&self, x: f64, y: f64) {
         if ENABLED.load(Ordering::Relaxed) {
-            move_and_wait(x, y, false);
+            move_and_wait(x, y);
         }
     }
 
     pub fn press(&self, x: f64, y: f64) {
         if ENABLED.load(Ordering::Relaxed) {
-            move_and_wait(x, y, true);
+            move_and_wait(x, y);
         }
     }
 
@@ -104,7 +104,7 @@ impl AgentCursor {
             now_unix_ms().saturating_add(hold.as_millis() as u64),
             Ordering::SeqCst,
         );
-        move_and_wait(x, y, false);
+        move_and_wait(x, y);
     }
 
     pub fn hide(&self) {
@@ -195,21 +195,14 @@ fn ensure_fade_watcher() {
 }
 
 fn task_fade_grace() -> Duration {
-    match crate::identity::env_var("AGENT_CURSOR_TASK_FADE_SECS").ok_or(()) {
-        Ok(raw) => {
-            if let Ok(secs) = raw.trim().parse::<f64>() {
-                // from_secs_f64 panics on inf/NaN/overflow — reject those.
-                if secs.is_finite() && (0.0..3600.0).contains(&secs) {
-                    return Duration::from_secs_f64(secs);
-                }
-            }
-            DEFAULT_TASK_FADE
-        }
-        Err(_) => DEFAULT_TASK_FADE,
-    }
+    crate::identity::env_var("AGENT_CURSOR_TASK_FADE_SECS")
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        // from_secs_f64 panics on inf/NaN/overflow; the range rejects those.
+        .filter(|secs| (0.0..3600.0).contains(secs))
+        .map_or(DEFAULT_TASK_FADE, Duration::from_secs_f64)
 }
 
-fn move_and_wait(x: f64, y: f64, press: bool) {
+fn move_and_wait(x: f64, y: f64) {
     if !UI_LIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -219,7 +212,7 @@ fn move_and_wait(x: f64, y: f64, press: bool) {
         *last = Some((x, y));
         micros
     };
-    post(Cmd::Move { x, y, press });
+    post(Cmd::Move { x, y });
     if wait > 0 {
         thread::sleep(Duration::from_micros(wait));
     }
@@ -230,11 +223,7 @@ fn move_no_wait(x: f64, y: f64) {
     if let Ok(mut last) = LAST_POINT.lock() {
         *last = Some((x, y));
     }
-    post(Cmd::Move {
-        x,
-        y,
-        press: false,
-    });
+    post(Cmd::Move { x, y });
 }
 
 /// How long an action waits for the pointer, by `COMPUTER_USE_SPEED`.
@@ -248,13 +237,10 @@ fn agent_cursor_enabled() -> bool {
     if crate::identity::remote_control() {
         return false;
     }
-    match crate::identity::env_var("AGENT_CURSOR").ok_or(()) {
-        Ok(value) => {
-            let v = value.trim();
-            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+    crate::identity::env_var("AGENT_CURSOR").is_none_or(|value| {
+        let v = value.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+    })
 }
 
 fn post(cmd: Cmd) {
@@ -265,8 +251,6 @@ fn post(cmd: Cmd) {
 
 struct Anim {
     current: Option<(f64, f64)>,
-    target: (f64, f64),
-    vel: (f64, f64),
     path_from: (f64, f64),
     path_c1: (f64, f64),
     path_c2: (f64, f64),
@@ -286,8 +270,6 @@ impl Anim {
     fn new() -> Self {
         Self {
             current: None,
-            target: (0.0, 0.0),
-            vel: (0.0, 0.0),
             path_from: (0.0, 0.0),
             path_c1: (0.0, 0.0),
             path_c2: (0.0, 0.0),
@@ -343,7 +325,6 @@ fn ui_thread(rx: Receiver<Cmd>) {
                 .iter()
                 .flat_map(|d| d.visuals.iter().map(move |v| (d.depth, *v)))
                 .find(|(_, v)| v.visual_id == screen.root_visual)
-                .map(|(d, v)| (d, v))
                 .unwrap_or((
                     screen.root_depth,
                     Visualtype {
@@ -360,26 +341,9 @@ fn ui_thread(rx: Receiver<Cmd>) {
         }
     };
 
-    let win = match conn.generate_id() {
-        Ok(id) => id,
-        Err(_) => {
-            drain_forever(rx);
-            return;
-        }
-    };
-    let gc = match conn.generate_id() {
-        Ok(id) => id,
-        Err(_) => {
-            drain_forever(rx);
-            return;
-        }
-    };
-    let cmap = match conn.generate_id() {
-        Ok(id) => id,
-        Err(_) => {
-            drain_forever(rx);
-            return;
-        }
+    let (Ok(win), Ok(gc), Ok(cmap)) = (conn.generate_id(), conn.generate_id(), conn.generate_id()) else {
+        drain_forever(rx);
+        return;
     };
 
     if conn
@@ -482,9 +446,9 @@ fn ui_thread(rx: Receiver<Cmd>) {
         let mut got = false;
         loop {
             match rx.try_recv() {
-                Ok(Cmd::Move { x, y, press }) => {
+                Ok(Cmd::Move { x, y }) => {
                     got = true;
-                    begin(&mut state, x, y, press);
+                    begin(&mut state, x, y);
                     ensure_shown(&mut overlay, &state);
                     tick(&mut overlay, &mut state);
                 }
@@ -526,8 +490,8 @@ fn ui_thread(rx: Receiver<Cmd>) {
         } else {
             // Idle: block until the next command (or a long poll).
             match rx.recv_timeout(Duration::from_secs(3600)) {
-                Ok(Cmd::Move { x, y, press }) => {
-                    begin(&mut state, x, y, press);
+                Ok(Cmd::Move { x, y }) => {
+                    begin(&mut state, x, y);
                     ensure_shown(&mut overlay, &state);
                     tick(&mut overlay, &mut state);
                 }
@@ -567,12 +531,10 @@ fn find_argb_visual(
     None
 }
 
-fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
-    state.target = (x, y);
+fn begin(state: &mut Anim, x: f64, y: f64) {
     let fresh = state.current.is_none() || !state.visible || state.alpha < 0.05;
     if fresh {
         state.current = Some((x, y));
-        state.vel = (0.0, 0.0);
         state.path_active = false;
         state.tilt = 0.0;
         // Fade in — never pop to full opacity.
@@ -592,7 +554,6 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
 
     if dist < 2.0 {
         state.current = Some((x, y));
-        state.vel = (0.0, 0.0);
         state.path_active = false;
         state.tilt = 0.0;
         return;
@@ -621,7 +582,6 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
     state.path_duration = crate::speed::current().flight_seconds(dist);
     state.path_elapsed = 0.0;
     state.path_active = true;
-    state.vel = (0.0, 0.0);
 }
 
 fn cubic_bezier(
@@ -720,7 +680,6 @@ fn tick(overlay: &mut Overlay, state: &mut Anim) -> bool {
                 state.path_to,
                 t,
             );
-            state.vel = ((pos.0 - cur.0) / dt, (pos.1 - cur.1) / dt);
             cur = pos;
             state.current = Some(cur);
 
@@ -740,7 +699,6 @@ fn tick(overlay: &mut Overlay, state: &mut Anim) -> bool {
 
             if u >= 1.0 {
                 state.current = Some(state.path_to);
-                state.vel = (0.0, 0.0);
                 state.tilt = 0.0; // path flared upright
                 state.path_active = false;
             }
@@ -787,9 +745,8 @@ fn present(overlay: &mut Overlay, alpha: f64) {
         let a8 = a.round().clamp(0.0, 255.0) as u8;
 
         let pixel = pack_pixel(r8, g8, b8, a8, &overlay.visual, overlay.argb, overlay.byte_order);
-        let dest = &mut overlay.put_buf[i * bpp..i * bpp + bpp.min(4)];
-        let take = dest.len().min(4);
-        dest.copy_from_slice(&pixel[..take]);
+        let take = bpp.min(4);
+        overlay.put_buf[i * bpp..i * bpp + take].copy_from_slice(&pixel[..take]);
     }
 
     let _ = overlay.conn.put_image(
@@ -1019,16 +976,13 @@ fn render(buf: &mut [u8], state: &Anim) {
     radial_glow(buf, tip.0 + 6.0, tip.1 + 9.0, 34.0 * breathe);
 
     // Pure 2D: heading rotation only — no squash/stretch.
-    let sx = 1.0;
-    let sy = 1.0;
     let cos_t = state.tilt.cos();
     let sin_t = state.tilt.sin();
 
-    blit_cursor_png(buf, tip, sx, sy, cos_t, sin_t);
+    blit_cursor_png(buf, tip, cos_t, sin_t);
 }
 
 fn cursor_rgba() -> &'static [(u8, u8, u8, u8)] {
-    use std::sync::OnceLock;
     static PIXELS: OnceLock<Vec<(u8, u8, u8, u8)>> = OnceLock::new();
     PIXELS.get_or_init(|| {
         let bytes = include_bytes!("cursor_arrow_112.png");
@@ -1046,14 +1000,9 @@ fn cursor_rgba() -> &'static [(u8, u8, u8, u8)] {
     })
 }
 
-fn blit_cursor_png(buf: &mut [u8], tip: (f64, f64), sx: f64, sy: f64, cos_t: f64, sin_t: f64) {
+fn blit_cursor_png(buf: &mut [u8], tip: (f64, f64), cos_t: f64, sin_t: f64) {
     let pixels = cursor_rgba();
-    let sx = sx.max(0.01);
-    let sy = sy.max(0.01);
-    let inv_det = 1.0 / (sx * sy);
-    let isx = sy * inv_det;
-    let isy = sx * inv_det;
-    let radius = (SIDE as f64) * 0.55 * sx.max(sy);
+    let radius = (SIDE as f64) * 0.55;
     let min_x = (tip.0 - radius).floor().max(0.0) as i32;
     let max_x = (tip.0 + radius).ceil().min((SIDE - 1) as f64) as i32;
     let min_y = (tip.1 - radius).floor().max(0.0) as i32;
@@ -1065,8 +1014,8 @@ fn blit_cursor_png(buf: &mut [u8], tip: (f64, f64), sx: f64, sy: f64, cos_t: f64
             let dy = y as f64 + 0.5 - tip.1;
             let rx = dx * cos_t + dy * sin_t;
             let ry = -dx * sin_t + dy * cos_t;
-            let u = rx * isx + HOTSPOT;
-            let v = ry * isy + HOTSPOT;
+            let u = rx + HOTSPOT;
+            let v = ry + HOTSPOT;
             if u < 0.0 || v < 0.0 || u >= (SIDE as f64) - 1.0 || v >= (SIDE as f64) - 1.0 {
                 continue;
             }
@@ -1075,9 +1024,6 @@ fn blit_cursor_png(buf: &mut [u8], tip: (f64, f64), sx: f64, sy: f64, cos_t: f64
             let fx = u - x0 as f64;
             let fy = v - y0 as f64;
             let sample = |xx: i32, yy: i32| -> (f64, f64, f64, f64) {
-                if xx < 0 || yy < 0 || xx >= SIDE || yy >= SIDE {
-                    return (0.0, 0.0, 0.0, 0.0);
-                }
                 let (r, g, b, a) = pixels[(yy * SIDE + xx) as usize];
                 (r as f64, g as f64, b as f64, a as f64)
             };

@@ -100,8 +100,7 @@ pub(crate) fn resize_rgba(image: &RgbaImage, width: u32, height: u32) -> Option<
     RgbaImage::from_raw(width, height, target.into_vec())
 }
 
-fn encode_image(image: RgbaImage, max_width: u32, format: CaptureFormat) -> Result<Vec<u8>> {
-    let image = downscale(image, max_width);
+fn encode_image(image: RgbaImage, format: CaptureFormat) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     let mut buffer = Vec::new();
     match format {
@@ -301,7 +300,7 @@ pub(crate) fn finish(image: RgbaImage, frame: CaptureFrame, max_width: u32, form
     let image = downscale(image, max_width);
     let (pixel_width, pixel_height) = (image.width(), image.height());
     let solid = solid_colour(&image);
-    Ok(Capture { bytes: encode_image(image, 0, format)?, frame, pixel_width, pixel_height, solid })
+    Ok(Capture { bytes: encode_image(image, format)?, frame, pixel_width, pixel_height, solid })
 }
 
 pub fn capture_display(index: usize, max_width: u32, format: CaptureFormat) -> Result<Capture> {
@@ -460,14 +459,14 @@ mod tests {
 
     #[test]
     fn encodes_a_png_signature() {
-        let png = encode_image(RgbaImage::new(4, 4), DEFAULT_MAX_WIDTH, CaptureFormat::Png)
+        let png = encode_image(RgbaImage::new(4, 4), CaptureFormat::Png)
             .expect("encodes");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
     fn encodes_a_jpeg_signature() {
-        let jpeg = encode_image(RgbaImage::new(8, 8), DEFAULT_MAX_WIDTH, CaptureFormat::Jpeg(55))
+        let jpeg = encode_image(RgbaImage::new(8, 8), CaptureFormat::Jpeg(55))
             .expect("encodes");
         assert_eq!(&jpeg[..2], b"\xff\xd8");
     }
@@ -476,12 +475,12 @@ mod tests {
     fn downscales_only_when_wider_than_the_limit() {
         // Narrower than the cap: dimensions must survive untouched, since
         // upscaling would waste tokens without adding detail.
-        let small = encode_image(RgbaImage::new(100, 50), 400, CaptureFormat::Png).expect("encodes");
+        let small = super::finish(RgbaImage::new(100, 50), frame(), 400, CaptureFormat::Png).expect("encodes").bytes;
         let decoded = image::load_from_memory(&small).expect("decodes");
         assert_eq!((decoded.width(), decoded.height()), (100, 50));
 
         // Wider than the cap: scaled down, aspect ratio preserved.
-        let large = encode_image(RgbaImage::new(1000, 500), 400, CaptureFormat::Png).expect("encodes");
+        let large = super::finish(RgbaImage::new(1000, 500), frame(), 400, CaptureFormat::Png).expect("encodes").bytes;
         let decoded = image::load_from_memory(&large).expect("decodes");
         assert_eq!((decoded.width(), decoded.height()), (400, 200));
     }
@@ -606,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_zero_max_width_disables_downscaling() {
-        let png = encode_image(RgbaImage::new(80, 20), 0, CaptureFormat::Png).expect("encodes");
+        let png = super::finish(RgbaImage::new(80, 20), frame(), 0, CaptureFormat::Png).expect("encodes").bytes;
         let decoded = image::load_from_memory(&png).expect("decodes");
         assert_eq!((decoded.width(), decoded.height()), (80, 20));
     }

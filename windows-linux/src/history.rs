@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::platform::{Desktop, DesktopError, unescape_app_field};
+use crate::recording::iso;
 
 #[derive(Clone)]
 struct Control {
@@ -113,29 +114,9 @@ pub fn run(root: PathBuf) -> Result<(), String> {
                 ..Control::default()
             }),
         };
-        if !control.enabled {
-            write_status(
-                &root,
-                "stopped",
-                true,
-                Some(&segment_id),
-                event_count,
-                None,
-                platform,
-            )?;
-            thread::sleep(Duration::from_secs(2));
-            continue;
-        }
-        if control.paused {
-            write_status(
-                &root,
-                "paused",
-                true,
-                Some(&segment_id),
-                event_count,
-                None,
-                platform,
-            )?;
+        if !control.enabled || control.paused {
+            let phase = if control.enabled { "paused" } else { "stopped" };
+            write_status(&root, phase, true, Some(&segment_id), event_count, None, platform)?;
             thread::sleep(Duration::from_secs(2));
             continue;
         }
@@ -170,17 +151,16 @@ pub fn run(root: PathBuf) -> Result<(), String> {
                     &sample.app_name,
                 ) {
                     sticky_private_windows.insert(session_key.clone());
-                } else if clears_private_sticky(
-                    haystack.as_deref(),
-                    sample.window_title.as_deref(),
-                    &sample.app_name,
-                ) {
+                } else if !is_browser_app(&sample.app_name)
+                    || haystack.as_deref().is_some_and(|text| text.contains("://"))
+                {
                     // Only clear sticky private after an explicit public http(s) URL
-                    // — marker-free AX samples must not re-enable recording.
+                    // — marker-free AX samples must not re-enable recording. The
+                    // private check above has already failed for this sample.
                     sticky_private_windows.remove(&session_key);
                 }
                 let allowed = app_allowed(&sample.app_id, &sample.app_name, &control)
-                    && !sticky_private_windows.contains(&private_session_key(&sample))
+                    && !sticky_private_windows.contains(&session_key)
                     && website_allowed(
                         haystack.as_deref(),
                         sample.window_title.as_deref(),
@@ -345,28 +325,6 @@ fn is_browser_app(app_name: &str) -> bool {
     )
 }
 
-fn clears_private_sticky(
-    haystack: Option<&str>,
-    window_title: Option<&str>,
-    app_name: &str,
-) -> bool {
-    if !is_browser_app(app_name) {
-        return true;
-    }
-    let mut parts = Vec::new();
-    if let Some(title) = window_title {
-        parts.push(title.to_lowercase());
-    }
-    if let Some(raw) = haystack {
-        parts.push(raw.to_lowercase());
-    }
-    let combined = parts.join("\n");
-    if combined.is_empty() || !combined.contains("://") {
-        return false;
-    }
-    !is_private_browsing_context(Some(&combined), window_title, app_name)
-}
-
 fn is_private_browsing_context(
     haystack: Option<&str>,
     window_title: Option<&str>,
@@ -441,17 +399,10 @@ fn window_title_from_outline(outline: &str, app_name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("note: ") && !line.starts_with("… "))
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let body: Vec<&str> = if lines[0].eq_ignore_ascii_case(app_name.trim()) {
-        lines[1..].to_vec()
-    } else {
-        lines
+    let body = match lines.split_first() {
+        Some((first, rest)) if first.eq_ignore_ascii_case(app_name.trim()) => rest,
+        _ => &lines[..],
     };
-    if body.is_empty() {
-        return None;
-    }
     let document_url = body.iter().find_map(|line| {
         let lowered = line.to_lowercase();
         let is_documentish = lowered.contains("document")
@@ -491,15 +442,10 @@ fn window_title_from_outline(outline: &str, app_name: &str) -> Option<String> {
 fn outline_row_label(line: &str) -> String {
     // Outline rows are often "  [e12] role  Name" — strip the leading id marker.
     let trimmed = line.trim();
-    let after_marker = if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(idx) = rest.find(']') {
-            rest[idx + 1..].trim()
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
+    let after_marker = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or(trimmed, |(_, label)| label.trim());
     // AT-SPI often prefixes URLs with a role token, e.g. "document  about:…".
     after_marker
         .split_whitespace()
@@ -555,30 +501,20 @@ fn app_allowed(app_id: &str, app_name: &str, control: &Control) -> bool {
     }
 }
 
+/// `haystack` is `website_haystack`, which starts with the window title.
 fn website_allowed(
-    url_or_title: Option<&str>,
+    haystack: Option<&str>,
     window_title: Option<&str>,
     app_name: &str,
     control: &Control,
 ) -> bool {
-    if control.website_filter_mode == "includeOnly" && control.websites.is_empty() {
-        return false;
-    }
     let include_only = control.website_filter_mode == "includeOnly";
-    let mut haystack_parts = Vec::new();
-    if let Some(title) = window_title {
-        haystack_parts.push(title.to_lowercase());
-    }
-    if let Some(raw) = url_or_title {
-        haystack_parts.push(raw.to_lowercase());
-    }
-    let Some(combined) = (!haystack_parts.is_empty()).then(|| haystack_parts.join("\n")) else {
+    let Some(lowered) = haystack.map(str::to_lowercase) else {
         return !include_only;
     };
-    if is_private_browsing_context(Some(&combined), window_title, app_name) {
+    if is_private_browsing_context(Some(&lowered), window_title, app_name) {
         return false;
     }
-    let lowered = combined;
     let looks_url = lowered.contains("://")
         || lowered.starts_with("about:")
         || lowered.starts_with("chrome:")
@@ -606,38 +542,35 @@ fn host_matches(haystack: &str, needle: &str) -> bool {
         return false;
     }
     let is_path_needle = raw_needle.contains('/');
-    let needle = raw_needle.trim_matches('/').to_lowercase();
-    if needle.is_empty() && !is_path_needle {
-        return false;
-    }
+    let needle = raw_needle.trim_matches('/');
     // Match against URL tokens only. Never strip ?/# from the whole title+outline
     // haystack — titles like "Issue #123" or "What is life?" would cut off the
     // real page URL before host extraction.
-    let candidates = url_candidates(haystack);
+    //
     // Only the first URL token — outline/link URLs must not drive include/exclude
     // (macOS already ignores link AXURLs for the same reason).
-    let Some(raw_url) = candidates.into_iter().next() else {
+    let Some(raw_url) = first_url(haystack) else {
         return false;
     };
     let page = strip_query_and_fragment(&raw_url).to_lowercase();
     if is_path_needle {
         return path_needle_matches(&page, &raw_needle);
     }
-    if let Some(host) = extract_hosts(&page).into_iter().next() {
+    if let Some(host) = first_host(&page) {
         return host == needle || host.ends_with(&format!(".{needle}"));
     }
     false
 }
 
-fn path_needle_matches(page: &str, raw_needle: &str) -> bool {
-    let needle = raw_needle.trim().to_lowercase();
+/// `needle` is trimmed, lower case and holds a `/`.
+fn path_needle_matches(page: &str, needle: &str) -> bool {
     // Full URL needles: https://example.com/private  or origin https://example.com
     if needle.contains("://") {
-        let filter_page = strip_query_and_fragment(&needle).to_lowercase();
-        let Some(want_host) = extract_hosts(&filter_page).into_iter().next() else {
+        let filter_page = strip_query_and_fragment(needle).to_lowercase();
+        let Some(want_host) = first_host(&filter_page) else {
             return false;
         };
-        let Some(have_host) = extract_hosts(page).into_iter().next() else {
+        let Some(have_host) = first_host(page) else {
             return false;
         };
         if !(have_host == want_host || have_host.ends_with(&format!(".{want_host}"))) {
@@ -648,33 +581,25 @@ fn path_needle_matches(page: &str, raw_needle: &str) -> bool {
         if want_path == "/" {
             return true;
         }
-        return path_prefix_match(&normalize_path(&page_path(page)), &want_path);
+        return path_prefix_match(&page_path(page), &want_path);
     }
     // Absolute path needles: /private
     if needle.starts_with('/') {
-        let want = normalize_path(&needle);
-        return path_prefix_match(&normalize_path(&page_path(page)), &want);
+        return path_prefix_match(&page_path(page), needle);
     }
     // Host-qualified: localhost/admin, trusted.example/path, example.com/
-    if let Some((host_part, path_part)) = needle.split_once('/') {
-        if !host_part.is_empty() {
-            let Some(host) = extract_hosts(page).into_iter().next() else {
-                return false;
-            };
-            let host_ok = host == host_part || host.ends_with(&format!(".{host_part}"));
-            if !host_ok {
-                return false;
-            }
-            let path_part = path_part.trim_matches('/');
-            // `example.com/` → whole host.
-            if path_part.is_empty() {
-                return true;
-            }
-            let want = format!("/{path_part}");
-            return path_prefix_match(&normalize_path(&page_path(page)), &want);
-        }
+    let Some((host_part, path_part)) = needle.split_once('/') else {
+        return false;
+    };
+    let Some(host) = first_host(page) else {
+        return false;
+    };
+    if !(host == host_part || host.ends_with(&format!(".{host_part}"))) {
+        return false;
     }
-    false
+    // `example.com/` → whole host.
+    let path_part = path_part.trim_matches('/');
+    path_part.is_empty() || path_prefix_match(&page_path(page), path_part)
 }
 
 fn normalize_path(path: &str) -> String {
@@ -713,53 +638,44 @@ fn strip_query_and_fragment(raw: &str) -> &str {
     &raw[..q.min(h)]
 }
 
-/// Pull discrete URL tokens out of a title/outline haystack.
-fn url_candidates(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(idx) = rest.find("://") {
-        let prefix = &rest[..idx];
-        let scheme_start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.'))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let after = &rest[idx + 3..];
-        let end = if after.starts_with('[') {
-            // IPv6 literals: consume through `]` and optional `:port`.
-            match after.find(']') {
-                Some(br) => {
-                    let after_br = &after[br + 1..];
-                    let more = after_br
-                        .find(|c: char| {
-                            c.is_whitespace()
-                                || matches!(c, '/' | '?' | '#' | ')' | ']' | '>' | '<' | '"' | '\'')
-                        })
-                        .unwrap_or(after_br.len());
-                    br + 1 + more
-                }
-                None => after.len(),
+/// The first URL token in a title/outline haystack.
+fn first_url(raw: &str) -> Option<String> {
+    let idx = raw.find("://")?;
+    let scheme_start = raw[..idx]
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .len();
+    let after = &raw[idx + 3..];
+    let end = if after.starts_with('[') {
+        // IPv6 literals: consume through `]` and optional `:port`.
+        match after.find(']') {
+            Some(br) => {
+                let after_br = &after[br + 1..];
+                let more = after_br
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '/' | '?' | '#' | ')' | ']' | '>' | '<' | '"' | '\'')
+                    })
+                    .unwrap_or(after_br.len());
+                br + 1 + more
             }
-        } else {
-            after
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, ')' | ']' | '>' | '<' | '"' | '\'')
-                })
-                .unwrap_or(after.len())
-        };
-        let mut cand = rest[scheme_start..idx + 3 + end].to_string();
-        while cand.ends_with('>') || cand.ends_with('<') {
-            cand.pop();
+            None => after.len(),
         }
-        if cand.contains("://") {
-            out.push(cand);
-        }
-        rest = &after[end.min(after.len())..];
+    } else {
+        after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '<' | '"' | '\'')
+            })
+            .unwrap_or(after.len())
+    };
+    let mut cand = raw[scheme_start..idx + 3 + end].to_string();
+    while cand.ends_with('>') || cand.ends_with('<') {
+        cand.pop();
     }
-    out
+    Some(cand)
 }
 
-fn extract_hosts(raw: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
+/// The host of the first URL in `raw` that has one.
+fn first_host(raw: &str) -> Option<String> {
     let mut rest = raw;
     while let Some(idx) = rest.find("://") {
         let after = &rest[idx + 3..];
@@ -777,13 +693,12 @@ fn extract_hosts(raw: &str) -> Vec<String> {
         } else {
             after.find(['/', '?', '#', ' ', '\n', '\t']).unwrap_or(after.len())
         };
-        let authority = &after[..end];
-        if let Some(host) = authority_host(authority) {
-            hosts.push(host);
+        if let Some(host) = authority_host(&after[..end]) {
+            return Some(host);
         }
         rest = &after[end.min(after.len())..];
     }
-    hosts
+    None
 }
 
 fn authority_host(authority: &str) -> Option<String> {
@@ -799,10 +714,17 @@ fn authority_host(authority: &str) -> Option<String> {
 fn try_read_control(root: &Path) -> Result<Control, ()> {
     let path = root.join("control.json");
     let raw = fs::read_to_string(path).map_err(|_| ())?;
-    if raw.trim().is_empty() {
-        return Err(());
-    }
     let value = serde_json::from_str::<Value>(&raw).map_err(|_| ())?;
+    let strings = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
     Ok(Control {
         enabled: value
             .get("enabled")
@@ -817,31 +739,13 @@ fn try_read_control(root: &Path) -> Result<Control, ()> {
             .and_then(Value::as_str)
             .unwrap_or("exclude")
             .to_string(),
-        apps: value
-            .get("apps")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        apps: strings("apps"),
         website_filter_mode: value
             .get("websiteFilterMode")
             .and_then(Value::as_str)
             .unwrap_or("exclude")
             .to_string(),
-        websites: value
-            .get("websites")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        websites: strings("websites"),
     })
 }
 
@@ -888,7 +792,7 @@ fn write_metadata(
     let mut payload = json!({
         "sessionID": session_id,
         "segmentID": segment_id,
-        "startedAt": secs_to_iso(started),
+        "startedAt": iso(started),
         "eventCount": event_count,
         "suppressedEventCount": suppressed,
         "platform": platform,
@@ -944,45 +848,17 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn secs_to_iso(secs: u64) -> String {
-    // Keep it simple and stable for filenames/metadata.
-    let datetime = chrono_lite(secs);
-    datetime
-}
-
 fn iso_now() -> String {
-    secs_to_iso(now_secs())
+    iso(now_secs())
 }
 
 fn segment_name(secs: u64) -> String {
     // Unique suffix so concurrent/restarted daemons never share a segment dir.
-    format!("{}-{}", secs_to_iso(secs).replace(':', "-"), uuid_like())
-}
-
-fn chrono_lite(secs: u64) -> String {
-    // Manual UTC formatting without pulling chrono — good enough for segment ids.
-    let days = secs / 86_400;
-    let time = secs % 86_400;
-    let hours = time / 3600;
-    let minutes = (time % 3600) / 60;
-    let seconds = time % 60;
-    // Civil date from days since Unix epoch (Howard Hinnant algorithm).
-    let z = days as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
+    format!("{}-{}", iso(secs).replace(':', "-"), uuid_like())
 }
 
 fn uuid_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -999,7 +875,7 @@ fn uuid_like() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matches, parse_app_line, window_title_from_outline};
+    use super::{first_url, host_matches, parse_app_line, window_title_from_outline};
 
     #[test]
     fn parses_frontmost_app_line() {
@@ -1052,6 +928,16 @@ mod tests {
         let outline = "Firefox\n[e40] document  about:privatebrowsing";
         let title = window_title_from_outline(outline, "Firefox").expect("title");
         assert_eq!(title, "about:privatebrowsing");
+    }
+
+    /// A character of more than one byte right before the scheme used to be
+    /// sliced in half, which panicked and ended the recorder.
+    #[test]
+    fn a_url_right_after_a_non_ascii_character_is_read() {
+        for before in ["\u{201c}", "\u{2014}", "\u{ff1a}", "\u{1f517}", "(", ""] {
+            assert_eq!(first_url(&format!("Read {before}https://a.example/x now")).as_deref(), Some("https://a.example/x"), "{before:?}");
+        }
+        assert_eq!(first_url("\u{201c}://a.example").as_deref(), Some("://a.example"));
     }
 
     #[test]

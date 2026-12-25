@@ -137,13 +137,6 @@ pub fn launch_and_wait(app: &Installed, wait: Duration, extra: &[String]) -> Res
     }
 }
 
-/// Have an app that is already running open files or URLs: the same launch
-/// with the items as arguments, which single-instance apps hand to the copy
-/// that is running.
-pub fn open_in(app: &Installed, items: &[String]) -> Result<()> {
-    start(app, items)
-}
-
 // ── Windows ─────────────────────────────────────────────────────────────────
 
 /// Every app the Start menu lists, desktop programs and packaged apps alike.
@@ -191,7 +184,7 @@ fn parse_start_apps(json: &str) -> Vec<Installed> {
 /// Start it the way its Start menu entry does: through the shell's app folder,
 /// which handles desktop programs and packaged apps alike.
 #[cfg(windows)]
-fn start(app: &Installed, extra: &[String]) -> Result<()> {
+pub fn start(app: &Installed, extra: &[String]) -> Result<()> {
     if !extra.is_empty() {
         return shell_execute(app, extra);
     }
@@ -377,7 +370,7 @@ fn exec_command(exec: &str) -> Option<Vec<String>> {
 /// Run the entry's command detached from this server: its own process group,
 /// no shared stdio, so it outlives the server and never writes into MCP.
 #[cfg(target_os = "linux")]
-fn start(app: &Installed, extra: &[String]) -> Result<()> {
+pub fn start(app: &Installed, extra: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt as _;
     let (program, rest) = app
         .command
@@ -407,7 +400,7 @@ pub fn installed() -> Result<Vec<Installed>> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn start(app: &Installed, _extra: &[String]) -> Result<()> {
+pub fn start(app: &Installed, _extra: &[String]) -> Result<()> {
     Err(DesktopError::new(format!("cannot start {} on this platform", app.name)))
 }
 

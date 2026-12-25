@@ -17,8 +17,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The refusal every acting tool returns while stopped.
-pub const STOPPED_TEXT: &str = "error: stopped_by_user: the person at the computer pressed Escape twice to take over. \
+/// The refusal every acting tool returns while stopped; callers put `error: `
+/// before it.
+pub const STOPPED_TEXT: &str = "stopped_by_user: the person at the computer pressed Escape twice to take over. \
      Stop now, do not retry this or any other action, and ask them what to do next.";
 
 /// A press only counts while the agent is at work: a call is running, or one
