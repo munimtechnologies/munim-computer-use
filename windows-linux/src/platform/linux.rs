@@ -204,7 +204,8 @@ struct Walk {
     /// wrap around (`linux_rows::unwrap`).
     wraps: bool,
     /// Children that searches may still look at, over the whole read. These
-    /// come on top of `visited`: most are never listed.
+    /// come on top of `visited`: most are never listed. By default enough for
+    /// 50 rows of a table just short of `WIDE_TABLE`.
     looks: usize,
 }
 
@@ -216,7 +217,7 @@ impl Children {
 
 impl Walk {
     fn new(options: StateOptions, find_dialogs: bool) -> Self {
-        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false, looks: (options.max_elements * 2).max(512) }
+        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false, looks: (options.max_elements * 4).max(512) }
     }
 
     /// A modal dialog blocks something only when there is something behind
