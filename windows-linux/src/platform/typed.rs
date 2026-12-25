@@ -87,7 +87,7 @@ pub fn describe_typed(sent: usize, target: &str, check: &TypedCheck) -> String {
             "sent {sent} characters as keystrokes{into}; not read back ({why}), so check the field if it matters"
         ),
         TypedCheck::Completed { before, after } => format!(
-            "typed {sent} characters{into}, but the field now holds {after} characters (had {before}): text that was              not typed was added around them, as an autocomplete does (a browser address bar or a search box completing              the entry). Return would act on the completed value. Look at the field first: press Delete to drop a              selected completion, or use set_value to put exactly this text in it."
+            "typed {sent} characters{into}, but the field now holds {after} characters (had {before}): text that was not typed was added around them, as an autocomplete does (a browser address bar or a search box completing the entry). Return would act on the completed value. Look at the field first: press Delete to drop a selected completion, or use set_value to put exactly this text in it."
         ),
         TypedCheck::Incomplete { before, after } => format!(
             "INCOMPLETE: sent {sent} characters as keystrokes{into}, but the field does not hold them — it has {after} \
@@ -142,6 +142,7 @@ mod tests {
         let message = describe_typed(32, "\"Fathom\" (chrome)", &check);
         assert!(message.starts_with("typed 32 characters into \"Fathom\" (chrome), but the field now holds 36"), "{message}");
         assert!(!message.contains("fathom.video"), "the field's content must not reach the message: {message}");
+        assert!(!message.contains("  "), "{message}");
         // Typed over the whole selection, nothing added: verified.
         assert_eq!(check_typed(url, Some(old), Some(url)), TypedCheck::Verified);
         // Typed at a caret in the middle, or over part of the text: the rest was there.
