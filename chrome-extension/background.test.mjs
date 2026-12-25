@@ -2592,6 +2592,37 @@ test("a click on an element in a frame runs in that frame and presses at its pla
   }
 });
 
+// On some machines Chrome dropped the first nudge into the frame too.
+test("a move into a frame that Chrome keeps dropping is nudged a few times, and never pressed unseen", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "frames5" })).tabId;
+  const sent = playFramedPage(tab);
+  const played = pageEval;
+  let missed = 0;
+  pageEval = (method, params, tabId, session) => {
+    const expression = params.expression ?? "";
+    if (expression.includes("window.__cuClickProbe?.done()")) {
+      return { result: { value: { ok: true, tag: "button", label: "Send", x: 30, y: 40, reachable: true, via: "own" } } };
+    }
+    if (expression.includes("probe.seen.hover")) return { result: { value: { hover: missed-- <= 0 } } };
+    if (expression.includes("const probe = window.__cuClickProbe")) return { result: { value: { hover: true, press: true, click: true } } };
+    return played(method, params, tabId, session);
+  };
+  const mouse = () => sent.splice(0).filter(([method]) => method === "Input.dispatchMouseEvent").map(([, params]) => params.type);
+  try {
+    await callAndWait("snapshot", { tabId: tab, sessionId: "frames5" });
+    sent.length = 0;
+    missed = 3;
+    assert.equal((await callAndWait("click", { tabId: tab, index: 4, sessionId: "frames5" })).route, "input");
+    assert.deepEqual(mouse(), [...Array(7).fill("mouseMoved"), "mousePressed", "mouseReleased"], "three nudges, then the press");
+    missed = Infinity;
+    assert.match(await refuses("click", { tabId: tab, index: 4, sessionId: "frames5" }), /moved before it could be pressed.*Nothing was pressed/);
+    assert.deepEqual(mouse(), Array(9).fill("mouseMoved"), "four nudges, then no press");
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "frames5" });
+  }
+});
+
 test("a frame element outside what the frame shows is not pressed", async () => {
   const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "frames3" })).tabId;
   const sent = playFramedPage(tab);

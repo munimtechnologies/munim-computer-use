@@ -2809,11 +2809,15 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
       if (!hovered) {
         // Chrome 159 (Linux, background tab) sometimes never delivers the
         // first move into a frame from another site, whatever the wait. A
-        // nudge and a move back reach it; the probe only counts moves that
-        // land on the element, so one that hits something else still refuses.
-        await move({ x: x + 1, y });
-        await move({ x, y });
-        hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+        // nudge and a move back reach it, though not always the first one: on
+        // some machines one try failed in half the runs, and four never did.
+        // The probe only counts moves that land on the element, so one that
+        // hits something else still refuses.
+        for (let tries = frame ? 4 : 1; !hovered && tries > 0; tries--) {
+          await move({ x: x + 1, y });
+          await move({ x, y });
+          hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+        }
       }
       if (hovered) {
         try {
