@@ -1067,12 +1067,12 @@ async function tabFrames(tabId) {
 
 /// Evaluate in one of the tab's documents. `frame` is undefined (or the main
 /// frame) for the page itself.
-async function evaluateIn(tabId, frame, params) {
-  if (!frame || frame.main) return send(tabId, "Runtime.evaluate", params);
-  if (!frame.world) return send(tabId, "Runtime.evaluate", params, frame.session);
+async function evaluateIn(tabId, frame, params, deadlineMs = undefined) {
+  if (!frame || frame.main) return send(tabId, "Runtime.evaluate", params, undefined, deadlineMs);
+  if (!frame.world) return send(tabId, "Runtime.evaluate", params, frame.session, deadlineMs);
   const world = await send(tabId, "Page.createIsolatedWorld",
     { frameId: frame.id, worldName: FRAME_WORLD, grantUniveralAccess: false }, frame.session);
-  return send(tabId, "Runtime.evaluate", { ...params, contextId: world.executionContextId }, frame.session);
+  return send(tabId, "Runtime.evaluate", { ...params, contextId: world.executionContextId }, frame.session, deadlineMs);
 }
 
 /**
@@ -1641,8 +1641,9 @@ function withDeadline(promise, what, ms = DEBUGGER_TIMEOUT_MS) {
 }
 
 /// One DevTools command for a tab, or with `session` for one of its frames
-/// from another site (see "frames").
-async function send(tabId, method, params = {}, session = undefined) {
+/// from another site (see "frames"). `deadlineMs` replaces the usual limit on
+/// the command itself.
+async function send(tabId, method, params = {}, session = undefined, deadlineMs = DEBUGGER_TIMEOUT_MS) {
   try {
     await withDeadline(attach(tabId), "attaching to the tab");
     // A page paused behind a dialog answers nothing; say so at once instead of
@@ -1650,7 +1651,7 @@ async function send(tabId, method, params = {}, session = undefined) {
     const pending = dialogs.get(tabId);
     if (pending) throw dialogPendingError(tabId, pending);
     const bounded = method === "Runtime.evaluate" ? { timeout: EVALUATE_TIMEOUT_MS, ...params } : params;
-    return await withDeadline(whileNoDialog(tabId, chrome.debugger.sendCommand(debuggee(tabId, session), method, bounded)), method);
+    return await withDeadline(whileNoDialog(tabId, chrome.debugger.sendCommand(debuggee(tabId, session), method, bounded)), method, deadlineMs);
   } catch (error) {
     if (error?.dialog) throw error;
     const message = error?.message || "";
@@ -5553,9 +5554,15 @@ async function evaluateInTab(tabId, p) {
   // A function body so `el` is in scope and statements are allowed; the last
   // expression is what the caller wrote, returned and awaited.
   const expression = `(async () => { ${prefix}return (${p.expression}\n); })()`;
+  // Chrome's own `timeout` stops only code that is running, not a promise that
+  // is still pending, so the same limit also bounds the wait for the answer.
   const res = await evaluateIn(tabId, frame, {
     expression, returnByValue: true, awaitPromise: true, userGesture: false,
     ...(timeout > 0 ? { timeout } : {}),
+  }, timeout || undefined).catch((error) => {
+    if (error?.dialog || !timeout || !/^Runtime\.evaluate (timed out|was stopped)/.test(error?.message ?? "")) throw error;
+    throw new Error(`the expression did not finish within ${timeout} ms (timeout_ms). What it did so far is unknown and a pending ` +
+      "promise keeps running in the page: look at the page before running it again");
   });
   if (res?.exceptionDetails) {
     const ex = res.exceptionDetails;

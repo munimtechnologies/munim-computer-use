@@ -141,6 +141,22 @@ await check("right click by index", async () => {
   const v = await call("evaluate", { tabId, expression: "ctxout.textContent", evaluateAllowed: true });
   assert.match(v.text, /context-menu/, v.text);
 });
+await check("evaluate gives up at timeout_ms, and waits past the usual limit when asked", async () => {
+  const late = (ms, timeoutMs) => call("evaluate", {
+    tabId, expression: `new Promise((r) => setTimeout(() => r("late"), ${ms}))`, timeoutMs, evaluateAllowed: true,
+  });
+  const start = Date.now();
+  const pending = await late(5000, 300);
+  assert.match(pending.error ?? "", /did not finish within 300 ms/, JSON.stringify(pending));
+  assert.ok(Date.now() - start < 3000, `a pending promise held the call for ${Date.now() - start} ms`);
+  const busy = await call("evaluate", {
+    tabId, expression: "(() => { const end = Date.now() + 3000; while (Date.now() < end); })()", timeoutMs: 300, evaluateAllowed: true,
+  });
+  assert.match(busy.error ?? "", /did not finish within 300 ms/, JSON.stringify(busy));
+  // Other commands stop at 6 s; this one may be given up to 10.
+  const slow = await late(6500, 9000);
+  assert.match(slow.text ?? "", /late/, JSON.stringify(slow));
+});
 await check("evaluate gate, value, el, throw", async () => {
   const off = await call("evaluate", { tabId, expression: "1+1" });
   assert.match(off.error, /browser_evaluate is off/);
