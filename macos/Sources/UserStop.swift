@@ -44,6 +44,11 @@ struct EscapeStopState {
         return stopped
     }
 
+    /// No tool call has started for `time`.
+    func quiet(for time: TimeInterval, at now: TimeInterval) -> Bool {
+        now - lastCall >= time
+    }
+
     mutating func agentSentEscape(at now: TimeInterval) {
         lastAgentEscape = now
     }
@@ -69,12 +74,23 @@ struct EscapeStopState {
 final class UserStop: @unchecked Sendable {
     static let shared = UserStop()
 
-    static let refusal =
-        "error: stopped_by_user: the person at the computer pressed Escape twice to take over. "
-        + "Stop now, do not retry this or any other action, and ask them what to do next."
+    /// What a refused tool says: who stopped it, and what to do now.
+    static var refusal: String {
+        shared.lock.lock()
+        defer { shared.lock.unlock() }
+        if shared.state.stopped || !shared.byVoice {
+            return "error: stopped_by_user: the person at the computer pressed Escape twice to take over. "
+                + "Stop now, do not retry this or any other action, and ask them what to do next."
+        }
+        return "error: stopped_by_user: the person at the computer said \"stop\". "
+            + "Stop now, do not retry this or any other action, and call listen to hear what they want next."
+    }
 
     private let lock = NSLock()
     private var state = EscapeStopState()
+    /// The person said "stop" to voice control. Quiet does not lift this,
+    /// listening does.
+    private var byVoice = false
     private var started = false
     private let enabled = !envFlagDisabled("ESCAPE_STOP")
     /// Test hook: SIGUSR1 counts as an Escape press and stops clear after 2 s.
@@ -122,19 +138,36 @@ final class UserStop: @unchecked Sendable {
     /// Called as each tools/call starts. Returns the refusal for a tool that
     /// acts while stopped, or nil.
     func admit(_ tool: String) -> String? {
-        guard enabled else { return nil }
         lock.lock()
-        let stopped = state.toolCall(at: Self.now())
+        let stopped = state.toolCall(at: Self.now()) || byVoice
         lock.unlock()
-        return stopped && !isReadOnlyTool(tool) ? Self.refusal : nil
+        return stopped && !Self.runsWhileStopped(tool) ? Self.refusal : nil
+    }
+
+    /// Tools that look, and the one that closes the microphone.
+    static func runsWhileStopped(_ tool: String) -> Bool {
+        tool == "voice_control" || isReadOnlyTool(tool)
+    }
+
+    /// The person said "stop" (true), or the agent is listening again (false).
+    func voiceStop(_ stop: Bool) {
+        lock.lock()
+        byVoice = stop
+        lock.unlock()
+    }
+
+    /// Whether no tool call has started for `time`.
+    func quiet(for time: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.quiet(for: time, at: Self.now())
     }
 
     /// For steps inside one call (run_steps) and long waits: stopped right now?
     var isStopped: Bool {
-        guard enabled else { return false }
         lock.lock()
         defer { lock.unlock() }
-        return state.stopped
+        return state.stopped || byVoice
     }
 
     func noteAgentEscape() {

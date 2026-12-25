@@ -202,7 +202,7 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
             Ask::Call(name, args) => {
                 let reply = if crate::user_stop::stopped() {
                     abort.store(true, Ordering::SeqCst);
-                    json!({ "thrown": crate::user_stop::STOPPED_TEXT })
+                    json!({ "thrown": crate::user_stop::stopped_text() })
                 } else if forbidden(&name) {
                     json!({ "thrown": format!("run_script cannot call {name}") })
                 } else if !known.iter().any(|tool| tool == &name) {
@@ -237,7 +237,7 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
                     Ending::Threw(message) => {
                         let timed_out = Instant::now() >= deadline;
                         outcome.threw = Some(if crate::user_stop::stopped() {
-                            crate::user_stop::STOPPED_TEXT.to_string()
+                            crate::user_stop::stopped_text().to_string()
                         } else if timed_out && message.contains("interrupted") {
                             format!("stopped after {} ms (timeout_ms)", started.elapsed().as_millis())
                         } else {

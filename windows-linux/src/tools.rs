@@ -913,7 +913,7 @@ pub(crate) fn all_tool_defs() -> Value {
         },
         {
             "name": "listen",
-            "description": "Listen to the person at the computer through the microphone and return what they said as text, for a spoken instruction or a spoken answer to a question (ask with speak first). Recognition runs on this computer. It stops after a pause in speech or at timeout_seconds. The first use may ask the user for microphone and speech-recognition permission. macOS and Windows; on Linux it returns an error.",
+            "description": "Listen to the person at the computer through the microphone and return what they said as text, for a spoken instruction or a spoken answer to a question (ask with speak first). Recognition runs on this computer. It stops after a pause in speech or at timeout_seconds. While voice_control is on it returns what was said since you last listened, or waits for the next thing said. The first use may ask the user for microphone and speech-recognition permission. macOS and Windows; on Linux it returns an error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -934,6 +934,36 @@ pub(crate) fn all_tool_defs() -> Value {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "voice_control",
+            "description": "Let the person drive the session by speaking. Use it when they ask for voice control or to talk instead of type. action start opens the microphone and keeps it open between calls; then work in a loop: listen for an instruction, do it, say the result in a few words with speak, and listen again, until they end it. Whatever they say while you work is added to that tool's result, so follow corrections as they come. Saying \"stop\" refuses your actions until you listen again; saying \"stop listening\" closes the microphone. It also closes after 5 minutes without a tool call. Recognition runs on this computer, and nothing is heard while speak is talking. A microphone also picks up videos and other people, so ask before anything that cannot be undone. macOS and Windows; on Linux it returns an error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop"],
+                        "description": "start or stop"
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Language code such as en-US (default: the system language)"
+                    },
+                    "wake_word": {
+                        "type": "string",
+                        "description": "Pass on only what starts with this word or phrase, such as computer, for a room where people talk to each other. Stopping never needs it"
+                    }
+                },
+                "required": ["action"]
+            },
+            "annotations": {
+                "title": "Voice control",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
                 "openWorldHint": false
             }
         },
@@ -2526,7 +2556,7 @@ mod tests {
         }
     }
 
-    /// The macOS server advertises exactly these 60 tools. Drifting apart would
+    /// The macOS server advertises exactly these 61 tools. Drifting apart would
     /// silently give a model different capabilities per platform.
     #[test]
     fn advertises_the_macos_tool_surface() {
@@ -2538,7 +2568,7 @@ mod tests {
             .map(|tool| tool["name"].as_str().expect("tool has a name"))
             .collect();
 
-        assert_eq!(names.len(), 60, "tool count drifted from the macOS server");
+        assert_eq!(names.len(), 61, "tool count drifted from the macOS server");
         for expected in [
             "list_apps",
             "get_app_state",
@@ -2572,6 +2602,7 @@ mod tests {
             "stop_recording",
             "speak",
             "listen",
+            "voice_control",
             "browser_download",
             "browser_list_downloads",
             "wait",

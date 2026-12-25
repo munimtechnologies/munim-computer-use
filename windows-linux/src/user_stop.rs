@@ -19,8 +19,13 @@ use std::time::{Duration, Instant};
 
 /// The refusal every acting tool returns while stopped; callers put `error: `
 /// before it.
-pub const STOPPED_TEXT: &str = "stopped_by_user: the person at the computer pressed Escape twice to take over. \
+const ESCAPE_TEXT: &str = "stopped_by_user: the person at the computer pressed Escape twice to take over. \
      Stop now, do not retry this or any other action, and ask them what to do next.";
+
+/// The same after the person said "stop" to voice control, which lasts until
+/// the agent listens to them.
+const VOICE_TEXT: &str = "stopped_by_user: the person at the computer said \"stop\". \
+     Stop now, do not retry this or any other action, and call listen to hear what they want next.";
 
 /// A press only counts while the agent is at work: a call is running, or one
 /// started or ended this recently.
@@ -41,6 +46,8 @@ pub struct StopState {
     last_press: Option<Instant>,
     last_agent_escape: Option<Instant>,
     stopped: bool,
+    /// Stopped by voice; quiet does not lift this, listening does.
+    by_voice: bool,
 }
 
 impl StopState {
@@ -98,7 +105,13 @@ impl StopState {
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped
+        self.stopped || self.by_voice
+    }
+
+    /// No call running, and none for `time`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn quiet_for(&self, time: Duration, now: Instant) -> bool {
+        self.calls_running == 0 && self.last_call.is_some_and(|last| now.duration_since(last) >= time)
     }
 }
 
@@ -108,6 +121,7 @@ static STATE: Mutex<StopState> = Mutex::new(StopState {
     last_press: None,
     last_agent_escape: None,
     stopped: false,
+    by_voice: false,
 });
 
 fn with_state<T>(work: impl FnOnce(&mut StopState) -> T) -> T {
@@ -124,6 +138,21 @@ pub fn end_call() {
 
 pub fn stopped() -> bool {
     with_state(|state| state.is_stopped())
+}
+
+/// What a refused tool says: who stopped it, and what to do now.
+pub fn stopped_text() -> &'static str {
+    with_state(|state| if state.stopped || !state.by_voice { ESCAPE_TEXT } else { VOICE_TEXT })
+}
+
+/// The person said "stop" (true), or the agent is listening again (false).
+pub fn voice_stop(stop: bool) {
+    with_state(|state| state.by_voice = stop);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn quiet_for(time: Duration) -> bool {
+    with_state(|state| state.quiet_for(time, Instant::now()))
 }
 
 /// Call before and after the agent sends Escape through the OS.
@@ -338,6 +367,21 @@ mod tests {
         state.end_call(ms(t, 5_400));
         // 15 s of quiet after that call: the next call runs normally.
         state.begin_call(ms(t, 20_400));
+        assert!(!state.is_stopped());
+    }
+
+    #[test]
+    fn a_spoken_stop_lasts_until_the_agent_listens() {
+        let t = Instant::now();
+        let mut state = StopState { by_voice: true, ..StopState::default() };
+        state.begin_call(t);
+        state.end_call(ms(t, 10));
+        state.begin_call(ms(t, 60_000));
+        assert!(state.is_stopped(), "quiet does not lift it");
+        assert!(!state.quiet_for(Duration::from_secs(1), ms(t, 90_000)), "a call is running");
+        state.end_call(ms(t, 60_010));
+        assert!(state.quiet_for(Duration::from_secs(29), ms(t, 90_000)));
+        state.by_voice = false;
         assert!(!state.is_stopped());
     }
 
