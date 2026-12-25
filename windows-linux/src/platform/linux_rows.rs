@@ -170,6 +170,9 @@ fn reach<F: FnMut(&[usize]) -> Vec<Look>>(
                 Look::Header => found.push((*index, true)),
                 Look::Hidden(Place::Above) if back => return Some(()),
                 Look::Hidden(Place::Below) if !back => return Some(()),
+                // The hit was a header that sticks to the top while its rows
+                // scroll (or a footer): the view is still to come.
+                Look::Hidden(Place::Above | Place::Below) => {}
                 Look::Hidden(_) => {
                     run += 1;
                     if run >= gap {
