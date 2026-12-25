@@ -391,8 +391,7 @@ impl Hub {
             let mut guard = lock(writer);
             match guard.as_mut() {
                 None => Err(gone),
-                Some(stream) => writeln!(stream, "{request}")
-                    .and_then(|()| stream.flush())
+                Some(stream) => write_message(stream, &request)
                     .map_err(|error| Link::WriteFailed(error.to_string())),
             }
         };
@@ -818,6 +817,22 @@ fn wait_until(limit: Duration, ready: impl Fn() -> bool) -> Duration {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Room for a whole ordinary message: a 250-element snapshot is about 25 KB.
+const MESSAGE_BUFFER: usize = 64 * 1024;
+
+/// Write one bridge message: compact JSON and a newline. Pipes and sockets are
+/// unbuffered and serde_json writes each quote, comma and escape on its own, so
+/// written straight to one, a 250-element snapshot took 11,000 system calls and
+/// woke its reader for most of them: 60 ms of a peer's call. Long strings (a
+/// screenshot's base64) go straight through the buffer without a copy.
+fn write_message(writer: &mut impl Write, message: &Value) -> std::io::Result<()> {
+    let mut buffered = std::io::BufWriter::with_capacity(MESSAGE_BUFFER, writer);
+    let written = writeln!(buffered, "{message}").and_then(|()| buffered.flush());
+    // After an error, drop what is left: BufWriter would try to send it again.
+    let _ = buffered.into_parts();
+    written
 }
 
 /// Hand a reply line to the call waiting on its id. `from_owner` marks replies
@@ -1382,7 +1397,7 @@ fn serve_peer(hub: &Hub, stream: Stream) {
             }
             _ => json!({ "id": -1, "ok": false, "error": "invalid RPC request" }),
         };
-        if writeln!(send, "{response}").and_then(|()| send.flush()).is_err() {
+        if write_message(&mut send, &response).is_err() {
             break;
         }
     }
@@ -2855,6 +2870,68 @@ mod tests {
         let click = timeout_message("click", Duration::from_secs(20));
         assert!(!click.contains("user's answer"), "{click}");
         assert!(click.contains("another session_id"), "{click}");
+    }
+
+    /// A pipe that records each write it gets, and breaks after `accepts` of them.
+    struct FakePipe {
+        writes: Vec<Vec<u8>>,
+        accepts: usize,
+        refused: usize,
+    }
+
+    impl FakePipe {
+        fn new(accepts: usize) -> Self {
+            Self { writes: Vec::new(), accepts, refused: 0 }
+        }
+    }
+
+    impl std::io::Write for FakePipe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.writes.len() == self.accepts {
+                self.refused += 1;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_message_of_many_fragments_reaches_the_pipe_in_one_write() {
+        let elements: Vec<_> = (0..250)
+            .map(|i| json!({ "i": i, "tag": "button", "label": format!("Item {i} \"open\"\nnow"), "inView": true }))
+            .collect();
+        let message = json!({ "id": 7, "ok": true, "result": { "elements": elements } });
+        let mut pipe = FakePipe::new(usize::MAX);
+        super::write_message(&mut pipe, &message).unwrap();
+        assert_eq!(pipe.writes.len(), 1);
+        let line = String::from_utf8(pipe.writes.concat()).unwrap();
+        assert_eq!(line, format!("{message}\n"));
+        assert_eq!(line.matches('\n').count(), 1, "the reader splits messages at newlines");
+    }
+
+    #[test]
+    fn a_long_string_passes_through_whole_and_the_newline_comes_last() {
+        let data = "iVBO".repeat(250_000);
+        let message = json!({ "id": 7, "ok": true, "result": { "data": data, "mimeType": "image/png" } });
+        let mut pipe = FakePipe::new(usize::MAX);
+        super::write_message(&mut pipe, &message).unwrap();
+        assert!(pipe.writes.iter().any(|bytes| bytes == data.as_bytes()), "the image was cut up or copied");
+        assert!(pipe.writes.len() <= 3, "{} writes", pipe.writes.len());
+        assert_eq!(pipe.writes.concat(), format!("{message}\n").into_bytes());
+    }
+
+    #[test]
+    fn nothing_more_is_sent_after_a_write_fails() {
+        // More than one buffer of short strings, so a second write is due.
+        let message = json!({ "words": vec!["word"; 20_000] });
+        let mut pipe = FakePipe::new(1);
+        assert!(super::write_message(&mut pipe, &message).is_err());
+        assert_eq!(pipe.refused, 1, "the failed write was tried again");
+        assert!(!pipe.writes.concat().contains(&b'\n'), "a cut-off message must not look complete");
     }
 
     /// A connected local socket pair: (the peer's end, the owner's end).
