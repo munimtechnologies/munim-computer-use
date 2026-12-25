@@ -12,7 +12,8 @@ pub type Rect = (i32, i32, i32, i32);
 pub enum Place {
     Above,
     Below,
-    /// Level with the view, but left or right of it.
+    /// Level with the view, but left or right of it. Counts as hidden like
+    /// any other: a sheet's row goes on for 16,384 cells.
     Beside,
     /// Inside the view by its rectangle, yet reported hidden (clipped by
     /// something else).
@@ -113,12 +114,17 @@ impl View {
     }
 
     /// Screen points likely to land on a row, for the app's own hit test. The
-    /// first ones avoid row headers and short rows.
-    pub fn points(&self) -> Vec<(i32, i32)> {
+    /// first ones avoid row headers and short rows, unless the `top` row is
+    /// wanted.
+    pub fn points(&self, top: bool) -> Vec<(i32, i32)> {
         let Some(view) = self.screen else { return Vec::new() };
+        let first = (20.0, (10.0 / view.height).min(0.5));
         [(20.0, 0.5), (80.0, 0.5), (view.width / 2.0, 0.5), (20.0, 0.25), (20.0, 0.75)]
-            .into_iter()
-            .map(|(dx, share)| ((view.x + f64::min(dx, view.width / 2.0)) as i32, (view.y + view.height * share) as i32))
+            .iter()
+            .rev()
+            .chain(top.then_some(&first))
+            .rev()
+            .map(|(dx, share)| ((view.x + f64::min(*dx, view.width / 2.0)) as i32, (view.y + view.height * share) as i32))
             .collect()
     }
 }
@@ -142,7 +148,7 @@ const BATCH_MAX: usize = 64;
 
 /// The visible children (and headers met) going one way from `from`, within
 /// `low..high`. Stops past the edge of the view, or after `gap` hidden
-/// children in a row whose place is not known. `None` when out of looks.
+/// children in a row that say neither. `None` when out of looks.
 fn reach<F: FnMut(&[usize]) -> Vec<Look>>(
     looker: &mut Looker<F>, from: usize, low: usize, high: usize, back: bool, gap: usize, found: &mut Vec<(usize, bool)>,
 ) -> Option<()> {
@@ -164,7 +170,6 @@ fn reach<F: FnMut(&[usize]) -> Vec<Look>>(
                 Look::Header => found.push((*index, true)),
                 Look::Hidden(Place::Above) if back => return Some(()),
                 Look::Hidden(Place::Below) if !back => return Some(()),
-                Look::Hidden(Place::Beside) => {}
                 Look::Hidden(_) => {
                     run += 1;
                     if run >= gap {
@@ -457,9 +462,10 @@ mod tests {
         // GTK3: hidden rows have no place, and the hit test points are in the clip.
         let view = View::of(Some((0, -503, 1000, 2100)), Some((460, -306, 1000, 2100)), Some(Bounds::new(0.0, 0.0, 1000.0, 700.0)), false);
         assert_eq!(view.place(Some((i32::MIN, i32::MIN, 1000, 21)), Some((i32::MIN, i32::MIN, 1000, 21))), Place::Unknown);
-        assert_eq!(view.points()[0], (480, 547));
+        assert_eq!(view.points(false)[0], (480, 547));
+        assert_eq!(view.points(true)[..2], [(480, 207), (480, 547)]);
         assert!(view.share.is_some_and(|(starts, shown)| (starts[0] - 503.0 / 2100.0).abs() < 1e-9 && (shown - 1.0 / 3.0).abs() < 1e-9));
-        assert!(View::of(None, None, None, false).points().is_empty());
+        assert!(View::of(None, None, None, false).points(false).is_empty());
     }
 
     /// Sections of `size` rows, each under a header that sticks to the top.

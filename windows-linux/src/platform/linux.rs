@@ -81,6 +81,11 @@ const CHILD_BATCH: usize = 32;
 /// How many rows must be left to look for the visible ones, not read them all.
 const SEARCH_FROM: usize = 32;
 
+/// Tables with more columns than this list one visible row. The cells of a
+/// spreadsheet's other rows are 16,384 children apart, and there are enough of
+/// them in view to leave no room for the rest of the window.
+const WIDE_TABLE: usize = 64;
+
 /// Containers whose children come in order down the view.
 fn is_ordered(role: Role) -> bool {
     matches!(role, Role::List | Role::ListBox | Role::Table | Role::Tree | Role::TreeTable)
@@ -1082,11 +1087,8 @@ impl LinuxDesktop {
                     // A table's row can go on past its right edge.
                     let beside = seen_visible
                         && !searched
-                        && match place {
-                            Place::Beside => true,
-                            Place::Unknown => self.columns(element) > 1,
-                            _ => false,
-                        };
+                        && matches!(place, Place::Beside | Place::Unknown)
+                        && (2..=WIDE_TABLE).contains(&self.columns(element));
                     // A header row that stays put is followed by rows above
                     // the view.
                     let above = !searched && total - next > SEARCH_FROM && (!seen_visible || place == Place::Above);
@@ -1191,11 +1193,14 @@ impl LinuxDesktop {
         &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, wraps: bool, view: &View,
         clip: Option<Bounds>, budget: usize,
     ) -> Option<Vec<usize>> {
-        let gap = self.columns(element);
+        let columns = self.columns(element);
+        let wide = columns > WIDE_TABLE;
+        // Far enough to reach the next row's cells, but not in a wide table.
+        let gap = if wide { 1 } else { columns };
         let total = children.total;
         // A widget taller than its view holds a widget per row, and GTK3 then
         // hit-tests them one by one, in quadratic time.
-        let hits = if onward || view.share.is_some() { Vec::new() } else { self.hits(element, view) };
+        let hits = if onward || view.share.is_some() { Vec::new() } else { self.hits(element, view, wide) };
         let look = |indexes: &[usize]| {
             if children.list.is_none() {
                 self.fetch(element, children, indexes);
@@ -1243,10 +1248,11 @@ impl LinuxDesktop {
 
     /// Children of `element` the app's own hit test finds in the view, each
     /// with the index it gives. Not every toolkit answers, and a covered
-    /// window can answer for something else.
-    fn hits(&self, element: &ElementRef, view: &View) -> Vec<(usize, ElementRef)> {
+    /// window can answer for something else. `top` asks for the first row in
+    /// view before any other.
+    fn hits(&self, element: &ElementRef, view: &View, top: bool) -> Vec<(usize, ElementRef)> {
         let Some(component) = self.component(element) else { return Vec::new() };
-        let points = view.points().into_iter().map(|(x, y)| component.get_accessible_at_point(x, y, CoordType::Screen));
+        let points = view.points(top).into_iter().map(|(x, y)| component.get_accessible_at_point(x, y, CoordType::Screen));
         let mut under: Vec<ElementRef> = Vec::new();
         for object in block_on(join_all(points)).into_iter().flatten() {
             let hit = to_ref(&object);
