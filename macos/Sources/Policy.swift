@@ -116,7 +116,7 @@ enum PolicyStore {
     private static var cached = Policy()
     private static var approved: Set<String> = []
 
-    static var path: String? {
+    static var path: String {
         if let explicit = Identity.current.tunable("POLICY"), !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
             return explicit
         }
@@ -128,13 +128,13 @@ enum PolicyStore {
         lock.lock()
         defer { lock.unlock() }
         let path = self.path
-        let attributes = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0) }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
         let stamp = attributes.map {
             (($0[.modificationDate] as? Date) ?? .distantPast, ($0[.size] as? NSNumber)?.intValue ?? 0)
         }
         if path == cachedPath, stamp?.0 == cachedStamp?.0, stamp?.1 == cachedStamp?.1 { return cached }
         var policy = Policy()
-        if let path, stamp != nil {
+        if stamp != nil {
             if let data = FileManager.default.contents(atPath: path) {
                 switch Policy.parse(data) {
                 case .success(let parsed): policy = parsed
@@ -156,16 +156,13 @@ enum PolicyStore {
         let policy = current()
         if let error = policy.error { return "error: \(error) — fix it before using the browser" }
         if policy.evaluateAllowed { return nil }
-        return "error: browser_evaluate is off. The user can turn it on by setting \"evaluate\": \"allow\" in policy.json (\(path ?? "policy.json")); site rules still apply."
+        return "error: browser_evaluate is off. The user can turn it on by setting \"evaluate\": \"allow\" in policy.json (\(path)); site rules still apply."
     }
 
     /// Whether the app may be read without asking: allowed outright, or already
     /// approved this session. For listings, which must not put up prompts.
     static func quietlyAllowed(name: String, id: String) -> Bool {
-        let policy = current()
-        guard policy.hasAppRules else { return true }
-        if policy.error != nil { return false }
-        switch policy.appRule(name: name, id: id) {
+        switch current().appRule(name: name, id: id) {
         case .allow: return true
         case .block: return false
         case .ask:
@@ -212,21 +209,27 @@ enum PolicyStore {
         case .block:
             return "error: \(name) is blocked by the user's Computer Use policy — do not try to reach it another way"
         case .ask:
-            let key = id.lowercased()
-            lock.lock()
-            let known = approved.contains(key)
-            lock.unlock()
-            if known { return nil }
-            guard confirm(
+            return askOnce(
+                id.lowercased(),
                 title: "Let the agent use \(name)?",
                 detail: "Your Computer Use policy asks before the agent reads or controls this app. "
-                    + "Allowing it lasts until this agent session ends.")
-            else { return "error: the user declined to let the agent use \(name)" }
-            lock.lock()
-            approved.insert(key)
-            lock.unlock()
-            return nil
+                    + "Allowing it lasts until this agent session ends.",
+                refusal: "error: the user declined to let the agent use \(name)")
         }
+    }
+
+    /// nil when the user approved `key` this session, now or earlier; otherwise
+    /// `refusal`. The lock is not held while the prompt is up.
+    private static func askOnce(_ key: String, title: String, detail: String, refusal: String) -> String? {
+        lock.lock()
+        let known = approved.contains(key)
+        lock.unlock()
+        if known { return nil }
+        guard confirm(title: title, detail: detail) else { return refusal }
+        lock.lock()
+        approved.insert(key)
+        lock.unlock()
+        return nil
     }
 
     /// nil when the agent may take the screen to `action` (what is about to come
@@ -242,23 +245,14 @@ enum PolicyStore {
         case .block:
             return foregroundRequired(action, broken: policy.error)
         case .ask:
-            let key = "\u{0}foreground"
-            lock.lock()
-            let known = approved.contains(key)
-            lock.unlock()
-            if known { return nil }
-            guard confirm(
+            // The NUL keeps this key apart from every bundle id.
+            return askOnce(
+                "\u{0}foreground",
                 title: "Let the agent take over the screen?",
                 detail: "To \(action), it needs to bring a window to the front. Your Computer Use policy asks first. "
-                    + "Allowing it lasts until this agent session ends.")
-            else {
-                return "error: foreground_required: the user declined to let the agent take over the screen to \(action); "
-                    + "nothing was done. Keep to actions that work in the background, or ask the user to do this step"
-            }
-            lock.lock()
-            approved.insert(key)
-            lock.unlock()
-            return nil
+                    + "Allowing it lasts until this agent session ends.",
+                refusal: "error: foreground_required: the user declined to let the agent take over the screen to \(action); "
+                    + "nothing was done. Keep to actions that work in the background, or ask the user to do this step")
         }
     }
 

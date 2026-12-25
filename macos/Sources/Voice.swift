@@ -6,10 +6,9 @@ import Speech
 //
 // speak uses the system text-to-speech voice. listen records from the
 // microphone and transcribes on this Mac (SFSpeechRecognizer, on-device when
-// the language supports it). The bare server needs usage descriptions for the
-// microphone and speech recognition, which are embedded in the executable
-// (macos/Info.plist, see Package.swift); the permission itself belongs to the
-// app that started the server. Escape pressed twice stops both.
+// the language supports it). The microphone and speech-recognition
+// permissions belong to the app that started the server (see
+// ListenPermissions). Escape pressed twice stops both.
 
 final class Speaker: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     static let shared = Speaker()

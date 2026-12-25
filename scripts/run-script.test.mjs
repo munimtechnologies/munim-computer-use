@@ -82,6 +82,10 @@ try {
   assert.equal(result.isError, true);
   assert.match(texts(result)[0], /threw: Error: boom/);
 
+  // The context is the bare language: no timers, network, modules or process.
+  result = await run({ script: "return [typeof setTimeout, typeof setInterval, typeof fetch, typeof XMLHttpRequest, typeof require, typeof process].join()" });
+  assert.equal(texts(result).at(-1), `returned: ${Array(6).fill("undefined").join()}`);
+
   // Batch and recording tools cannot be called from a script.
   for (const tool of ["run_script", "run_steps", "start_recording", "stop_recording"]) {
     result = await run({ script: `call('${tool}', {})` });

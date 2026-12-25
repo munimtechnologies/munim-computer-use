@@ -22,12 +22,6 @@ final class Recorder: @unchecked Sendable {
     private static let resultChars = 4000
     private static let shotWidth = 1280
 
-    var isRecording: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return directory != nil
-    }
-
     func start(_ args: [String: Any]) -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
