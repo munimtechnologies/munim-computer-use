@@ -2449,6 +2449,86 @@ test("a snapshot lists controls inside frames, numbered after the page's and pla
   }
 });
 
+/// A page of `counts[0]` controls holding a same-site and a cross-site frame
+/// of `counts[1]` and `counts[2]`. `cutAt(options)` is where naming stops.
+function playLongPage(tab, counts, cutAt = () => Infinity) {
+  playFramedPage(tab);
+  const played = pageEval;
+  const asked = [];
+  pageEval = (method, params, tabId, session) => {
+    const expression = params.expression ?? "";
+    if (method !== "Runtime.evaluate" || !expression.includes("const base = options.base")) return played(method, params, tabId, session);
+    const options = JSON.parse(expression.slice(expression.lastIndexOf("(") + 1, -1));
+    const where = session === "S-CHAT" ? 2 : params.contextId === 7 ? 1 : 0;
+    asked.push({ where, ...options });
+    const end = options.base + counts[where];
+    const last = Math.min(end, options.offset + options.limit);
+    const stop = Math.min(last, cutAt(options));
+    const elements = [];
+    for (let i = Math.max(options.base, options.offset); i < stop; i++) elements.push({ i, tag: "button", label: `Control ${i}`, x: 1, y: 1, inView: true });
+    return { result: { value: {
+      title: "Long", url: "x", elements, total: counts[where], offset: options.offset, limit: options.limit,
+      frames: where ? 0 : 2, framed: where ? 0 : 2, scope: "page", shown: true, truncated: false, nextOffset: null,
+      ...(stop < last ? { cut: true } : {}),
+    } } };
+  };
+  return asked;
+}
+
+test("a search reads a long page and its frames in one pass", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "search1" })).tabId;
+  const asked = playLongPage(tab, [900, 300, 200]);
+  try {
+    const result = await callAndWait("snapshot", { tabId: tab, query: " CONTROL 9", sessionId: "search1" });
+    assert.deepEqual(asked.map(({ where, offset, limit, base }) => [where, offset, limit, base]),
+      [[0, 0, 4000, 0], [1, 0, 4000, 900], [2, 0, 4000, 1200]]);
+    assert.ok(asked.every((options) => options.budgetMs > 0));
+    // 9, 90-99 and 900-999; those from 900 on are the first frame's.
+    assert.equal(result.elements.length, 111);
+    assert.equal(result.elements.filter((element) => element.frame === "FAQ" || element.frame === "Long").length, 100);
+    assert.equal(result.note, '111 of 1400 elements match "CONTROL 9"');
+    assert.equal(result.framesSearched, 2);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "search1" });
+  }
+});
+
+test("a search that runs out of time in a pass goes on where it stopped", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "search2" })).tabId;
+  // Each document names at most 250 elements a pass.
+  const asked = playLongPage(tab, [600, 300, 200], ({ offset, base }) => Math.max(offset, base) + 250);
+  try {
+    const result = await callAndWait("snapshot", { tabId: tab, query: "control", limit: 5, sessionId: "search2" });
+    assert.deepEqual(asked.map(({ where, offset, limit, base }) => [where, offset, limit, base]), [
+      [0, 0, 4000, 0], [1, 0, 0, 600], [2, 0, 0, 900],
+      [0, 250, 3750, 0], [1, 250, 0, 600], [2, 250, 0, 900],
+      // The page's last 100, then 250 of the first frame's.
+      [0, 500, 3500, 0], [1, 500, 3500, 600], [2, 500, 0, 900],
+      [0, 850, 3150, 0], [1, 850, 3150, 600], [2, 850, 3150, 900],
+    ]);
+    assert.equal(result.note, '1100 of 1100 elements match "control"; the first 5 are listed');
+    assert.deepEqual([...result.elements].map((element) => element.i), [0, 1, 2, 3, 4]);
+    assert.equal("cut" in result, false);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "search2" });
+  }
+});
+
+test("a search looks through 4000 elements at most and says so", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "search3" })).tabId;
+  playLongPage(tab, [3900, 300, 200], ({ offset, base }) => Math.max(offset, base) + 1500);
+  try {
+    const result = await callAndWait("snapshot", { tabId: tab, query: "control 41", sessionId: "search3" });
+    assert.equal(result.note, '11 of 4000 elements match "control 41"; only the first 4000 of 4400 elements were searched');
+    assert.match(await refuses("snapshot", { tabId: tab, query: "control", limit: 251, sessionId: "search3" }), /limit must/);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "search3" });
+  }
+});
+
 test("a click on an element in a frame runs in that frame and presses at its place on the page", async () => {
   const tab = (await call("open_tab", { url: "https://shop.example/support", sessionId: "frames2" })).tabId;
   const sent = playFramedPage(tab);

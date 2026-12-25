@@ -355,6 +355,60 @@ try {
     assert.equal(await evaluate('document.querySelectorAll(\'button[hidden][data-cu-idx]\').length'), 0);
     console.log("PASS bounded pagination, unique actionable global indices, stale-index cleanup");
 
+    // A search takes the whole page in one pass, or in several when naming
+    // the elements runs out of time; both match the page-by-page snapshot.
+    await set(buttons(260, "Row") + "<main>" + "<div><input type=checkbox></div>".repeat(300) + "Pick</main><table><tr><td>Ana<td>Admin</tr></table>");
+    const paged = [];
+    while (paged.length < 561) paged.push(...(await snapshot({ offset: paged.length })).elements);
+    const whole = await snapshot({ limit: 4000, budgetMs: 60000 });
+    assert.deepEqual(whole.elements, paged);
+    assert.equal(whole.cut, undefined);
+    assert.equal(paged[300].label, "", "a grid's text does not name one of its boxes");
+    assert.equal(paged[560].label, "Ana | Admin");
+    const parts = [];
+    for (let pass = 0; parts.length < 561; pass++) {
+      const part = await snapshot({ offset: parts.length, limit: 4000, budgetMs: 0.001 });
+      assert.equal(part.elements.length, [250, 250, 61][pass], "at least a page of elements a pass");
+      assert.equal(part.total, 561, "elements it had no time to name are still numbered");
+      assert.equal(part.cut, pass < 2 ? true : undefined);
+      parts.push(...part.elements);
+    }
+    assert.deepEqual(parts, paged);
+    console.log("PASS a search pass matches the paged snapshot, also when it runs out of time");
+
+    // Remembering what the walk found at shared ancestors must not change
+    // any answer, whatever order elements are asked in.
+    await set('<div style="opacity:0"><p>faded</p><input id="in-faded"></div><input id="faded" style="opacity:0"><label style="opacity:0"><input><button>b</button></label>' +
+      '<div inert><p>inert</p><dialog id="top"><button>top</button><div inert><b>own inert</b></div><div aria-hidden="TRUE"><i>x</i></div></dialog><p>inert too</p></div>' +
+      '<div style="visibility:hidden"><p>v</p><p style="visibility:visible">shown</p></div><div style="display:contents"><p>contents</p></div>' +
+      '<div style="content-visibility:hidden"><p>skipped</p></div><details><summary>s</summary><p>closed</p></details><div hidden><p>h</p></div>' +
+      '<x-memo><button>slotted</button><button slot="off">hidden slot</button></x-memo>');
+    await evaluate(`document.getElementById('top').showModal();
+      document.querySelector('x-memo').attachShadow({ mode: 'open' }).innerHTML = '<div><slot></slot></div><div style="opacity:0"><slot name="off"></slot><button>own</button></div>'; true`);
+    const remembered = await evaluate(`(() => {
+      const visible = ${vm.runInNewContext(declaration + "; isElementVisibleInPage").toString()};
+      const all = [...document.body.querySelectorAll('*'), ...document.querySelector('x-memo').shadowRoot.querySelectorAll('*')];
+      const wrong = [];
+      for (const order of [all, [...all].reverse()]) {
+        const seen = [new Map(), new Map()];
+        for (const el of order) for (const why of [false, true]) {
+          if (visible(el, why, seen) !== visible(el, why)) wrong.push(el.outerHTML);
+        }
+      }
+      return { wrong, shown: all.filter((el) => visible(el)).length, hidden: [...new Set(all.map((el) => visible(el, true)))].sort() };
+    })()`);
+    assert.deepEqual(remembered.wrong, []);
+    assert.ok(remembered.shown > 5);
+    for (const reason of ["aria-hidden", "inert", "opacity 0", "visibility: hidden"]) assert.ok(remembered.hidden.includes(reason), reason);
+    // And it lasts one snapshot: the next sees what changed.
+    await set('<div id="wrap"><button>One</button><button>Two</button></div>');
+    assert.equal((await snapshot()).total, 2);
+    await evaluate("document.getElementById('wrap').inert = true");
+    assert.equal((await snapshot()).total, 0);
+    await evaluate("document.getElementById('wrap').inert = false");
+    assert.equal((await snapshot()).total, 2);
+    console.log("PASS remembered ancestors give the same visibility, for one snapshot only");
+
     // Radix, MUI and Headless UI render an open select's options in a portal
     // at the end of <body>, outside the dialog that owns the select.
     const dialog = '<div role="dialog" aria-modal="true" style="position:fixed;inset:0;background:white"><input role="combobox" aria-label="Country" aria-controls="countries" aria-expanded="true"><button>Save</button></div>';

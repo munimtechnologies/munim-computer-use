@@ -780,6 +780,16 @@ check("snapshot scopes appended modal controls and indexed actions reach them", 
   assert.match(after, /scope: modal/);
 });
 
+check("a snapshot query searches past the first page and its indices can be clicked", async () => {
+  const html = Array.from({ length: 700 }, (_, i) => `<button onclick="document.title = 'Clicked ${i}'">Control ${i}</button>`).join("");
+  await evaluateIn((url) => url === `${base}/next`, `document.body.innerHTML = ${JSON.stringify(html)}; true`);
+  const found = await ok("browser_snapshot", { tab_id: tab, query: "control 69" });
+  assert.match(found, /11 of 700 elements match "control 69"/);
+  assert.match(found, /\[69\] button "Control 69"/);
+  assert.match(found, /\[699\] button "Control 699"/);
+  assert.match(await ok("browser_click", { tab_id: tab, index: 698, return_state: true }), /Clicked 698/);
+});
+
 check("snapshot pagination reaches all controls with stable global indices", async () => {
   const html = Array.from({ length: 270 }, (_, i) => `<button>Control ${i}</button>`).join("");
   await evaluateIn((url) => url === `${base}/next`, `document.body.innerHTML = ${JSON.stringify(html)}; document.querySelectorAll('button')[250].onclick = () => document.title = 'Page two clicked'; true`);

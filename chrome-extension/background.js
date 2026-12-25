@@ -1680,8 +1680,16 @@ async function send(tabId, method, params = {}, session = undefined, deadlineMs 
 /** Shared by snapshots and explicit readiness checks, serialized into the page. */
 /// With `why === true` it returns why the element is hidden instead ("" when
 /// it is visible), for snapshots that find nothing to say what they left out.
-function isElementVisibleInPage(el, why) {
-  const hidden = (reason) => (why === true ? reason : false);
+/// `seen` ([new Map(), new Map()]) remembers what the walk found at each
+/// ancestor, so checking a whole page does not walk the same ones for every
+/// element. Only for calls within one synchronous pass: it is never refreshed.
+function isElementVisibleInPage(el, why, seen) {
+  const walked = [];
+  const remember = (reason) => { for (const [known, node] of walked.splice(0)) known.set(node, reason); };
+  const hidden = (reason) => {
+    remember(reason);
+    return why === true ? reason : false;
+  };
   const r = el.getBoundingClientRect();
   if (r.width < 2 || r.height < 2) return hidden("no size");
   // Styled labels often use transparent native controls as real hit targets.
@@ -1703,6 +1711,15 @@ function isElementVisibleInPage(el, why) {
   // Walk the flat tree (slot, then shadow host), so a hidden host or a hidden
   // slot hides the shadow content and slotted children it renders.
   for (let node = el; node; node = node.assignedSlot || node.parentElement || node.parentNode?.host || null) {
+    // `el` itself is not remembered: a transparent control is judged
+    // differently as the target than as an ancestor.
+    if (seen && node !== el) {
+      const known = seen[escapedInert ? 1 : 0];
+      const reason = known.get(node);
+      if (reason) return hidden(reason);
+      if (reason === "") break;
+      walked.push([known, node]);
+    }
     if (node.hidden) return hidden("hidden");
     if (node.getAttribute("aria-hidden")?.toLowerCase() === "true") return hidden("aria-hidden");
     if (node.inert && !escapedInert) return hidden("inert");
@@ -1713,6 +1730,7 @@ function isElementVisibleInPage(el, why) {
     if (style.contentVisibility === "hidden") return hidden("content-visibility: hidden");
     if (Number(style.opacity) === 0 && (node !== el || !transparentControl) && !fadingIn(node)) return hidden("opacity 0");
   }
+  remember("");
   const style = getComputedStyle(el);
   if (style.visibility === "hidden" || style.visibility === "collapse") return hidden("visibility: hidden");
   return why === true ? "" : true;
@@ -1789,9 +1807,11 @@ function pageDomInPage() {
  * agent ticked Admin when it meant another box. In order: aria-label,
  * aria-labelledby, an associated <label>, then the nearest wrapper with text
  * that holds no other control (custom checkbox components such as Angular
- * Material's put the text beside the input, not in a label).
+ * Material's put the text beside the input, not in a label). `seen` (a Map)
+ * remembers each wrapper's text and controls within one synchronous pass, for
+ * a grid of controls that all share one.
  */
-function controlLabelInPage(el, dom, wrappers = true) {
+function controlLabelInPage(el, dom, wrappers = true, seen = new Map()) {
   const clean = (text) => String(text || "").replace(/\s+/g, " ").trim();
   const aria = clean(el.getAttribute("aria-label"));
   if (aria) return aria;
@@ -1808,10 +1828,11 @@ function controlLabelInPage(el, dom, wrappers = true) {
   const controls = "input:not([type=hidden]),button,select,textarea,a[href],[role=checkbox],[role=radio],[role=switch],[role=button]";
   for (let at = dom.parent(el), steps = 0; at instanceof Element && steps < 5; at = dom.parent(at), steps++) {
     if (at === document.body || at === document.documentElement) break;
-    const text = clean(at.innerText);
-    if (!text) continue;
-    const others = dom.queryAll(at, controls).filter((other) => other !== el && !el.contains(other));
-    return others.length === 0 ? text : "";
+    if (!seen.has(at)) seen.set(at, { text: clean(at.innerText) });
+    const wrapper = seen.get(at);
+    if (!wrapper.text) continue;
+    wrapper.controls ??= dom.queryAll(at, controls);
+    return wrapper.controls.some((other) => other !== el && !el.contains(other)) ? "" : wrapper.text;
   }
   return clean(el.getAttribute("title"));
 }
@@ -1873,6 +1894,10 @@ const SNAPSHOT_JS = `((options = {}) => {
   // A frame's elements are numbered after the page's (and earlier frames'),
   // so every index in one snapshot names one element.
   const base = options.base ?? 0;
+  // A search asks for far more than one page of elements. Naming them stops
+  // after budgetMs, once a full page is named, and the caller asks for the rest.
+  const stopAt = options.budgetMs ? performance.now() + options.budgetMs : Infinity;
+  let cut = false;
   const out = [];
   // Every spelling that makes an element editable (contenteditable="",
   // "true", "plaintext-only"), not just "true": an inline title editor that
@@ -1928,8 +1953,11 @@ const SNAPSHOT_JS = `((options = {}) => {
   for (const old of dom.queryAll(document, '[data-cu-frame]')) old.removeAttribute('data-cu-frame');
   // Accessibility-hidden/inert ancestors are not actionable. Do not use viewport
   // intersection here: indexed click scrolls reachable offscreen controls into view.
-  const visible = ${isElementVisibleInPage.toString()};
+  const isVisible = ${isElementVisibleInPage.toString()};
+  const seen = [new Map(), new Map()];
+  const visible = (el, why) => isVisible(el, why, seen);
   const labelOf = ${controlLabelInPage.toString()};
+  const wrappers = new Map();
   const stateOf = ${controlStateInPage.toString()};
   const hiddenFileInput = ${hiddenFileInputInPage.toString()};
   // Native modal dialogs live in Chrome's top layer, above ordinary z-indexes.
@@ -2089,7 +2117,11 @@ const SNAPSHOT_JS = `((options = {}) => {
     // Tag the full selected scope so indices stay global and earlier pages remain
     // actionable when paging an unchanged UI. Only label/serialize this page.
     el.setAttribute('data-cu-idx', String(index));
-    if (index < offset || index >= offset + limit) continue;
+    if (index < offset || index >= offset + limit || cut) continue;
+    if (stopAt !== Infinity && out.length >= 250 && performance.now() > stopAt) {
+      cut = true;
+      continue;
+    }
     const r = el.getBoundingClientRect();
     // A password field's value is the secret itself: never let it reach the
     // model as a label (browser_request_credentials fills these instead).
@@ -2101,7 +2133,7 @@ const SNAPSHOT_JS = `((options = {}) => {
     const label = kind === 'row' || kind === 'cell'
       ? (el.getAttribute('aria-label') || cellText(el)).replace(/\\s+/g, ' ').trim().slice(0, 160)
       : toggle
-      ? labelOf(el, dom).slice(0, 90)
+      ? labelOf(el, dom, true, wrappers).slice(0, 90)
       : (el.getAttribute('aria-label') || (field ? labelOf(el, dom, false) : '') || el.innerText || (secret ? '' : el.value) ||
          el.getAttribute('title') || el.getAttribute('placeholder') || picture || (field ? '' : pictureName(el)))
         .replace(/\\s+/g, ' ').trim().slice(0, 90);
@@ -2143,19 +2175,28 @@ const SNAPSHOT_JS = `((options = {}) => {
   return { title: document.title, url: location.href, elements: out, ...(empty ? { empty } : {}),
     shown: document.visibilityState === 'visible',
     scope: modal ? 'modal' : 'page', ...(dialogName ? { dialog: dialogName } : {}), total: i, offset, limit, frames, framed,
-    truncated: end < i, nextOffset: end < i ? end : null };
+    truncated: end < i, nextOffset: end < i ? end : null, ...(cut ? { cut } : {}) };
 })()`;
 
-async function snapshot(tabId, { offset = 0, limit = 250, access } = {}) {
+async function snapshot(tabId, { offset = 0, limit = 250, access, search = false } = {}) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > 2147483647) throw new Error("offset must be an integer from 0 to 2147483647");
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 250) throw new Error("limit must be an integer from 1 to 250");
+  if (!search && (!Number.isSafeInteger(limit) || limit < 1 || limit > 250)) throw new Error("limit must be an integer from 1 to 250");
+  // Set once a document ran out of time to name its elements: frames after it
+  // are still numbered, but list nothing, so the elements stay one unbroken run.
+  let cut = false;
   const take = async (frame, base) => {
+    const options = { offset, limit: cut ? 0 : limit, base, ...(search ? { budgetMs: SEARCH_BUDGET_MS } : {}) };
     const res = await evaluateIn(tabId, frame, {
-      expression: SNAPSHOT_JS.slice(0, -2) + `(${JSON.stringify({ offset, limit, base })})`,
+      expression: SNAPSHOT_JS.slice(0, -2) + `(${JSON.stringify(options)})`,
       returnByValue: true,
     });
     if (res?.exceptionDetails) throw new Error(res.exceptionDetails.text || "evaluate failed");
-    return res.result.value;
+    const value = res.result.value;
+    if (value?.cut) {
+      cut = true;
+      delete value.cut;
+    }
+    return value;
   };
   try {
     let value = await take(undefined, 0);
@@ -5131,7 +5172,17 @@ async function waitForTextReadiness(p) {
   }
 }
 
-/** browser_snapshot with query: every page of the snapshot, filtered, indices unchanged. */
+/// Most elements a search looks through.
+const SEARCH_ELEMENTS = 4000;
+/// How long one pass of a search may name elements, well inside
+/// EVALUATE_TIMEOUT_MS: a slow page is finished in another pass instead.
+const SEARCH_BUDGET_MS = 1500;
+
+/**
+ * browser_snapshot with query: the whole snapshot, filtered, indices unchanged.
+ * One pass over the page unless it is too slow for that; each pass names at
+ * least 250 elements, or all that are left.
+ */
 async function snapshotQuery(tabId, p) {
   if (typeof p.query !== "string" || !p.query.trim() || p.query.length > 200) {
     throw new Error("query must be nonempty text of at most 200 characters");
@@ -5142,8 +5193,8 @@ async function snapshotQuery(tabId, p) {
   const matches = [];
   let first;
   let offset = 0;
-  for (let pass = 0; pass < 16; pass++) {
-    const page = await snapshot(tabId, { offset, limit: 250, access: p });
+  while (offset < SEARCH_ELEMENTS) {
+    const page = await snapshot(tabId, { offset, limit: SEARCH_ELEMENTS - offset, access: p, search: true });
     first ??= page;
     const elements = page.elements ?? [];
     for (const element of elements) {
