@@ -119,13 +119,18 @@ const scenes = [
 ];
 
 const results = await Promise.allSettled(scenes);
-rmSync(dir, { recursive: true, force: true });
 const failed = results.filter((result) => result.status === "rejected");
 const skipped = failed.filter((result) => result.reason instanceof Skip);
 if (skipped.length === results.length) {
   console.log("voice control SKIPPED: " + skipped[0].reason.message);
 } else {
   for (const result of failed) console.error(result.reason);
-  if (failed.length) process.exit(1);
-  console.log("voice control OK: instructions, speech during work, stop, wake word, turning it off by voice");
+  if (failed.length) process.exitCode = 1;
+  else console.log("voice control OK: instructions, speech during work, stop, wake word, turning it off by voice");
+}
+// A recognizer ends just after its server, and holds its recording until then.
+try {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 25, retryDelay: 200 });
+} catch (error) {
+  console.warn("left behind: " + error.message);
 }
