@@ -69,26 +69,74 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: .
         run: node scripts/mcp-protocol.test.mjs windows-linux/target/debug/munim-computer-use.exe
-      - name: browser tools end to end (real Chrome)
-        if: runner.os == 'Linux'
-        working-directory: .
+
+  browser-linux:
+    name: browser tools end to end (Linux)
+    runs-on: ubuntu-latest
+    env:
+      # Optimized like the shipped binary, but without thin LTO in a single
+      # codegen unit, which spent 72-108 s on this crate in every run even with
+      # its dependencies cached. release-assets.yml builds the shipped profile.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux build dependencies
+        # xcap pulls in PipeWire/libspa (through bindgen, hence libclang), DRM,
+        # GBM, EGL and Wayland for screen capture, plus XCB for X11. AT-SPI,
+        # D-Bus (zbus), XTEST (x11rb) and the clipboard are pure Rust.
         run: |
-          cargo build --release --locked --manifest-path windows-linux/Cargo.toml
-          node scripts/mcp-protocol.test.mjs windows-linux/target/release/munim-computer-use
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libpipewire-0.3-dev libspa-0.2-dev \
+            libdrm-dev libgbm-dev libegl-dev libwayland-dev \
+            libxcb1-dev libxcb-randr0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows-linux
+      - run: cargo build --release --locked --manifest-path windows-linux/Cargo.toml
+      - run: node scripts/mcp-protocol.test.mjs windows-linux/target/release/munim-computer-use
+      - name: browser tools end to end (real Chrome)
+        run: |
+          chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
+          node scripts/e2e-browser.mjs --server "$PWD/windows-linux/target/release/munim-computer-use" --chrome "$chrome"
+
+  extension-chrome:
+    name: extension in real Chrome (Linux)
+    # These load the extension straight into Chrome and need no server build.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: page tools and snapshot
+        run: |
           chrome=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft" | tail -1 | sed 's/^[^ ]* //')
           node scripts/snapshot-dom.test.mjs --chrome "$chrome"
           node scripts/browser-tools.test.mjs --chrome "$chrome"
-          node scripts/e2e-browser.mjs --server "$PWD/windows-linux/target/release/munim-computer-use" --chrome "$chrome"
 
   swift:
     name: swift build (macOS)
+    # One job on purpose: macOS runners are few and shared by every repository,
+    # so a second macOS job would wait longer than it saves.
     runs-on: macos-26
     defaults:
       run:
         working-directory: macos
     steps:
       - uses: actions/checkout@v7
-      - run: swift build -c release
+      - name: Toolchain version
+        id: swift
+        run: echo "version=$(swift --version 2>/dev/null | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      # The built server for these exact sources and this exact toolchain, so a
+      # change that leaves macos/ alone does not compile it again.
+      - uses: actions/cache@v6
+        id: server
+        with:
+          path: macos/.build/release/munim-computer-use
+          key: macos-server-${{ steps.swift.outputs.version }}-${{ hashFiles('macos/**') }}
+      - if: steps.server.outputs.cache-hit != 'true'
+        run: swift build -c release
       - name: run_steps over stdio
         working-directory: .
         run: node scripts/run-steps.test.mjs macos/.build/release/munim-computer-use
