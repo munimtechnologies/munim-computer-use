@@ -922,6 +922,11 @@ impl LinuxDesktop {
         };
         let Node { name, role, count, children, state, window: extents, screen } = if walk.wraps { node.unwrap() } else { node };
         walk.visited += 1;
+        // Nothing answered: the element is gone, and says nothing of the
+        // others.
+        if role == Role::Invalid && state.is_none() && children.is_none() {
+            return Visit::Nothing;
+        }
 
         let has = |flag: State| state.is_some_and(|state| state.contains(flag));
         let iconified = iconified || has(State::Iconified);
@@ -1086,7 +1091,11 @@ impl LinuxDesktop {
                     });
                 }
             }
-            let Some(reference) = children.get(index) else { break };
+            // A child that went away meanwhile, or that the app will not give.
+            let Some(reference) = children.get(index) else {
+                walk.visited += 1;
+                continue;
+            };
             let node = children.nodes.remove(&index);
             match self.walk(walk, &reference, node, depth + 1, clip, iconified) {
                 // Hidden headers say nothing about where the rows are.

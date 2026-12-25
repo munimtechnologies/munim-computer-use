@@ -236,22 +236,25 @@ pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, share:
 }
 
 /// The first visible child of `low..total` by a 16-way search on rectangles,
-/// for rows that come in order. `None` when a probed child has no place, or
-/// when what the search leads to is not visible.
+/// for rows that come in order. `None` when most probed children have no place,
+/// or when what the search leads to is not visible.
 pub fn seek<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, low: usize, total: usize) -> Option<usize> {
     let (mut low, mut high) = (low, total);
     while high.saturating_sub(low) > BATCH {
         let step = (high - low).div_ceil(BATCH);
         let indexes: Vec<usize> = (low..high).step_by(step).collect();
         let looks = looker.at(&indexes)?;
-        if looks.iter().any(|look| matches!(look, Look::Header | Look::Hidden(Place::Unknown))) {
+        // The odd child may be gone, but most must say where they are.
+        let lost = |look: &Look| matches!(look, Look::Header | Look::Hidden(Place::Unknown));
+        if looks.iter().filter(|look| lost(look)).count() * 2 > looks.len() {
             return None;
         }
         match looks.iter().rposition(|look| *look == Look::Hidden(Place::Above)) {
             // The first child is not above the view, so it starts the search.
             None => high = low + 1,
             Some(at) => {
-                high = indexes.get(at + 1).map_or(high, |next| next + 1);
+                let after = (at + 1..looks.len()).find(|after| !lost(&looks[*after]));
+                high = after.map_or(high, |after| indexes[after] + 1);
                 low = indexes[at] + 1;
             }
         }
