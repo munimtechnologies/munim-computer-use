@@ -10,10 +10,11 @@
 //!   silently doing nothing.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use atspi::proxy::accessible::AccessibleProxy;
-use atspi::{connection::AccessibilityConnection, CoordType, Role, State};
-use futures_lite::future::{block_on, zip};
+use atspi::{CoordType, Role, State};
+use futures_lite::future::zip;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, GetKeyboardMappingReply,
@@ -23,12 +24,13 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use xcap::Window;
 
-use super::{Button, Desktop, DesktopError, ElementAction, InputAt, Mods, Point, Result, ScrollDirection, StateOptions, format_app_list};
+use super::{Button, Desktop, DesktopError, ElementAction, InputAt, Mods, NOT_RESPONDING, Point, Result, ScrollDirection, StateOptions, format_app_list};
 use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use super::agent_cursor::AgentCursor;
 use super::outline::{self, Bounds, Fingerprint, OcrMode, truncate};
 use crate::apps;
 use crate::keys::{Key, Named};
+use super::linux_bus::{self, Bus, Greeting, block_on};
 
 /// X11 button numbers.
 const BUTTON_LEFT: u8 = 1;
@@ -51,10 +53,14 @@ struct ElementRef {
 }
 
 pub struct LinuxDesktop {
-    accessibility: Option<AccessibilityConnection>,
+    accessibility: Option<Bus>,
     x11: Option<(RustConnection, usize)>,
     /// Elements from the latest `get_app_state`, with what each was when listed.
     registry: HashMap<u32, (ElementRef, Fingerprint)>,
+    /// Apps that have not answered since they were asked their name, by bus name.
+    silent: HashMap<String, Greeting>,
+    /// How long an app a call is about may take to answer at all.
+    patience: Duration,
 }
 
 /// What visiting one node of the tree came to.
@@ -114,23 +120,41 @@ impl LinuxDesktop {
             accessibility: None,
             x11,
             registry: HashMap::new(),
+            silent: HashMap::new(),
+            patience: linux_bus::PATIENCE,
         })
     }
 
     fn ensure_accessibility(&mut self) {
-        if self.accessibility.is_none() {
-            self.accessibility = block_on(AccessibilityConnection::new()).ok();
+        if self.accessibility.as_ref().is_none_or(Bus::gave_up) {
+            self.silent.clear();
+            self.accessibility = Bus::connect().ok();
         }
     }
 
-    fn bus(&self) -> Result<&AccessibilityConnection> {
-        self.accessibility.as_ref().ok_or_else(|| {
+    /// The bus, or why there is none: that includes an app that went silent
+    /// during this call, so this also tells after a failure what caused it.
+    fn bus(&self) -> Result<&Bus> {
+        let bus = self.accessibility.as_ref().ok_or_else(|| {
             DesktopError::new(
                 "no AT-SPI bus on this session — start at-spi2-core (and set \
                  GTK_MODULES=gail:atk-bridge for GTK apps) to read accessibility trees; \
                  screenshot and coordinate clicks still work",
             )
-        })
+        })?;
+        if bus.gave_up() {
+            return Err(DesktopError::new(format!(
+                "the app {NOT_RESPONDING} — it answered nothing for {} s. What it was asked to do may \
+                 still happen, so read it again before repeating an action",
+                linux_bus::SILENCE.as_secs()
+            )));
+        }
+        Ok(bus)
+    }
+
+    /// `message`, unless the failure is that the app stopped answering.
+    fn failed(&self, message: String) -> DesktopError {
+        self.bus().err().unwrap_or_else(|| DesktopError::new(message))
     }
 
     fn x11(&self) -> Result<&(RustConnection, usize)> {
@@ -176,11 +200,15 @@ impl LinuxDesktop {
                 "element e{id} is not in the current snapshot — call get_app_state again, ids are per-snapshot"
             ))
         })?;
-        let current = self.proxy(&reference).ok().and_then(|proxy| {
-            let role = block_on(proxy.get_role()).ok().filter(|role| *role != Role::Invalid)?;
-            let name = block_on(proxy.name()).ok()?;
-            Some(Fingerprint { role: format!("{role:?}"), name })
-        });
+        let current = match self.proxy(&reference) {
+            Ok(proxy) => linux_bus::within(self.patience, async {
+                let role = proxy.get_role().await.ok().filter(|role| *role != Role::Invalid)?;
+                let name = proxy.name().await.ok()?;
+                Some(Fingerprint { role: format!("{role:?}"), name })
+            })
+            .ok_or_else(|| self.not_responding(&format!("the app with e{id}")))?,
+            Err(_) => None,
+        };
         outline::check_fresh(id, &recorded, current.as_ref())?;
         Ok(reference)
     }
@@ -231,7 +259,7 @@ impl LinuxDesktop {
             return match block_on(editable.set_text_contents(text)) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(DesktopError::new("the element refused the new contents")),
-                Err(error) => Err(DesktopError::new(format!("write failed: {error}"))),
+                Err(error) => Err(self.failed(format!("write failed: {error}"))),
             };
         }
 
@@ -246,7 +274,7 @@ impl LinuxDesktop {
         match block_on(editable.insert_text(caret, text, text.chars().count() as i32)) {
             Ok(true) => Ok(()),
             Ok(false) => Err(DesktopError::new("the element refused the text")),
-            Err(error) => Err(DesktopError::new(format!("write failed: {error}"))),
+            Err(error) => Err(self.failed(format!("write failed: {error}"))),
         }
     }
 
@@ -456,7 +484,7 @@ impl LinuxDesktop {
         Some(match block_on(proxy.do_action(index as i32)) {
             Ok(true) => Ok(()),
             Ok(false) => Err(DesktopError::new("the element refused the action")),
-            Err(error) => Err(DesktopError::new(format!("the action failed: {error}"))),
+            Err(error) => Err(self.failed(format!("the action failed: {error}"))),
         })
     }
 
@@ -480,7 +508,7 @@ impl LinuxDesktop {
         match block_on(selection.select_child(index)) {
             Ok(true) => Ok(format!("selected e{id}")),
             Ok(false) => Err(DesktopError::new(format!("its list refused to select e{id}"))),
-            Err(_) => Err(DesktopError::new("no Selection interface on its list")),
+            Err(_) => Err(self.failed("no Selection interface on its list".to_string())),
         }
     }
 
@@ -1006,8 +1034,8 @@ impl LinuxDesktop {
     /// Top-level application objects on the a11y bus, with their pids.
     fn applications(&mut self) -> Result<Vec<(ElementRef, String, u32)>> {
         self.ensure_accessibility();
-        let connection = self.bus()?;
-        let root = AccessibleProxy::builder(connection.connection())
+        let connection = self.bus()?.connection().clone();
+        let root = AccessibleProxy::builder(&connection)
             .destination("org.a11y.atspi.Registry")
             .and_then(|builder| builder.path("/org/a11y/atspi/accessible/root"))
             .map_err(|error| DesktopError::new(format!("bad registry address: {error}")))?;
@@ -1017,24 +1045,110 @@ impl LinuxDesktop {
         let children = block_on(root.get_children())
             .map_err(|error| DesktopError::new(format!("could not list applications: {error}")))?;
 
-        let mut applications = Vec::new();
+        // Everyone is asked at once, so that one app that does not answer
+        // costs the bound once, and nothing while its request stays open.
+        let mut silent = std::mem::take(&mut self.silent);
+        let mut asked = Vec::new();
         for child in children {
-            let reference = ElementRef {
-                bus: child.name().map(|name| name.to_string()).unwrap_or_default(),
-                path: child.path().to_string(),
-            };
-            let Ok(proxy) = self.proxy(&reference) else {
-                continue;
-            };
-            let name = block_on(proxy.name()).unwrap_or_default();
+            let bus = child.name().map(|name| name.to_string()).unwrap_or_default();
+            let path = child.path().to_string();
             // Resolve the a11y bus name to a Unix PID via D-Bus. Application.id
-            // is a registry-assigned token, not a process id.
-            let pid = self.pid_for_bus(&reference.bus);
+            // is a registry-assigned token, not a process id. The bus itself
+            // answers, also for a frozen app.
+            let pid = self.pid_for_bus(&bus);
+            let greeting = silent
+                .remove(&bus)
+                .unwrap_or_else(|| Greeting::new(&connection, bus.clone(), path.clone()));
+            asked.push((ElementRef { bus, path }, pid, greeting));
+        }
+        linux_bus::listen(asked.iter_mut().map(|(_, _, greeting)| greeting), linux_bus::GREETING);
+
+        let mut applications = Vec::new();
+        let mut names = Vec::new();
+        for (reference, pid, mut greeting) in asked {
+            let name = match greeting.answer().cloned().or_else(|| apps::accessible_name(pid).filter(|_| pid != 0)) {
+                Some(name) => {
+                    names.push((pid, name.clone()));
+                    name
+                }
+                // Not remembered: the app rules must not take a guess for its name.
+                None => greeting.guess.get_or_insert_with(|| guess_name(pid)).clone(),
+            };
+            if greeting.answer().is_none() {
+                self.silent.insert(reference.bus.clone(), greeting);
+            }
             applications.push((reference, name, pid));
         }
-        apps::remember_accessible_names(applications.iter().map(|(_, name, pid)| (*pid, name.clone())).collect());
+        apps::remember_accessible_names(names);
         Ok(applications)
     }
+
+    /// Give apps that never told their name the time a slow one needs to, once
+    /// for each. True when one did.
+    fn hear_unnamed(&mut self) -> bool {
+        let mut unnamed: Vec<_> = self.silent.values_mut().filter(|greeting| greeting.guess.is_some()).collect();
+        linux_bus::listen(unnamed.iter_mut().map(|greeting| &mut **greeting), self.patience);
+        unnamed.iter().any(|greeting| greeting.answer().is_some())
+    }
+
+    /// The app a query means.
+    fn find(&mut self, app: &str) -> Result<(ElementRef, String, u32)> {
+        let hit = match_application(&self.applications()?, app);
+        // Only a pid or an exact name rules out an app whose name is a guess.
+        let certain = hit.as_ref().is_ok_and(|(reference, name, pid)| {
+            app.trim() == pid.to_string()
+                || name.eq_ignore_ascii_case(app.trim())
+                    && self.silent.get(&reference.bus).is_none_or(|greeting| greeting.guess.is_none())
+        });
+        let hit = if certain || !self.hear_unnamed() { hit } else { match_application(&self.applications()?, app) };
+        let unnamed: Vec<_> = self.silent.values().filter_map(|greeting| greeting.guess.as_deref()).collect();
+        match hit {
+            Err(error) if !unnamed.is_empty() && !error.0.contains("matches several") => Err(DesktopError::new(format!(
+                "{} — or it is one that {NOT_RESPONDING} and has not told its name: {}",
+                error.0,
+                unnamed.join(", ")
+            ))),
+            hit => hit,
+        }
+    }
+
+    /// Whether an app answers, waiting for one that has not yet. One that was
+    /// silent for longer gets a moment to have recovered.
+    fn responds(&mut self, app: &ElementRef) -> bool {
+        self.silent.get_mut(&app.bus).is_none_or(|greeting| {
+            linux_bus::within(greeting.left(self.patience).max(linux_bus::GREETING), greeting).is_some()
+        })
+    }
+
+    /// `find`, for reading or driving the app: an error when it is frozen.
+    fn find_responding(&mut self, app: &str) -> Result<(ElementRef, String, u32)> {
+        let (reference, mut name, pid) = self.find(app)?;
+        if !self.responds(&reference) {
+            return Err(self.not_responding(&format!("{name} (pid {pid})")));
+        }
+        if let Some(answer) = self.silent.get(&reference.bus).and_then(Greeting::answer).filter(|answer| !answer.is_empty()) {
+            name = answer.clone();
+        }
+        Ok((reference, name, pid))
+    }
+
+    fn not_responding(&self, who: &str) -> DesktopError {
+        DesktopError::new(format!(
+            "{who} {NOT_RESPONDING} — it is frozen, or too busy to answer. Wait and try again, or take \
+             a screenshot to see its window"
+        ))
+    }
+}
+
+/// What to call an app that has not told its name: what its window or its
+/// process is called.
+fn guess_name(pid: u32) -> String {
+    apps::list_apps()
+        .ok()
+        .and_then(|apps| apps.into_iter().find(|app| app.pid == pid))
+        .map(|app| app.name)
+        .or_else(|| Some(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string()))
+        .unwrap_or_default()
 }
 
 /// Whether an AT-SPI action name is the one a click stands for.
@@ -1323,6 +1437,13 @@ impl Desktop for LinuxDesktop {
 
     fn learn_names(&mut self) {
         let _ = self.applications();
+        if self.hear_unnamed() {
+            let _ = self.applications();
+        }
+    }
+
+    fn limit_patience(&mut self, limit: Option<Duration>) {
+        self.patience = limit.unwrap_or(linux_bus::PATIENCE).clamp(linux_bus::GREETING, linux_bus::PATIENCE);
     }
 
     fn receiver(&mut self, at: InputAt) -> Option<u32> {
@@ -1345,13 +1466,10 @@ impl Desktop for LinuxDesktop {
         // a11y is up). Ambiguous exact matches must stay errors — falling through
         // to xcap can pick the wrong process. Only fall back when a11y is down
         // or the name is simply absent from the bus.
-        match self.applications() {
-            Ok(applications) => match match_application(&applications, app) {
-                Ok((_, _, 0)) => apps::resolve_pid(app),
-                Ok((_, _, pid)) => Ok(pid),
-                Err(error) if error.0.contains("matches several apps") => Err(error),
-                Err(_) => apps::resolve_pid(app),
-            },
+        match self.find(app) {
+            Ok((_, _, 0)) => apps::resolve_pid(app),
+            Ok((_, _, pid)) => Ok(pid),
+            Err(error) if error.0.contains("matches several apps") => Err(error),
             Err(_) => apps::resolve_pid(app),
         }
     }
@@ -1359,8 +1477,7 @@ impl Desktop for LinuxDesktop {
     fn get_app_state(&mut self, app: &str, options: &StateOptions) -> Result<String> {
         // Invalidate prior snapshot IDs even if this refresh fails to find `app`.
         self.registry.clear();
-        let applications = self.applications()?;
-        let (reference, name, _) = match_application(&applications, app)?;
+        let (reference, name, pid) = self.find_responding(app)?;
 
         let mut walk = Walk::new(*options, true);
         self.walk(&mut walk, &reference, 0, None, false);
@@ -1381,6 +1498,15 @@ impl Desktop for LinuxDesktop {
                 }
                 self.walk(&mut walk, &dialog, 0, None, false);
             }
+        }
+        // Part of a tree would read as all of it.
+        if self.bus().is_err() {
+            self.registry.clear();
+            return Err(DesktopError::new(format!(
+                "{name} (pid {pid}) {NOT_RESPONDING} — it stopped answering while it was read, for {} s. \
+                 Wait and try again, or take a screenshot to see its window",
+                linux_bus::SILENCE.as_secs()
+            )));
         }
 
         let mut lines = vec![name];
@@ -1434,7 +1560,9 @@ impl Desktop for LinuxDesktop {
         };
 
         // The application object itself cannot take focus; its first frame can.
-        for child in self.children_of(&reference) {
+        // A frozen app gives neither, but its window can still be raised.
+        let frames = if self.responds(&reference) { self.children_of(&reference) } else { Vec::new() };
+        for child in frames {
             if self.grab_focus(&child).unwrap_or(false) {
                 return Ok(format!("activated {name}"));
             }
@@ -1495,6 +1623,7 @@ impl Desktop for LinuxDesktop {
                 if matches!(self.run_named_action(&reference, is_press), Some(Ok(()))) {
                     return Ok(format!("pressed e{id}"));
                 }
+                self.bus()?;
             }
             // Native Wayland clients report window-relative geometry; XTEST
             // clicks would land on the wrong place. XWayland/X11 apps are fine.
@@ -1638,6 +1767,7 @@ impl Desktop for LinuxDesktop {
         let selector = |name: &str| name.contains("select");
         let value = self.value_proxy(&reference).filter(|proxy| block_on(proxy.current_value()).is_ok());
         let states = self.proxy(&reference).ok().and_then(|proxy| block_on(proxy.get_state()).ok());
+        self.bus()?;
         // GTK 3 reports an expander as a toggle button with the expandable state,
         // and no expand action: its press opens or closes it.
         let expandable = states.as_ref().is_some_and(|state| state.contains(State::Expandable));
@@ -1723,7 +1853,7 @@ impl Desktop for LinuxDesktop {
                 let target = if action == ElementAction::Increment { current + step } else { current - step };
                 let target = target.clamp(low.min(high), high.max(low));
                 block_on(proxy.set_current_value(target))
-                    .map_err(|error| DesktopError::new(format!("{} e{id} failed: {error}", action.name())))?;
+                    .map_err(|error| self.failed(format!("{} e{id} failed: {error}", action.name())))?;
                 let now = block_on(proxy.current_value()).unwrap_or(target);
                 Ok(format!("{} e{id} to {}", action.past(), format!("{now:.3}").trim_end_matches('0').trim_end_matches('.')))
             }
@@ -1731,7 +1861,7 @@ impl Desktop for LinuxDesktop {
                 let component = self.component(&reference).ok_or_else(unsupported)?;
                 match block_on(component.scroll_to(atspi::ScrollType::Anywhere)) {
                     Ok(true) => Ok(format!("{} e{id}", action.past())),
-                    _ => Err(unsupported()),
+                    _ => self.bus().and_then(|_| Err(unsupported())),
                 }
             }
             ElementAction::Raise => {
@@ -1749,8 +1879,7 @@ impl Desktop for LinuxDesktop {
 
     fn invoke_menu(&mut self, app: &str, path: &[String]) -> Result<String> {
         self.ensure_accessibility();
-        let applications = self.applications()?;
-        let (root, label, _) = match_application(&applications, app)?;
+        let (root, label, _) = self.find_responding(app)?;
         // The menu bar, breadth first and not too deep.
         let mut queue = vec![(root, 0usize)];
         let mut bar = None;
@@ -1765,7 +1894,7 @@ impl Desktop for LinuxDesktop {
             }
         }
         let mut container = bar.ok_or_else(|| {
-            DesktopError::new(format!(
+            self.failed(format!(
                 "{label} exposes no menu bar to accessibility — use press_key with the item's keyboard shortcut, or click it"
             ))
         })?;
@@ -1784,6 +1913,7 @@ impl Desktop for LinuxDesktop {
             }
             let named: Vec<(ElementRef, String)> =
                 items.into_iter().map(|item| { let (_, name) = self.role_and_name(&item); (item, name) }).collect();
+            self.bus()?;
             let names: Vec<String> = named.iter().map(|(_, name)| name.clone()).collect();
             let Some((item, title)) = named.into_iter().find(|(_, name)| menu_matches(name, wanted)) else {
                 return Err(menu_missing(wanted, index.checked_sub(1).map(|parent| path[parent].as_str()), &names));
@@ -1800,7 +1930,7 @@ impl Desktop for LinuxDesktop {
                 return match self.run_named_action(&item, is_press) {
                     Some(Ok(())) => Ok(format!("chose {}", menu_trail(path))),
                     Some(Err(error)) => Err(error),
-                    None => Err(DesktopError::new(format!("\"{title}\" has no action to choose it"))),
+                    None => Err(self.failed(format!("\"{title}\" has no action to choose it"))),
                 };
             }
             // Submenus usually list their items while closed; open one that does not.
@@ -1829,6 +1959,7 @@ impl Desktop for LinuxDesktop {
             if self.insert_text(&reference, text, false).is_ok() {
                 return Ok(format!("typed {} characters into e{id}", text.chars().count()));
             }
+            self.bus()?;
             // Fall back to focusing and using the keyboard. Only click when
             // focus failed — clicking a focused field can move the caret.
             // On Wayland, never use coordinate clicks for native clients
@@ -1981,6 +2112,9 @@ impl Desktop for LinuxDesktop {
             return Ok(super::secure_field_handback(element));
         }
         self.insert_text(&reference, value, true).map_err(|error| {
+            if self.bus().is_err() {
+                return error;
+            }
             DesktopError::new(format!(
                 "{error} — not every toolkit allows a direct write; click e{element}, select all \
                  with press_key('a', ['ctrl']), then type_text"
@@ -2009,7 +2143,7 @@ impl Desktop for LinuxDesktop {
         let applied = block_on(text.set_selection(0, start, end))
             .unwrap_or(false)
             || block_on(text.add_selection(start, end))
-                .map_err(|error| DesktopError::new(format!("selection failed: {error}")))?;
+                .map_err(|error| self.failed(format!("selection failed: {error}")))?;
         if !applied {
             return Err(DesktopError::new(format!(
                 "e{element} refused the selection — click it then use press_key('a', ['ctrl'])"
