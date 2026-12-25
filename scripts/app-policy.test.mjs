@@ -121,6 +121,38 @@ try {
       assert.ok(result.isError && readOnly.test(text), tool + ": " + text);
     }
   }
+  // A window out of sight must stay there. Only on a CI Mac: it opens, and in
+  // the end quits, TextEdit.
+  if (process.platform === "darwin" && process.env.CI) {
+    const note = path.join(dir, "read-only.txt");
+    writeFileSync(note, "look, do not touch");
+    writeFileSync(policy, "{}");
+    const app = "com.apple.TextEdit";
+    const opened = await call("launch_app", { app, open: [note] });
+    assert.ok(!opened.isError, opened.text);
+    const line = async () => (await call("list_windows", { app })).text.split("\n").find((item) => item.includes("read-only")) ?? "";
+    for (let tries = 0; tries < 40 && !(await line()); tries++) await call("wait", { seconds: 0.25 });
+    const id = Number((await line()).match(/^w(\d+)/)?.[1]);
+    assert.ok(id, "TextEdit shows the note");
+    await call("set_window", { window_id: id, state: "minimize" });
+    assert.match(await line(), /, minimized/);
+    writeFileSync(policy, JSON.stringify({ apps: { TextEdit: "read" } }));
+    const shot = await call("screenshot", { app });
+    assert.ok(shot.isError && shot.text.includes("not move or restore its windows"), "screenshot: " + shot.text);
+    const read = await call("get_app_state", { app });
+    assert.ok(!read.isError && read.text.includes("(minimized)"), "get_app_state: " + read.text);
+    for (const [tool, args] of [
+      ["set_window", { window_id: id, state: "normal" }],
+      ["quit_app", { app, force: true }],
+    ]) {
+      const refused = await call(tool, args);
+      assert.ok(refused.isError && readOnly.test(refused.text), tool + ": " + refused.text);
+    }
+    assert.match(await line(), /, minimized/, "nothing brought it back");
+    writeFileSync(policy, "{}");
+    await call("quit_app", { app, force: true });
+    console.log("a read-only app's minimized window stayed minimized");
+  }
   for (const broken of [{ sites: { "*": "read" } }, { foreground: "read" }, { evaluate: "read" }]) {
     writeFileSync(policy, JSON.stringify(broken));
     const refused = await call("launch_app", { app: installed ?? "nothing" });
