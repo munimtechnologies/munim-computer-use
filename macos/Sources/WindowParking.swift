@@ -70,6 +70,11 @@ final class WindowParking: @unchecked Sendable {
         let wanted = window.flatMap { minimized($0) ? $0 : nil }
             ?? (windows.contains { !minimized($0) } ? nil : windows.first)
         guard hidden || wanted != nil else { return nil }
+        // Every way to a window out of sight comes through here, reads and
+        // captures included, and it moves the window (#140).
+        if PolicyStore.isReadOnly(app) {
+            return "\(name)'s window is \(hidden ? "hidden" : "minimized"), and the user's Computer Use policy lets you read this app but not move or restore its windows; ask the user to show it"
+        }
         guard enabled else {
             return "\(name)'s window is \(hidden ? "hidden" : "minimized"); restore it, or use an action that works through accessibility"
         }

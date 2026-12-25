@@ -1448,6 +1448,7 @@ func toolListApps() -> String {
                 line += "  window=\"\(escaped)\""
             }
         }
+        if PolicyStore.isReadOnly(app) { line += "  (read-only by the user's rules)" }
         if app.isActive { line += "  FRONTMOST" }
         out.append(line)
     }
@@ -1482,7 +1483,7 @@ let statefulActions: Set<String> = [
 func toolGetAppState(_ args: [String: Any]) -> String {
     guard let query = args["app"] as? String else { return "error: missing required argument 'app'" }
     guard let resolved = resolveApp(query) else { return "error: no running app matching \(query)" }
-    if let refusal = PolicyStore.checkApp(resolved.app) { return refusal }
+    if let refusal = PolicyStore.checkApp(resolved.app, .read) { return refusal }
     let ocrMode = ((args["ocr"] as? String) ?? "auto").lowercased()
     guard ["auto", "always", "never"].contains(ocrMode) else { return "error: ocr must be auto, always or never" }
     var remembered = args
@@ -1622,7 +1623,7 @@ func toolGetAppState(_ args: [String: Any]) -> String {
         case .failure(let reason):
             if reason == ScreenText.preparingMessage {
                 header += "\nnote: \(reason)"
-            } else if ocrMode == "always" {
+            } else if ocrMode == "always" || PolicyStore.isReadOnly(app) {
                 header += "\nnote: OCR unavailable: \(reason)"
             }
         }
@@ -1694,7 +1695,7 @@ var lastReadUsedOCR = false
 /// window themselves.
 /// An explicit `app` that does not resolve is an error — never fall through.
 /// The user's app rules are checked here, on the process that will get the input
-/// (#126); an element came from a snapshot that passed them.
+/// (#126); an element's app was checked before the tool ran (checkElements).
 func resolveTargetPid(_ args: [String: Any], element: AXUIElement? = nil) -> Result<pid_t?, String> {
     if let element, let pid = pidOf(element) { return .success(pid) }
     if let query = args["app"] as? String {
@@ -1704,7 +1705,7 @@ func resolveTargetPid(_ args: [String: Any], element: AXUIElement? = nil) -> Res
         if let refusal = PolicyStore.checkApp(resolved.app) { return .failure(refusal) }
         return .success(resolved.app.processIdentifier)
     }
-    if let pid = Registry.targetPid, let refusal = PolicyStore.checkReceiver(pid) { return .failure(refusal) }
+    if let refusal = PolicyStore.checkSnapshotApp() { return .failure(refusal) }
     return .success(Registry.targetPid)
 }
 
@@ -2238,6 +2239,7 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     }) {
         let pid = running.processIdentifier
         let name = running.localizedName ?? app.name
+        if let refusal = PolicyStore.refuseNamed(running) { return refusal }
         if !items.isEmpty {
             if let refusal = PolicyStore.checkApp(running) { return refusal }
             switch openItems(items, with: app.url, configuration) {
@@ -7302,6 +7304,7 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
     if name.hasPrefix("browser_"), let refusal = browserPreamble(name, args) {
         return refusal
     }
+    if let refusal = PolicyStore.checkElements(name, args) { return refusal }
     switch name {
     case "click", "right_click", "drag", "scroll":
         return withModifiers(name, args)
@@ -7513,7 +7516,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
                 "error: no running app matching \(args["app"] as? String ?? "<missing app argument>")",
                 isError: true)
         }
-        if let refusal = PolicyStore.checkApp(resolved.app) {
+        if let refusal = PolicyStore.checkApp(resolved.app, .read) {
             return textResult(refusal, isError: true)
         }
         let maxWidth = clampedMaxWidth(args)

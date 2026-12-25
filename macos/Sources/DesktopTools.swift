@@ -314,7 +314,7 @@ func toolListWindows(_ args: [String: Any]) -> String {
     let query = args["app"] as? String
     if let query {
         guard let resolved = resolveApp(query) else { return "error: no running app matching \(query)" }
-        if let refusal = PolicyStore.checkApp(resolved.app) { return refusal }
+        if let refusal = PolicyStore.checkApp(resolved.app, .read) { return refusal }
         apps = [resolved.app]
     } else {
         apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }

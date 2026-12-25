@@ -67,7 +67,66 @@ try {
       assert.ok(result.isError && result.text.includes("blocked by the user's Computer Use policy"), tool + ": " + result.text);
     }
   }
-  console.log("app policy OK: listings and named apps follow the user's rules");
+
+  // read (#140): the agent may look, and nothing it can call acts. The file is
+  // re-read when its size or time changes.
+  writeFileSync(policy, JSON.stringify({ apps: { "*": "read" } }, null, 2));
+  const readOnly = /is read-only under the user's Computer Use policy/;
+  const listed = await call("list_apps");
+  assert.doesNotMatch(listed.text, /blocked by the user's rules/, listed.text);
+  const open = await call("list_windows");
+  assert.doesNotMatch(open.text, /left out/, "a read-only app's windows are listed");
+  const installed = { darwin: "com.apple.TextEdit", win32: "Notepad" }[process.platform];
+  if (installed) {
+    const launched = await call("launch_app", { app: installed });
+    assert.ok(launched.isError && readOnly.test(launched.text), "launch_app: " + launched.text);
+  }
+  if (process.platform === "darwin") {
+    assert.match(listed.text, /Finder.*windows=\d+.*\(read-only by the user's rules\)/, listed.text);
+    const finder = { app: "com.apple.finder" };
+    const looked = await call("get_app_state", { ...finder, ocr: "never" });
+    assert.ok(!looked.isError, "get_app_state: " + looked.text);
+    const window = open.text.match(/^w(\d+) /m)?.[1];
+    const element = looked.text.match(/\[(e\d+)\]/)?.[1];
+    for (const [tool, args] of [
+      ["type_text", { text: "x" }],
+      ["press_key", { key: "f13" }],
+      ["type_text", { ...finder, text: "x" }],
+      ["press_key", { ...finder, key: "f13" }],
+      ["scroll", { ...finder, direction: "down", amount: 1 }],
+      ["click", { ...finder, x: 5, y: 5 }],
+      ["right_click", { ...finder, x: 5, y: 5 }],
+      ["drag", { ...finder, from_x: 5, from_y: 5, to_x: 6, to_y: 5 }],
+      ["invoke_menu", { ...finder, path: ["View", "Show Path Bar"] }],
+      ["activate_app", finder],
+      ["launch_app", finder],
+      ...(window ? [["set_window", { window_id: Number(window), state: "minimize" }]] : []),
+      ...(element
+        ? [
+            ["click", { element_id: element }],
+            ["right_click", { element_id: element }],
+            ["hover", { element_id: element }],
+            ["scroll", { element_id: element, direction: "down" }],
+            ["drag", { from_element_id: element, to_x: 5, to_y: 5 }],
+            ["type_text", { element_id: element, text: "x" }],
+            ["set_value", { element_id: element, value: "x" }],
+            ["select_text", { element_id: element }],
+            ["perform_action", { element_id: element, action: "press" }],
+            ["run_steps", { steps: [{ tool: "click", args: { element_id: element } }] }],
+          ]
+        : []),
+    ]) {
+      const { result } = await request("tools/call", { name: tool, arguments: args });
+      const text = result.content.map((item) => item.text ?? "").join("\n");
+      assert.ok(result.isError && readOnly.test(text), tool + ": " + text);
+    }
+  }
+  for (const broken of [{ sites: { "*": "read" } }, { foreground: "read" }, { evaluate: "read" }]) {
+    writeFileSync(policy, JSON.stringify(broken));
+    const refused = await call("launch_app", { app: installed ?? "nothing" });
+    if (installed) assert.ok(refused.isError && refused.text.includes("is invalid"), "read is for apps only: " + refused.text);
+  }
+  console.log("app policy OK: listings and named apps follow the user's rules, and read-only apps are never acted in");
 } finally {
   server.kill();
   rmSync(dir, { recursive: true, force: true });

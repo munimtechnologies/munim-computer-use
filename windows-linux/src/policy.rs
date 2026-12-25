@@ -4,7 +4,7 @@
 //! support directory — shaped like
 //!
 //! ```json
-//! { "apps":  { "Keychain Access": "block", "Messages": "ask" },
+//! { "apps":  { "Keychain Access": "block", "Messages": "ask", "Slack": "read" },
 //!   "sites": { "bank.example": "block", "mail.google.com": "ask", "*": "allow" } }
 //! ```
 //!
@@ -15,7 +15,8 @@
 //! runs in the background still goes ahead; a tool argument cannot override it.
 //!
 //! Each rule is `allow`, `ask` (the user approves once per server process) or
-//! `block`. Apps match their name or id exactly, ignoring case; sites match a
+//! `block`. An app can also be `read`: the agent may look at it but never act in
+//! it, so every check says which of the two the call is ([`Access`]). Apps match their name or id exactly, ignoring case; sites match a
 //! host and its subdomains, and the most specific pattern wins. `*` sets the
 //! default, which is otherwise `allow`. The file is re-read whenever it
 //! changes, so an edit applies to servers that are already running.
@@ -38,7 +39,18 @@ use crate::platform::{DesktopError, Result};
 pub enum Rule {
     Allow,
     Ask,
+    /// Apps only: reading is allowed, acting is not (#140).
+    Read,
     Block,
+}
+
+/// What a call does to the app it names or reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Reads or captures it and leaves it, its windows included, as it is.
+    Read,
+    /// Anything else: input, window changes, menus, activating, quitting, launching.
+    Act,
 }
 
 impl Rule {
@@ -51,10 +63,27 @@ impl Rule {
         }
     }
 
+    /// An app's rule, which can also be `read`.
+    fn parse_app(raw: &str) -> Option<Self> {
+        if raw.trim().eq_ignore_ascii_case("read") { Some(Self::Read) } else { Self::parse(raw) }
+    }
+
+    /// How much a rule holds back a call, to pick between rules that disagree.
+    fn strictness(self, access: Access) -> u8 {
+        match (self, access) {
+            (Self::Allow, _) => 0,
+            (Self::Read, Access::Read) => 1,
+            (Self::Ask, _) => 2,
+            (Self::Read, Access::Act) => 3,
+            (Self::Block, _) => 4,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Allow => "allow",
             Self::Ask => "ask",
+            Self::Read => "read",
             Self::Block => "block",
         }
     }
@@ -78,16 +107,16 @@ impl Policy {
         let Some(root) = root.as_object() else {
             return Err("the top level must be an object with \"apps\", \"sites\", \"foreground\" and/or \"evaluate\"".into());
         };
-        let section = |key: &str| -> std::result::Result<Vec<(String, Rule)>, String> {
+        let section = |key: &str, parse: fn(&str) -> Option<Rule>, rules: &str| -> std::result::Result<Vec<(String, Rule)>, String> {
             match root.get(key) {
                 None | Some(Value::Null) => Ok(Vec::new()),
                 Some(Value::Object(map)) => map
                     .iter()
                     .map(|(pattern, rule)| {
                         rule.as_str()
-                            .and_then(Rule::parse)
+                            .and_then(parse)
                             .map(|rule| (pattern.trim().to_lowercase(), rule))
-                            .ok_or_else(|| format!("\"{key}\".\"{pattern}\" must be \"allow\", \"ask\" or \"block\""))
+                            .ok_or_else(|| format!("\"{key}\".\"{pattern}\" must be {rules}"))
                     })
                     .collect(),
                 Some(_) => Err(format!("\"{key}\" must be an object of pattern → rule")),
@@ -112,23 +141,25 @@ impl Policy {
                     .ok_or("\"evaluate\" must be \"allow\" or \"block\"")?,
             ),
         };
-        Ok(Self { apps: section("apps")?, sites: section("sites")?, foreground, evaluate, error: None })
+        Ok(Self {
+            apps: section("apps", Rule::parse_app, "\"allow\", \"ask\", \"read\" or \"block\"")?,
+            sites: section("sites", Rule::parse, "\"allow\", \"ask\" or \"block\"")?,
+            foreground,
+            evaluate,
+            error: None,
+        })
     }
 
     /// The rule for an app, matched on any name it goes by. When rules for two
-    /// of its names disagree, the stricter one holds.
-    pub fn app_rule(&self, names: &[&str]) -> Rule {
+    /// of its names disagree, the one stricter about this access holds.
+    pub fn app_rule(&self, names: &[&str], access: Access) -> Rule {
         if self.error.is_some() {
             return Rule::Block;
         }
         let names: Vec<String> = names.iter().map(|name| name.trim().to_lowercase()).collect();
         let named = self.apps.iter().filter(|(pattern, _)| pattern != "*" && names.contains(pattern)).map(|(_, rule)| *rule);
         named
-            .max_by_key(|rule| match rule {
-                Rule::Allow => 0,
-                Rule::Ask => 1,
-                Rule::Block => 2,
-            })
+            .max_by_key(|rule| rule.strictness(access))
             .or_else(|| self.apps.iter().find(|(pattern, _)| pattern == "*").map(|(_, rule)| *rule))
             .unwrap_or(Rule::Allow)
     }
@@ -237,18 +268,42 @@ fn approved() -> &'static Mutex<HashSet<String>> {
     APPROVED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Refuse an app the policy blocks, and ask the user about one it marks `ask`.
-pub fn check_app(name: &str, id: &str) -> Result<()> {
-    check_names(name, id, &[name, id])
+/// Refuse an app the policy keeps from this access, and ask the user about one
+/// it marks `ask`.
+pub fn check_app(name: &str, id: &str, access: Access) -> Result<()> {
+    check_names(name, id, &[name, id], access)
 }
 
 /// The same for a running app, which on Linux also goes by the name its
 /// accessibility tree gives, the one list_apps shows (#126).
-pub fn check_running(pid: u32, name: &str, id: &str) -> Result<()> {
+pub fn check_running(pid: u32, name: &str, id: &str, access: Access) -> Result<()> {
     match crate::apps::accessible_name(pid) {
-        Some(shown) => check_names(&shown, id, &[&shown, name, id]),
-        None => check_app(name, id),
+        Some(shown) => check_names(&shown, id, &[&shown, name, id], access),
+        None => check_app(name, id, access),
     }
+}
+
+/// Refuse a call that names a running app the agent may not act in, though it
+/// would change nothing there. Never prompts.
+pub fn refuse_named(pid: u32, name: &str, others: &[&str]) -> Result<()> {
+    let policy = current();
+    let shown = crate::apps::accessible_name(pid).unwrap_or_default();
+    let names: Vec<&str> = [shown.as_str(), name].iter().chain(others).copied().collect();
+    match policy.app_rule(&names, Access::Act) {
+        Rule::Allow | Rule::Ask => Ok(()),
+        Rule::Read | Rule::Block => check_names(name, name, &names, Access::Act),
+    }
+}
+
+/// What a listing says about an app the agent may read but not act in.
+pub fn read_only_note(pid: u32, names: &[&str]) -> Option<&'static str> {
+    let policy = current();
+    if !policy.has_app_rules() {
+        return None;
+    }
+    let shown = crate::apps::accessible_name(pid).unwrap_or_default();
+    let names: Vec<&str> = names.iter().copied().chain([shown.as_str()]).collect();
+    (policy.app_rule(&names, Access::Act) == Rule::Read).then_some("read-only by the user's rules")
 }
 
 /// What a listing says instead of an app's windows when the rules keep them
@@ -259,8 +314,8 @@ pub fn listing_note(pid: u32, name: &str, id: &str) -> Option<&'static str> {
         return None;
     }
     let shown = crate::apps::accessible_name(pid).unwrap_or_default();
-    match policy.app_rule(&[&shown, name, id]) {
-        Rule::Allow => None,
+    match policy.app_rule(&[&shown, name, id], Access::Read) {
+        Rule::Allow | Rule::Read => None,
         Rule::Block => Some("blocked by the user's rules"),
         Rule::Ask => {
             let key = id.trim().to_lowercase();
@@ -270,13 +325,23 @@ pub fn listing_note(pid: u32, name: &str, id: &str) -> Option<&'static str> {
     }
 }
 
-fn check_names(name: &str, id: &str, names: &[&str]) -> Result<()> {
+/// The refusal for acting in an app marked `read`.
+fn read_only(name: &str) -> DesktopError {
+    DesktopError::new(format!(
+        "{name} is read-only under the user's Computer Use policy: you may look at it (get_app_state, wait_for, \
+         list_windows, screenshot) but not act in it, and nothing was done — do not try to reach it another way"
+    ))
+}
+
+fn check_names(name: &str, id: &str, names: &[&str], access: Access) -> Result<()> {
     let policy = current();
     if let Some(error) = policy.error() {
         return Err(DesktopError::new(format!("{error} — fix it before using apps")));
     }
-    match policy.app_rule(names) {
+    match policy.app_rule(names, access) {
         Rule::Allow => Ok(()),
+        Rule::Read if access == Access::Read => Ok(()),
+        Rule::Read => Err(read_only(name)),
         Rule::Block => Err(DesktopError::new(format!(
             "{name} is blocked by the user's Computer Use policy — do not try to reach it another way"
         ))),
@@ -313,7 +378,8 @@ pub fn check_foreground(action: &str) -> Result<()> {
     let policy = current();
     match policy.foreground_rule() {
         Rule::Allow => Ok(()),
-        Rule::Block => Err(foreground_required(action, policy.error())),
+        // Parsing never gives this one `read`.
+        Rule::Read | Rule::Block => Err(foreground_required(action, policy.error())),
         Rule::Ask => {
             const KEY: &str = "\u{0}foreground";
             if approved().lock().unwrap_or_else(|poison| poison.into_inner()).contains(KEY) {
@@ -398,42 +464,83 @@ fn confirm(_title: &str, _message: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Policy, Rule};
+    use super::{Access, Policy, Rule};
+
+    /// The rule both reading and acting get, for the rules that do not tell
+    /// them apart.
+    fn rule(policy: &Policy, names: &[&str]) -> Rule {
+        let read = policy.app_rule(names, Access::Read);
+        assert_eq!(read, policy.app_rule(names, Access::Act));
+        read
+    }
+
+    #[test]
+    fn read_lets_the_agent_look_and_never_act() {
+        let policy = Policy::parse(r#"{"apps": {"Slack": " Read ", "Notes": "allow"}}"#).unwrap();
+        for access in [Access::Read, Access::Act] {
+            assert_eq!(policy.app_rule(&["slack", "com.slack"], access), Rule::Read);
+            assert_eq!(policy.app_rule(&["Notes"], access), Rule::Allow);
+        }
+        let everything = Policy::parse(r#"{"apps": {"*": "read", "Notes": "allow"}}"#).unwrap();
+        assert_eq!(everything.app_rule(&["Mail"], Access::Act), Rule::Read);
+        assert_eq!(everything.app_rule(&["Notes"], Access::Act), Rule::Allow);
+        let refusal = super::read_only("Slack").to_string();
+        assert!(refusal.starts_with("Slack is read-only under the user's Computer Use policy"), "{refusal}");
+    }
+
+    #[test]
+    fn read_beside_another_rule_never_loosens_it() {
+        // One app, two names: reading still asks, and approving that does not
+        // let the agent act.
+        let policy = Policy::parse(r#"{"apps": {"slack": "read", "com.slack": "ask", "bank": "read", "com.bank": "block", "x": "read", "y": "allow"}}"#).unwrap();
+        assert_eq!(policy.app_rule(&["slack", "com.slack"], Access::Read), Rule::Ask);
+        assert_eq!(policy.app_rule(&["slack", "com.slack"], Access::Act), Rule::Read);
+        assert_eq!(rule(&policy, &["bank", "com.bank"]), Rule::Block);
+        assert_eq!(rule(&policy, &["x", "y"]), Rule::Read);
+    }
+
+    #[test]
+    fn read_is_for_apps_only() {
+        for file in [r#"{"sites": {"bank.example": "read"}}"#, r#"{"foreground": "read"}"#, r#"{"evaluate": "read"}"#] {
+            let error = Policy::parse(file).unwrap_err();
+            assert!(!error.contains("\"read\""), "{error}");
+        }
+    }
 
     #[test]
     fn apps_match_name_or_id_ignoring_case_and_fall_back_to_star() {
         let policy = Policy::parse(r#"{"apps": {"Keychain Access": "block", "com.apple.MobileSMS": "ask", "*": "allow"}}"#).unwrap();
-        assert_eq!(policy.app_rule(&["keychain access", "com.apple.keychainaccess"]), Rule::Block);
-        assert_eq!(policy.app_rule(&["Messages", "com.apple.mobilesms"]), Rule::Ask);
-        assert_eq!(policy.app_rule(&["Notes", "com.apple.notes"]), Rule::Allow);
+        assert_eq!(rule(&policy, &["keychain access", "com.apple.keychainaccess"]), Rule::Block);
+        assert_eq!(rule(&policy, &["Messages", "com.apple.mobilesms"]), Rule::Ask);
+        assert_eq!(rule(&policy, &["Notes", "com.apple.notes"]), Rule::Allow);
     }
 
     #[test]
     fn star_can_make_block_the_default() {
         let policy = Policy::parse(r#"{"apps": {"*": "block", "Notes": "allow"}}"#).unwrap();
-        assert_eq!(policy.app_rule(&["Notes", "notes"]), Rule::Allow);
-        assert_eq!(policy.app_rule(&["Terminal", "terminal"]), Rule::Block);
+        assert_eq!(rule(&policy, &["Notes", "notes"]), Rule::Allow);
+        assert_eq!(rule(&policy, &["Terminal", "terminal"]), Rule::Block);
     }
 
     #[test]
     fn any_name_an_app_goes_by_matches_and_the_stricter_rule_holds() {
         let policy = Policy::parse(r#"{"apps": {"gnome-calculator": "block", "org.gnome.Calculator": "allow", "*": "ask"}}"#).unwrap();
-        assert_eq!(policy.app_rule(&["gnome-calculator", "org.gnome.Calculator"]), Rule::Block);
-        assert_eq!(policy.app_rule(&["org.gnome.Calculator"]), Rule::Allow);
-        assert_eq!(policy.app_rule(&["xterm"]), Rule::Ask);
+        assert_eq!(rule(&policy, &["gnome-calculator", "org.gnome.Calculator"]), Rule::Block);
+        assert_eq!(rule(&policy, &["org.gnome.Calculator"]), Rule::Allow);
+        assert_eq!(rule(&policy, &["xterm"]), Rule::Ask);
     }
 
     #[test]
     fn no_rules_means_allow() {
         let policy = Policy::parse("{}").unwrap();
-        assert_eq!(policy.app_rule(&["Anything", "anything"]), Rule::Allow);
+        assert_eq!(rule(&policy, &["Anything", "anything"]), Rule::Allow);
         assert!(!policy.has_site_rules());
     }
 
     #[test]
     fn an_unknown_rule_is_rejected_rather_than_ignored() {
         let error = Policy::parse(r#"{"apps": {"Terminal": "deny"}}"#).unwrap_err();
-        assert!(error.contains("\"allow\", \"ask\" or \"block\""), "{error}");
+        assert!(error.contains("\"allow\", \"ask\", \"read\" or \"block\""), "{error}");
         assert!(Policy::parse("[]").is_err());
         assert!(Policy::parse("{not json").is_err());
     }
@@ -476,7 +583,7 @@ mod tests {
     #[test]
     fn an_invalid_file_blocks_instead_of_allowing() {
         let policy = Policy { error: Some("bad".into()), ..Policy::default() };
-        assert_eq!(policy.app_rule(&["Notes", "notes"]), Rule::Block);
+        assert_eq!(rule(&policy, &["Notes", "notes"]), Rule::Block);
     }
 
     #[test]
