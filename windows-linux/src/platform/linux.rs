@@ -1069,6 +1069,9 @@ impl LinuxDesktop {
                 ));
                 break;
             }
+            if depth >= limits.max_depth {
+                break;
+            }
             if children.list.is_none() && !children.fetched.contains_key(&index) {
                 self.fetch(element, &mut children, &(index..total.min(index + CHILD_BATCH)).collect::<Vec<_>>());
                 // An app that counts children but does not give them by index.
