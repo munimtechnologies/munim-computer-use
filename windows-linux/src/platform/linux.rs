@@ -82,10 +82,18 @@ enum Visit {
 /// Lists with more children than this are read one child at a time, as far as
 /// needed: asked for all of them, an app creates an object for every row.
 const WHOLE_LIST: usize = 256;
+/// More than this are never asked for at once. Most toolkits refuse, and
+/// LibreOffice tries: its sheets have 2^31 children.
+const MOST_CHILDREN: usize = 65_536;
 /// How many children to fetch at once from such a list.
 const CHILD_BATCH: usize = 32;
 /// How many rows must be left to look for the visible ones, not read them all.
 const SEARCH_FROM: usize = 32;
+
+/// Tables with more columns than this list one visible row. The cells of a
+/// spreadsheet's other rows are 16,384 children apart, and there are enough of
+/// them in view to leave no room for the rest of the window.
+const WIDE_TABLE: usize = 64;
 
 /// Containers whose children come in order down the view.
 fn is_ordered(role: Role) -> bool {
@@ -167,6 +175,9 @@ impl Node {
         if is_header(self.role) {
             return Look::Header;
         }
+        if self.role == Role::Invalid && self.state.is_none() {
+            return Look::Hidden(Place::Unknown);
+        }
         let not_showing = self.state.is_some_and(|state| !state.contains(State::Showing));
         if outline::is_off_screen(self.window.map(to_bounds), clip, not_showing, floats(self.role), is_row(self.role)) {
             Look::Hidden(view.place(self.window, self.screen))
@@ -201,6 +212,10 @@ struct Walk {
     /// Inside a GTK3 viewport that says it is not showing, where positions
     /// wrap around (`linux_rows::unwrap`).
     wraps: bool,
+    /// Children that searches may still look at, over the whole read. These
+    /// come on top of `visited`: most are never listed. By default enough for
+    /// 50 rows of a table just short of `WIDE_TABLE`.
+    looks: usize,
 }
 
 impl Children {
@@ -211,7 +226,7 @@ impl Children {
 
 impl Walk {
     fn new(options: StateOptions, find_dialogs: bool) -> Self {
-        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false }
+        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false, looks: (options.max_elements * 4).max(512) }
     }
 
     /// A modal dialog blocks something only when there is something behind
@@ -942,6 +957,11 @@ impl LinuxDesktop {
         };
         let Node { name, role, count, children, state, window: extents, screen } = if walk.wraps { node.unwrap() } else { node };
         walk.visited += 1;
+        // Nothing answered: the element is gone, and says nothing of the
+        // others.
+        if role == Role::Invalid && state.is_none() && children.is_none() {
+            return Visit::Nothing;
+        }
 
         let has = |flag: State| state.is_some_and(|state| state.contains(flag));
         let iconified = iconified || has(State::Iconified);
@@ -1063,6 +1083,8 @@ impl LinuxDesktop {
         let view = View::of(extents, screen, clip, walk.wraps);
         let listed = Visit::Listed { header: is_header(role), blank: role == Role::Panel && name.is_empty() && count == Some(0) };
         let mut seen_visible = false;
+        // Headers and the like included.
+        let mut seen_any = false;
         let mut searched = false;
         // The children still to list, once a search has found them.
         let mut found: Option<std::vec::IntoIter<usize>> = None;
@@ -1092,6 +1114,9 @@ impl LinuxDesktop {
                 ));
                 break;
             }
+            if depth >= limits.max_depth {
+                break;
+            }
             if children.list.is_none() && !children.fetched.contains_key(&index) {
                 self.fetch(element, &mut children, &(index..total.min(index + CHILD_BATCH)).collect::<Vec<_>>());
                 // An app that counts children but does not give them by index.
@@ -1101,7 +1126,11 @@ impl LinuxDesktop {
                     });
                 }
             }
-            let Some(reference) = children.get(index) else { break };
+            // A child that went away meanwhile, or that the app will not give.
+            let Some(reference) = children.get(index) else {
+                walk.visited += 1;
+                continue;
+            };
             let node = children.nodes.remove(&index);
             match self.walk(walk, &reference, node, depth + 1, clip, iconified) {
                 // Hidden headers say nothing about where the rows are.
@@ -1110,32 +1139,33 @@ impl LinuxDesktop {
                     // A table's row can go on past its right edge.
                     let beside = seen_visible
                         && !searched
-                        && match place {
-                            Place::Beside => true,
-                            Place::Unknown => self.columns(element) > 1,
-                            _ => false,
-                        };
+                        && matches!(place, Place::Beside | Place::Unknown)
+                        && (2..=WIDE_TABLE).contains(&self.columns(element));
                     // A header row that stays put is followed by rows above
                     // the view.
                     let above = !searched && total - next > SEARCH_FROM && (!seen_visible || place == Place::Above);
                     if beside || above {
                         searched = true;
-                        let budget = limits.max_elements.saturating_sub(walk.visited);
-                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, budget) {
+                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, &mut walk.looks) {
                             // Every other row is off screen; those found are
                             // counted as they are walked.
                             walk.skipped += total - next - rows.len();
                             found = Some(rows.into_iter());
                             continue;
                         }
-                        // No answer to trust: read the rows in order after all.
+                        // No answer to trust: read the rows in order after
+                        // all. Under a visible header, take them all as off
+                        // screen, or they leave no room for what follows.
                     }
-                    if seen_visible {
+                    if seen_visible || searched && seen_any {
                         walk.skipped += total - next;
                         break;
                     }
                 }
-                Visit::Listed { header, blank } => seen_visible |= !header && !(blank && index == 0),
+                Visit::Listed { header, blank } => {
+                    seen_any = true;
+                    seen_visible |= !header && !(blank && index == 0);
+                }
                 _ => {}
             }
         }
@@ -1166,7 +1196,7 @@ impl LinuxDesktop {
             let count = count.ok().map(|count| count.max(0) as usize);
             let children = match count {
                 Some(0) => Some(Vec::new()),
-                Some(count) if count > WHOLE_LIST && is_ordered(role) && !everything => None,
+                Some(count) if count > MOST_CHILDREN || count > WHOLE_LIST && is_ordered(role) && !everything => None,
                 _ => proxy.get_children().await.ok().map(|list| list.iter().map(to_ref).collect()),
             };
             (role, count, children)
@@ -1217,13 +1247,16 @@ impl LinuxDesktop {
     #[allow(clippy::too_many_arguments)]
     fn rows_in_view(
         &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, wraps: bool, view: &View,
-        clip: Option<Bounds>, budget: usize,
+        clip: Option<Bounds>, looks: &mut usize,
     ) -> Option<Vec<usize>> {
-        let gap = self.columns(element);
+        let columns = self.columns(element);
+        let wide = columns > WIDE_TABLE;
+        // Far enough to reach the next row's cells, but not in a wide table.
+        let gap = if wide { 1 } else { columns };
         let total = children.total;
         // A widget taller than its view holds a widget per row, and GTK3 then
         // hit-tests them one by one, in quadratic time.
-        let hits = if onward || view.share.is_some() { Vec::new() } else { self.hits(element, view) };
+        let hits = if onward || view.share.is_some() { Vec::new() } else { self.hits(element, view, wide) };
         let look = |indexes: &[usize]| {
             if children.list.is_none() {
                 self.fetch(element, children, indexes);
@@ -1246,9 +1279,7 @@ impl LinuxDesktop {
             children.nodes.extend(indexes.iter().copied().zip(nodes).filter_map(|(index, node)| Some((index, node?))));
             looks
         };
-        // Looks share round trips, but a table can be wider than any view:
-        // they are bounded too.
-        let mut looker = Looker { look, left: (budget * 4).max(1024) };
+        let mut looker = Looker { look, left: looks };
         if onward {
             return linux_rows::onward(&mut looker, from, total, gap);
         }
@@ -1271,10 +1302,11 @@ impl LinuxDesktop {
 
     /// Children of `element` the app's own hit test finds in the view, each
     /// with the index it gives. Not every toolkit answers, and a covered
-    /// window can answer for something else.
-    fn hits(&self, element: &ElementRef, view: &View) -> Vec<(usize, ElementRef)> {
+    /// window can answer for something else. `top` asks for the first row in
+    /// view before any other.
+    fn hits(&self, element: &ElementRef, view: &View, top: bool) -> Vec<(usize, ElementRef)> {
         let Some(component) = self.component(element) else { return Vec::new() };
-        let points = view.points().into_iter().map(|(x, y)| component.get_accessible_at_point(x, y, CoordType::Screen));
+        let points = view.points(top).into_iter().map(|(x, y)| component.get_accessible_at_point(x, y, CoordType::Screen));
         let mut under: Vec<ElementRef> = Vec::new();
         for object in block_on(join_all(points)).into_iter().flatten() {
             let hit = to_ref(&object);
@@ -2423,7 +2455,7 @@ impl Desktop for LinuxDesktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        char_to_keysym, match_application, modifier_keysym, named_keysym, to_xtest_coord, ElementRef,
+        char_to_keysym, match_application, modifier_keysym, named_keysym, to_xtest_coord, ElementRef, Rect, Role, State,
     };
 
     #[test]
@@ -2527,5 +2559,248 @@ mod tests {
         assert_eq!(by_pid.2, 22);
         let err = match_application(&apps, "Terminal").unwrap_err().0;
         assert!(err.contains("pids"), "{err}");
+    }
+
+    /// One element of a made-up app, by its path of child indexes.
+    #[derive(Clone, Copy)]
+    struct Item {
+        role: Role,
+        count: i32,
+        rect: Rect,
+        showing: bool,
+        columns: i32,
+        /// Its parent answers with a null child.
+        null: bool,
+        /// It answers nothing at all.
+        dead: bool,
+    }
+
+    const VIEW: Rect = (0, 0, 1000, 700);
+
+    fn item(role: Role, count: i32, rect: Rect) -> Item {
+        let showing = rect.0 < 1000 && rect.0 + rect.2 > 0 && rect.1 < 700 && rect.1.saturating_add(rect.3) > 0;
+        Item { role, count, rect, showing, columns: 0, null: false, dead: false }
+    }
+
+    /// A row that is hidden without saying where it is, as on GTK3.
+    fn lost(role: Role) -> Item {
+        Item { showing: false, ..item(role, 0, (i32::MIN, i32::MIN, 1000, 20)) }
+    }
+
+    /// Reads `app` with `walk` over a bus of its own, and returns what the
+    /// walk came to and how many calls the app got. `None` without a
+    /// dbus-daemon to run.
+    fn read_app(app: fn(&[usize]) -> Item, max_depth: usize, max_elements: usize) -> Option<(super::Walk, usize)> {
+        read_app_with(app, max_depth, max_elements, false)
+    }
+
+    fn read_app_with(app: fn(&[usize]) -> Item, max_depth: usize, max_elements: usize, offscreen: bool) -> Option<(super::Walk, usize)> {
+        // Not `linux_bus::block_on`: the made-up app may idle, which must not
+        // close the connection of a test running beside this one.
+        use futures_lite::{StreamExt as _, future::block_on};
+        use std::io::{BufRead as _, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zbus::zvariant::{ObjectPath, Value};
+
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .inspect_err(|error| eprintln!("skipped, no dbus-daemon: {error}"))
+            .ok()?;
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
+        let server = block_on(async {
+            let bus = zbus::connection::Builder::address(address.trim()).unwrap().max_queued(100_000);
+            bus.name("org.a11y.atspi.Registry").unwrap().build().await.unwrap()
+        });
+        let bus = server.unique_name().unwrap().to_string();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut requests = zbus::MessageStream::from(&server);
+        let (counted, own) = (calls.clone(), bus.clone());
+        std::thread::spawn(move || {
+            block_on(async {
+                while let Some(Ok(message)) = requests.next().await {
+                    let header = message.header();
+                    let (Some(path), Some(member)) = (header.path(), header.member()) else { continue };
+                    if message.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    let Some(place) = path.strip_prefix("/app") else {
+                        // The registry's own root, read while connecting.
+                        let _ = match member.as_str() {
+                            "GetChildren" => server.reply(&header, &Vec::<(String, ObjectPath)>::new()).await,
+                            _ => server.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no").await,
+                        };
+                        continue;
+                    };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let place: Vec<usize> = place.split('/').filter(|part| !part.is_empty()).map(|part| part.parse().unwrap()).collect();
+                    let it = app(&place);
+                    let child = |index: i32| {
+                        let null = index >= it.count || app(&[&place[..], &[index as usize]].concat()).null;
+                        let path = if null { "/org/a11y/atspi/null".to_string() } else { format!("{path}/{index}") };
+                        (own.clone(), ObjectPath::try_from(path).unwrap())
+                    };
+                    let name = if it.role == Role::Panel { String::new() } else { format!("{:?} {}", it.role, place.last().unwrap_or(&0)) };
+                    let body = message.body();
+                    let _ = match member.as_str() {
+                        _ if it.dead => server.reply_error(&header, "org.freedesktop.DBus.Error.UnknownObject", &"gone").await,
+                        "Get" => match body.deserialize::<(String, String)>().unwrap().1.as_str() {
+                            "Name" => server.reply(&header, &Value::from(name)).await,
+                            "ChildCount" => server.reply(&header, &Value::from(it.count)).await,
+                            "NColumns" if it.columns > 0 => server.reply(&header, &Value::from(it.columns)).await,
+                            _ => server.reply_error(&header, "org.freedesktop.DBus.Error.InvalidArgs", &"no").await,
+                        },
+                        "GetRole" => server.reply(&header, &(it.role as u32)).await,
+                        "GetState" => server.reply(&header, &vec![u32::from(it.showing) << (State::Showing as u64).trailing_zeros(), 0]).await,
+                        "GetExtents" => server.reply(&header, &(it.rect,)).await,
+                        "GetChildren" if it.count > 65_536 => panic!("asked for {} children at once", it.count),
+                        "GetChildren" => server.reply(&header, &(0..it.count).map(child).collect::<Vec<_>>()).await,
+                        "GetChildAtIndex" => server.reply(&header, &(child(body.deserialize().unwrap()),)).await,
+                        _ => server.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no").await,
+                    };
+                }
+            });
+        });
+        let accessibility = super::Bus::at(address.trim()).unwrap();
+        let mut desktop = super::LinuxDesktop { accessibility: Some(accessibility), x11: None, registry: Default::default(), silent: Default::default(), patience: super::linux_bus::PATIENCE };
+        let options = super::StateOptions { max_depth, max_elements, offscreen, ocr: super::OcrMode::Never };
+        let mut walk = super::Walk::new(options, true);
+        calls.store(0, Ordering::SeqCst);
+        desktop.walk(&mut walk, &ElementRef { bus, path: "/app".into() }, None, 0, None, false);
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        Some((walk, calls.load(Ordering::SeqCst)))
+    }
+
+    /// The rows of `walk` that mention `what`.
+    fn listed(walk: &super::Walk, what: &str) -> usize {
+        walk.rows.iter().map(|row| row.matches(what).count()).sum()
+    }
+
+    /// app > window > the shapes under test.
+    fn window(place: &[usize], count: i32) -> Option<Item> {
+        match place.len() {
+            0 => Some(item(Role::Application, 1, VIEW)),
+            1 => Some(item(Role::Frame, count, VIEW)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_wide_sheet_or_strip_is_not_read_to_its_right_edge() {
+        fn sheet(place: &[usize]) -> Item {
+            window(place, 1).unwrap_or_else(|| match place[2..] {
+                [] => Item { columns: 16_384, ..item(Role::Table, i32::MAX, VIEW) },
+                [cell, ..] => item(Role::TableCell, 0, ((cell % 16_384) as i32 * 90, (cell / 16_384) as i32 * 20, 90, 20)),
+            })
+        }
+        fn strips(place: &[usize]) -> Item {
+            window(place, 20).unwrap_or_else(|| match place[2..] {
+                [] => item(Role::List, 5000, (0, place[1] as i32 * 30, 1000, 20)),
+                [cell, ..] => item(Role::ListItem, 0, (cell as i32 * 90, place[1] as i32 * 30, 90, 20)),
+            })
+        }
+        let Some((walk, _)) = read_app_with(sheet, 18, 300, true) else { return };
+        assert_eq!((walk.visited, listed(&walk, "truncated at 300")), (300, 1));
+        for max_elements in [800, 5000] {
+            let Some((walk, calls)) = read_app(sheet, 18, max_elements) else { return };
+            assert_eq!(listed(&walk, "\"TableCell "), 12, "{:?}", walk.rows);
+            assert_eq!(walk.skipped, i32::MAX as usize - 12);
+            assert!(calls < 250, "{calls} calls for one sheet");
+            let Some((walk, calls)) = read_app(strips, 18, max_elements) else { return };
+            assert_eq!(listed(&walk, "ListItem \""), 20 * 12);
+            assert!(calls < 20 * 200, "{calls} calls for 20 strips");
+        }
+    }
+
+    #[test]
+    fn a_table_somewhat_wider_than_its_window_lists_every_visible_row() {
+        fn table(place: &[usize]) -> Item {
+            window(place, 1).unwrap_or_else(|| match place[2..] {
+                [] => Item { columns: 40, ..item(Role::Table, 40 * 200, VIEW) },
+                [cell, ..] => item(Role::TableCell, 0, ((cell % 40) as i32 * 90, (cell / 40) as i32 * 20 - 1000, 90, 20)),
+            })
+        }
+        let Some((walk, _)) = read_app(table, 18, 800) else { return };
+        assert_eq!(walk.rows.iter().filter(|row| row.contains("TableCell")).count(), 35);
+        assert_eq!(walk.skipped, 40 * 200 - 35 * 12);
+    }
+
+    #[test]
+    fn children_past_max_depth_are_not_fetched() {
+        fn deep(place: &[usize]) -> Item {
+            window(place, 1).unwrap_or_else(|| match place[2..] {
+                [] => item(Role::List, i32::MAX, VIEW),
+                [row, ..] => item(Role::ListItem, 0, (0, (row as i32).saturating_mul(20), 1000, 20)),
+            })
+        }
+        let Some((walk, calls)) = read_app(deep, 2, 800) else { return };
+        assert_eq!((walk.visited, walk.rows.len()), (3, 3));
+        assert!(calls < 40, "{calls} calls");
+    }
+
+    #[test]
+    fn a_failed_search_under_a_header_leaves_room_for_what_follows() {
+        fn table(place: &[usize]) -> Item {
+            window(place, 2).unwrap_or_else(|| match (place[1], &place[2..]) {
+                (0, []) => Item { columns: 1, ..item(Role::Table, 5001, VIEW) },
+                (0, [0, ..]) => item(Role::TableColumnHeader, 0, (0, 0, 1000, 20)),
+                (0, _) => lost(Role::TableCell),
+                (_, []) => item(Role::Panel, 10, VIEW),
+                _ => item(Role::Button, 0, (5, 5, 50, 20)),
+            })
+        }
+        let Some((walk, _)) = read_app(table, 18, 800) else { return };
+        assert_eq!(listed(&walk, "Button \""), 10, "{:?}", walk.rows);
+        assert_eq!(walk.skipped, 5000);
+    }
+
+    #[test]
+    fn every_list_of_a_read_searches_on_one_allowance() {
+        // Headers in view over rows that are nowhere, forty times.
+        fn tables(place: &[usize]) -> Item {
+            window(place, 40).unwrap_or_else(|| match place[2..] {
+                [] => Item { columns: 1, ..item(Role::Table, 5001, VIEW) },
+                [0, ..] => item(Role::TableColumnHeader, 0, (0, 0, 1000, 20)),
+                _ => lost(Role::TableCell),
+            })
+        }
+        let Some((walk, _)) = read_app(tables, 18, 800) else { return };
+        assert_eq!(listed(&walk, "TableColumnHeader \""), 40);
+        assert_eq!(walk.skipped, 40 * 5000);
+        assert!(walk.looks < super::Walk::new(walk.options, true).looks, "searches draw on the walk's allowance");
+    }
+
+    #[test]
+    fn an_element_that_answers_nothing_is_not_visible() {
+        let gone = super::Node { name: String::new(), role: Role::Invalid, count: None, children: None, state: None, window: None, screen: None };
+        let view = super::View::of(Some(VIEW), Some(VIEW), None, false);
+        assert_eq!(gone.look(&view, None), super::Look::Hidden(super::Place::Unknown));
+    }
+
+    #[test]
+    fn null_and_dead_children_are_passed_over() {
+        fn list(place: &[usize], odd: fn(usize) -> bool, dead: bool, by: i32) -> Item {
+            window(place, 1).unwrap_or_else(|| match place[2..] {
+                [] => item(Role::List, 1000, VIEW),
+                [row, ..] => {
+                    let odd = odd(row);
+                    Item { null: odd && !dead, dead: odd && dead, ..item(Role::ListItem, 0, (0, row as i32 * 20 - by, 1000, 20)) }
+                }
+            })
+        }
+        let apps: [(fn(&[usize]) -> Item, usize); 4] = [
+            (|place| list(place, |row| row % 7 == 5, false, 0), 30),
+            (|place| list(place, |row| row % 7 == 5, true, 0), 30),
+            (|place| list(place, |row| row % 7 == 5, false, 10_000), 30),
+            (|place| list(place, |row| row % 7 == 5, true, 10_000), 30),
+        ];
+        for (at, (app, rows)) in apps.into_iter().enumerate() {
+            let Some((walk, calls)) = read_app(app, 18, 800) else { return };
+            assert_eq!(listed(&walk, "ListItem \""), rows, "app {at}: {:?}", walk.rows);
+            assert!(calls < 1500, "app {at}: {calls} calls");
+        }
     }
 }
