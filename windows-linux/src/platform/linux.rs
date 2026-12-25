@@ -1040,6 +1040,8 @@ impl LinuxDesktop {
         let view = View::of(extents, screen, clip, walk.wraps);
         let listed = Visit::Listed { header: is_header(role), blank: role == Role::Panel && name.is_empty() && count == Some(0) };
         let mut seen_visible = false;
+        // Headers and the like included.
+        let mut seen_any = false;
         let mut searched = false;
         // The children still to list, once a search has found them.
         let mut found: Option<std::vec::IntoIter<usize>> = None;
@@ -1105,14 +1107,19 @@ impl LinuxDesktop {
                             found = Some(rows.into_iter());
                             continue;
                         }
-                        // No answer to trust: read the rows in order after all.
+                        // No answer to trust: read the rows in order after
+                        // all. Under a visible header, take them all as off
+                        // screen, or they leave no room for what follows.
                     }
-                    if seen_visible {
+                    if seen_visible || searched && seen_any {
                         walk.skipped += total - next;
                         break;
                     }
                 }
-                Visit::Listed { header, blank } => seen_visible |= !header && !(blank && index == 0),
+                Visit::Listed { header, blank } => {
+                    seen_any = true;
+                    seen_visible |= !header && !(blank && index == 0);
+                }
                 _ => {}
             }
         }
