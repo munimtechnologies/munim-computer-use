@@ -64,8 +64,9 @@ pub struct LinuxDesktop {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visit {
     /// Listed with its subtree. `header` marks a table's own headers, which
-    /// stay put while its rows scroll.
-    Listed { header: bool },
+    /// stay put while its rows scroll, and `blank` an unnamed, empty panel:
+    /// Qt puts one first, in the corner between the headers.
+    Listed { header: bool, blank: bool },
     /// Left out as off screen, with its subtree.
     Skipped { header: bool, window: Option<Rect>, screen: Option<Rect> },
     /// Unreadable, or past a limit.
@@ -149,6 +150,12 @@ struct Node {
 }
 
 impl Node {
+    fn unwrap(mut self) -> Self {
+        self.window = self.window.map(linux_rows::unwrap);
+        self.screen = self.screen.map(linux_rows::unwrap);
+        self
+    }
+
     /// Whether a child of a list shows, by the same rule as `walk`.
     fn look(&self, view: &View, clip: Option<Bounds>) -> Look {
         if is_header(self.role) {
@@ -185,6 +192,9 @@ struct Walk {
     /// The last printed table cell: its line, its row's top and height, and
     /// the names already on that line, so the rest of its row joins it.
     cell_row: Option<(usize, i32, i32, Vec<String>)>,
+    /// Inside a GTK3 viewport that says it is not showing, where positions
+    /// wrap around (`linux_rows::unwrap`).
+    wraps: bool,
 }
 
 impl Children {
@@ -195,7 +205,7 @@ impl Children {
 
 impl Walk {
     fn new(options: StateOptions, find_dialogs: bool) -> Self {
-        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None }
+        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false }
     }
 
     /// A modal dialog blocks something only when there is something behind
@@ -971,7 +981,7 @@ impl LinuxDesktop {
         let Some(node) = node.or_else(|| block_on(self.read(element, depth > 0, limits.offscreen || iconified))) else {
             return Visit::Nothing;
         };
-        let Node { name, role, count, children, state, window: extents, screen } = node;
+        let Node { name, role, count, children, state, window: extents, screen } = if walk.wraps { node.unwrap() } else { node };
         walk.visited += 1;
 
         let has = |flag: State| state.is_some_and(|state| state.contains(flag));
@@ -988,7 +998,7 @@ impl LinuxDesktop {
             // GTK3 says a viewport scrolled far enough is not showing, and has
             // no place, while its content shows: look inside.
             extents
-                .filter(|(x, ..)| role != Role::Viewport || *x != i32::MIN)
+                .filter(|rect| !(role == Role::Viewport && rect.0 == i32::MIN || walk.wraps && linux_rows::is_too_tall(*rect)))
                 .map(to_bounds)
         } else {
             None
@@ -1091,9 +1101,8 @@ impl LinuxDesktop {
         // round trip per row. The rows above the view are found by asking for
         // the visible ones instead (`rows_in_view`).
         let ordered = is_ordered(role);
-        let view = View::of(extents, screen, clip);
-        // Qt puts an unnamed, empty panel in the corner between the headers.
-        let header = is_header(role) || (role == Role::Panel && name.is_empty() && count == Some(0));
+        let view = View::of(extents, screen, clip, walk.wraps);
+        let listed = Visit::Listed { header: is_header(role), blank: role == Role::Panel && name.is_empty() && count == Some(0) };
         let mut seen_visible = false;
         let mut searched = false;
         // The children still to list, once a search has found them.
@@ -1104,6 +1113,8 @@ impl LinuxDesktop {
         let total = children.as_ref().map_or(count.unwrap_or(0), Vec::len);
         let mut children = Children { list: children, total, fetched: HashMap::new(), nodes: HashMap::new() };
         let mut next = 0;
+        let wrapped = walk.wraps;
+        walk.wraps |= role == Role::Viewport && extents.is_some_and(|(x, ..)| x == i32::MIN);
         loop {
             let index = match &mut found {
                 Some(found) => match found.next() {
@@ -1124,6 +1135,12 @@ impl LinuxDesktop {
             }
             if children.list.is_none() && !children.fetched.contains_key(&index) {
                 self.fetch(element, &mut children, &(index..total.min(index + CHILD_BATCH)).collect::<Vec<_>>());
+                // An app that counts children but does not give them by index.
+                if children.fetched.is_empty() {
+                    children.list = self.proxy(element).ok().and_then(|proxy| {
+                        Some(block_on(proxy.get_children()).ok()?.iter().map(to_ref).collect())
+                    });
+                }
             }
             let Some(reference) = children.get(index) else { break };
             let node = children.nodes.remove(&index);
@@ -1145,7 +1162,7 @@ impl LinuxDesktop {
                     if beside || above {
                         searched = true;
                         let budget = limits.max_elements.saturating_sub(walk.visited);
-                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, &view, clip, budget) {
+                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, budget) {
                             // Every other row is off screen; those found are
                             // counted as they are walked.
                             walk.skipped += total - next - rows.len();
@@ -1159,11 +1176,12 @@ impl LinuxDesktop {
                         break;
                     }
                 }
-                Visit::Listed { header } => seen_visible |= !header,
+                Visit::Listed { header, blank } => seen_visible |= !header && !(blank && index == 0),
                 _ => {}
             }
         }
-        Visit::Listed { header }
+        walk.wraps = wrapped;
+        listed
     }
 
     /// Read everything the walk needs of one element. The requests go out
@@ -1208,8 +1226,8 @@ impl LinuxDesktop {
         let wanted: Vec<usize> = indexes.iter().copied().filter(|index| !children.fetched.contains_key(index)).collect();
         let objects = block_on(join_all(wanted.iter().map(|index| proxy.get_child_at_index(*index as i32))));
         for (index, object) in wanted.into_iter().zip(objects) {
-            if let Ok(object) = object {
-                children.fetched.insert(index, to_ref(&object));
+            if let Some(child) = object.ok().map(|object| to_ref(&object)).filter(|child| !child.path.ends_with("/null")) {
+                children.fetched.insert(index, child);
             }
         }
     }
@@ -1239,8 +1257,8 @@ impl LinuxDesktop {
     /// a visible row.
     #[allow(clippy::too_many_arguments)]
     fn rows_in_view(
-        &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, view: &View, clip: Option<Bounds>,
-        budget: usize,
+        &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, wraps: bool, view: &View,
+        clip: Option<Bounds>, budget: usize,
     ) -> Option<Vec<usize>> {
         let gap = self.columns(element);
         let total = children.total;
@@ -1260,7 +1278,10 @@ impl LinuxDesktop {
                     child.take_if(|_| rect.is_some_and(|(x, ..)| x == i32::MIN));
                 }
             }
-            let reads = some.into_iter().map(|child| async move { self.read(&child?, true, false).await });
+            let reads = some.into_iter().map(|child| async move {
+                let node = self.read(&child?, true, false).await?;
+                Some(if wraps { node.unwrap() } else { node })
+            });
             let nodes = block_on(join_all(reads));
             let looks = nodes.iter().map(|node| node.as_ref().map_or(Look::Hidden(Place::Unknown), |node| node.look(view, clip))).collect();
             children.nodes.extend(indexes.iter().copied().zip(nodes).filter_map(|(index, node)| Some((index, node?))));
@@ -1285,7 +1306,7 @@ impl LinuxDesktop {
                 return linux_rows::around(&mut looker, index, from, total, gap);
             }
         }
-        let first = linux_rows::guess(&mut looker, view.share, from, total).or_else(|| linux_rows::seek(&mut looker, from, total))?;
+        let first = linux_rows::guess(&mut looker, view.share.as_ref(), from, total).or_else(|| linux_rows::seek(&mut looker, from, total))?;
         linux_rows::around(&mut looker, first, from, total, gap)
     }
 

@@ -32,13 +32,14 @@ pub enum Look {
 }
 
 /// The visible part of a list, in window and in screen coordinates.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct View {
     pub window: Option<Bounds>,
     pub screen: Option<Bounds>,
     /// For a container taller than its view, how far down it the view starts
-    /// and how much of it shows, as shares of its height.
-    pub share: Option<(f64, f64)>,
+    /// and how much of it shows, as shares of its height. More than one start
+    /// when its position has wrapped around.
+    pub share: Option<(Vec<f64>, f64)>,
 }
 
 /// Usable as a rectangle: GTK3 answers i32::MIN for what it does not show.
@@ -48,6 +49,21 @@ pub fn bounds(rect: Option<Rect>) -> Option<Bounds> {
         .filter(Bounds::has_area)
 }
 
+/// X11 positions are 16-bit, so inside a GTK3 viewport scrolled past 32,767
+/// pixels everything reads as a multiple of 65,536 off.
+const TURN: i32 = 1 << 16;
+
+/// A position in such a viewport put back near the window.
+pub fn unwrap((x, y, width, height): Rect) -> Rect {
+    let near = |at: i32| if at == i32::MIN { at } else { (i64::from(at) + i64::from(TURN / 2)).rem_euclid(i64::from(TURN)) as i32 - TURN / 2 };
+    (near(x), near(y), width, height)
+}
+
+/// Taller than positions reach, so its own does not say whether it shows.
+pub fn is_too_tall(rect: Rect) -> bool {
+    rect.3 >= TURN / 2
+}
+
 /// Whether window coordinates can be trusted: Qt 5 shifts the size along with
 /// the origin, and GTK4 has only window coordinates.
 fn window_is_sound(window: Option<Rect>, screen: Option<Rect>) -> bool {
@@ -55,8 +71,14 @@ fn window_is_sound(window: Option<Rect>, screen: Option<Rect>) -> bool {
 }
 
 impl View {
-    /// The view of a container, given the clip around it.
-    pub fn of(window: Option<Rect>, screen: Option<Rect>, clip: Option<Bounds>) -> Self {
+    /// The view of a container, given the clip around it. `wraps` inside a
+    /// viewport whose positions wrap around (see `unwrap`).
+    pub fn of(window: Option<Rect>, screen: Option<Rect>, clip: Option<Bounds>, wraps: bool) -> Self {
+        if wraps && let (Some(own), Some(clip)) = (window, clip) && is_too_tall(own) {
+            let (y, height) = (f64::from(own.1), f64::from(own.3));
+            let starts = (0..).map(|turn| (clip.y - y + f64::from(turn) * f64::from(TURN)) / height).take_while(|start| *start < 1.0);
+            return Self { window: Some(clip), screen: None, share: Some((starts.filter(|start| *start >= 0.0).collect(), clip.height / height)) };
+        }
         let sound = window_is_sound(window, screen);
         let (own, on_screen) = (bounds(window).filter(|_| sound), bounds(screen));
         let within = |own: Bounds, clip: Option<Bounds>| clip.map_or(own, |clip| own.intersect(&clip));
@@ -72,7 +94,7 @@ impl View {
             share: own
                 .zip(window)
                 .filter(|(own, view)| own.height > view.height)
-                .map(|(own, view)| ((view.y - own.y) / own.height, view.height / own.height)),
+                .map(|(own, view)| (vec![(view.y - own.y) / own.height], view.height / own.height)),
         }
     }
 
@@ -184,13 +206,14 @@ pub fn onward<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, from: usi
 /// scrolled and then looked for up and down from there, a quarter of a view at
 /// a time. Goes on only while the rows do not say where they are; `seek` does
 /// better when they do.
-pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, share: Option<(f64, f64)>, low: usize, total: usize) -> Option<usize> {
-    let (start, shown) = share?;
-    let count = total as f64;
-    let middle = (((start + shown / 2.0) * count) as usize).clamp(low, total.checked_sub(1)?.max(low));
+pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, share: Option<&(Vec<f64>, f64)>, low: usize, total: usize) -> Option<usize> {
+    let (starts, shown) = share?;
+    let (count, last) = (total as f64, total.checked_sub(1)?.max(low));
+    let middles: Vec<usize> = starts.iter().map(|start| (((start + shown / 2.0) * count) as usize).clamp(low, last)).collect();
     let step = ((shown * count / 4.0) as usize).max(1);
     let mut indexes = (0..=total / step)
-        .flat_map(|at| [middle.checked_add(at * step), if at == 0 { None } else { middle.checked_sub(at * step) }])
+        .flat_map(|at| middles.iter().map(move |middle| (at, *middle)))
+        .flat_map(|(at, middle)| [middle.checked_add(at * step), if at == 0 { None } else { middle.checked_sub(at * step) }])
         .flatten()
         .filter(|index| (low..total).contains(index));
     let mut batch = BATCH / 2;
@@ -333,17 +356,36 @@ mod tests {
                 let mut looker = looker(move |indexes: &[usize]| {
                     look(indexes).into_iter().map(|look| if look == Look::Visible { look } else { Look::Hidden(Place::Unknown) }).collect()
                 });
-                let share = Some((f64::from(by) / f64::from(height), 700.0 / f64::from(height)));
-                let hit = guess(&mut looker, share, 0, count).expect("a visible row");
+                let share = (vec![f64::from(by) / f64::from(height)], 700.0 / f64::from(height));
+                let hit = guess(&mut looker, Some(&share), 0, count).expect("a visible row");
                 assert_eq!(around(&mut looker, hit, 0, count, 1), Some(expected), "{count} rows scrolled by {by}");
             }
         }
         // Nothing shows, nothing is known, or there is nothing.
         let blank = |indexes: &[usize]| vec![Look::Hidden(Place::Unknown); indexes.len()];
-        assert_eq!(guess(&mut looker(blank), Some((0.5, 0.1)), 3, 400), None);
-        assert_eq!(guess(&mut looker(blank), Some((0.5, 0.0001)), 0, 1_000_000), None);
+        assert_eq!(guess(&mut looker(blank), Some(&(vec![0.5], 0.1)), 3, 400), None);
+        assert_eq!(guess(&mut looker(blank), Some(&(vec![0.5], 0.0001)), 0, 1_000_000), None);
         assert_eq!(guess(&mut looker(blank), None, 0, 400), None);
-        assert_eq!(guess(&mut looker(blank), Some((0.5, 0.1)), 0, 0), None);
+        assert_eq!(guess(&mut looker(blank), Some(&(vec![0.5], 0.1)), 0, 0), None);
+    }
+
+    #[test]
+    fn positions_that_wrapped_around_are_put_back() {
+        // GTK3, 5,000 rows of 21 pixels scrolled to the middle, as reported.
+        let clip = Some(Bounds::new(0.0, 0.0, 1000.0, 700.0));
+        assert_eq!(unwrap((0, 65_634, 985, 21)), (0, 98, 985, 21));
+        assert_eq!(unwrap((0, 98, 985, 21)), (0, 98, 985, 21));
+        assert_eq!(unwrap((i32::MIN, i32::MIN, 985, 21)), (i32::MIN, i32::MIN, 985, 21));
+        let list = (0, 13_386, 985, 105_000);
+        assert!(is_too_tall(list) && !is_too_tall((0, 0, 985, 700)));
+        let view = View::of(Some(list), None, clip, true);
+        assert_eq!(view.window, clip);
+        let (starts, shown) = view.share.expect("taller than its view");
+        assert_eq!(starts.iter().map(|start| (start * 5000.0).round() as i32).collect::<Vec<_>>(), [2483]);
+        assert_eq!((shown * 5000.0).round() as i32, 33);
+        // 20,000 rows: one start for every turn.
+        let (starts, _) = View::of(Some((0, -13_042, 985, 420_000)), None, clip, true).share.expect("taller than its view");
+        assert!(starts.len() == 7 && starts.iter().any(|start| (start * 20_000.0).round() as i32 == 9983), "{starts:?}");
     }
 
     #[test]
@@ -402,19 +444,19 @@ mod tests {
     #[test]
     fn places_come_from_whichever_coordinates_are_sound() {
         // Qt 5: the window at (460, 197); sizes in window coordinates are wrong.
-        let view = View::of(Some((0, -197, 1460, 1094)), Some((460, 197, 1000, 700)), Some(Bounds::new(0.0, -197.0, 1460.0, 1094.0)));
+        let view = View::of(Some((0, -197, 1460, 1094)), Some((460, 197, 1000, 700)), Some(Bounds::new(0.0, -197.0, 1460.0, 1094.0)), false);
         assert_eq!(view.place(Some((1, -196, 1444, -82)), Some((461, -295, 984, 17))), Place::Above);
         assert_eq!(view.place(Some((1, -196, 1444, 1125)), Some((461, 912, 984, 17))), Place::Below);
         assert_eq!(view.place(Some((1, -196, 1444, 500)), Some((1561, 300, 984, 17))), Place::Beside);
         // GTK4: screen coordinates are all zero.
-        let view = View::of(Some((0, -700, 1000, 2100)), Some((0, 0, 1000, 2100)), Some(Bounds::new(0.0, 0.0, 1000.0, 700.0)));
+        let view = View::of(Some((0, -700, 1000, 2100)), Some((0, 0, 1000, 2100)), Some(Bounds::new(0.0, 0.0, 1000.0, 700.0)), false);
         assert_eq!(view.place(Some((2, -698, 1000, 21)), Some((0, 0, 1000, 21))), Place::Above);
         assert_eq!(view.place(Some((2, 701, 1000, 21)), Some((0, 0, 1000, 21))), Place::Below);
         // GTK3: hidden rows have no place, and the hit test points are in the clip.
-        let view = View::of(Some((0, -503, 1000, 2100)), Some((460, -306, 1000, 2100)), Some(Bounds::new(0.0, 0.0, 1000.0, 700.0)));
+        let view = View::of(Some((0, -503, 1000, 2100)), Some((460, -306, 1000, 2100)), Some(Bounds::new(0.0, 0.0, 1000.0, 700.0)), false);
         assert_eq!(view.place(Some((i32::MIN, i32::MIN, 1000, 21)), Some((i32::MIN, i32::MIN, 1000, 21))), Place::Unknown);
         assert_eq!(view.points()[0], (480, 547));
-        assert!(view.share.is_some_and(|(start, shown)| (start - 503.0 / 2100.0).abs() < 1e-9 && (shown - 1.0 / 3.0).abs() < 1e-9));
-        assert!(View::of(None, None, None).points().is_empty());
+        assert!(view.share.is_some_and(|(starts, shown)| (starts[0] - 503.0 / 2100.0).abs() < 1e-9 && (shown - 1.0 / 3.0).abs() < 1e-9));
+        assert!(View::of(None, None, None, false).points().is_empty());
     }
 }
