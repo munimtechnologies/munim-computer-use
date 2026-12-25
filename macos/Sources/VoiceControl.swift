@@ -91,8 +91,16 @@ final class VoiceControl: @unchecked Sendable {
 
     /// The microphone closes after this long without a tool call.
     static let idleOff: TimeInterval = 300
-    /// The person has finished once their words have not changed for this long.
-    static let pause: TimeInterval = 1.2
+    /// The person has finished once it has been quiet for this long, or for
+    /// this long after a word that stops the agent.
+    static let pause: TimeInterval = 0.9
+    static let pauseAfterStop: TimeInterval = 0.4
+    /// Sound from just before speech was noticed: its first consonant is quiet.
+    static let lead: TimeInterval = 0.6
+    /// An utterance is cut here, such as when a noise never ends.
+    static let longest: TimeInterval = 25
+    /// How long the recognizer may take to finish an utterance that has ended.
+    static let patience: TimeInterval = 6
     /// Below this the recognizer was guessing.
     static let unsure: Float = 0.4
     /// What waits for the agent at most; the oldest goes first.
@@ -111,13 +119,15 @@ final class VoiceControl: @unchecked Sendable {
 
     private var recognizer: SFSpeechRecognizer?
     private var engine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    /// One recognition task per utterance; a late result of an earlier one is ignored.
-    private var utterance = 0
-    private var words = ""
-    private var confidence: Float = 1
-    private var changed = Date()
+    /// Sound that has arrived and `watch` has not looked at yet.
+    private var arriving: [AVAudioPCMBuffer] = []
+    /// The latest quiet, up to `lead`.
+    private var before: [AVAudioPCMBuffer] = []
+    /// How loud the room is without speech.
+    private var room: Float = 0
+    private var speaking: Utterance?
+    /// Ended, waiting for the recognizer's last word; in the order spoken.
+    private var finishing: [Utterance] = []
     private var muted = false
 
     var isOn: Bool { lock.withLock { on } }
@@ -168,7 +178,9 @@ final class VoiceControl: @unchecked Sendable {
             closed = nil
             muted = false
             self.recognizer = recognizer
-            nextUtterance()
+            arriving = []
+            before = []
+            room = 0
             return session
         }
         if let file {
@@ -227,9 +239,8 @@ final class VoiceControl: @unchecked Sendable {
     /// Stop hearing while speak talks, and hear again after.
     func mute(_ muted: Bool) {
         lock.withLock {
-            guard on, self.muted != muted else { return }
+            guard on else { return }
             self.muted = muted
-            nextUtterance()
         }
     }
 
@@ -252,9 +263,16 @@ final class VoiceControl: @unchecked Sendable {
         return nil
     }
 
+    /// Queues a copy: the engine reuses its buffers.
     private func take(_ buffer: AVAudioPCMBuffer) {
-        let request = lock.withLock { muted ? nil : self.request }
-        request?.append(buffer)
+        guard let from = buffer.floatChannelData, buffer.frameLength > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength),
+              let to = copy.floatChannelData else { return }
+        copy.frameLength = buffer.frameLength
+        let planes = buffer.format.isInterleaved ? 1 : Int(buffer.format.channelCount)
+        let samples = Int(buffer.frameLength) * (buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1)
+        for plane in 0..<planes { to[plane].update(from: from[plane], count: samples) }
+        lock.withLock { if on, !muted { arriving.append(copy) } }
     }
 
     /// Plays a recording at the pace it was spoken, then silence.
@@ -282,65 +300,125 @@ final class VoiceControl: @unchecked Sendable {
         }
     }
 
-    /// Ends the recognition of one utterance and starts the next. Call with the lock held.
-    private func nextUtterance() {
-        task?.cancel()
-        request?.endAudio()
-        task = nil
-        request = nil
-        words = ""
-        confidence = 1
-        utterance += 1
-        guard on, !muted, let recognizer else { return }
+    /// One stretch of speech and its recognition. Guarded by `lock`.
+    private final class Utterance {
         let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = true
-        // Heard as plain dictation, a short "stop" is easily taken for something else.
-        request.contextualStrings = Array(Spoken.stop.union(Spoken.off))
-        self.request = request
-        let mine = utterance
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard self.on, self.utterance == mine else { return }
-            if let result {
-                let text = result.bestTranscription.formattedString
-                // An update can come back empty after words were heard.
-                if text != self.words, !text.isEmpty {
-                    self.words = text
-                    self.changed = Date()
-                }
-                let sure = result.bestTranscription.segments.map(\.confidence).filter { $0 > 0 }
-                if !sure.isEmpty { self.confidence = sure.reduce(0, +) / Float(sure.count) }
+        var task: SFSpeechRecognitionTask?
+        var words = ""
+        var confidence: Float = 1
+        /// Seconds of sound so far, and of quiet at its end.
+        var length: TimeInterval = 0
+        var quiet: TimeInterval = 0
+        var ended: Date?
+        /// The recognizer has said its last word.
+        var final = false
+    }
+
+    private static func seconds(_ buffer: AVAudioPCMBuffer) -> TimeInterval {
+        Double(buffer.frameLength) / buffer.format.sampleRate
+    }
+
+    private static func loudness(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        var sum: Float = 0
+        for index in 0..<Int(buffer.frameLength) { sum += samples[index * buffer.stride] * samples[index * buffer.stride] }
+        return (sum / Float(buffer.frameLength)).squareRoot()
+    }
+
+    /// Whether a sound is speech over a room this loud. Quiet talk at a laptop
+    /// is near 0.01; its microphone alone stays under 0.003.
+    static func isSpeech(_ loudness: Float, room: Float) -> Bool { loudness > max(0.004, room * 2.5) }
+
+    /// Looks at the next stretch of sound. Call with the lock held.
+    ///
+    /// Speech is told from silence by its loudness, not by when the recognizer
+    /// last changed its words: it can fall seconds behind, and given silence it
+    /// gives up and would have to be restarted, missing what is said meanwhile.
+    private func hear(_ buffer: AVAudioPCMBuffer) {
+        let loudness = Self.loudness(buffer), time = Self.seconds(buffer)
+        let speech = Self.isSpeech(loudness, room: room)
+        guard let current = speaking else {
+            before.append(buffer)
+            guard speech else {
+                room = room == 0 ? loudness : room * 0.95 + loudness * 0.05
+                while before.count > 1, before.dropFirst().reduce(0, { $0 + Self.seconds($1) }) >= Self.lead { before.removeFirst() }
+                return
             }
-            // It ended by itself (long silence, 1110 "no speech"): `watch` starts another.
-            if error != nil || result?.isFinal == true {
-                self.request = nil
-                if self.words.isEmpty { self.changed = Date() }
-            }
+            begin()
+            return
+        }
+        current.request.append(buffer)
+        current.length += time
+        current.quiet = speech ? 0 : current.quiet + time
+        let stops = Spoken.isOne(Spoken.plain(current.words), of: Spoken.stop.union(Spoken.off))
+        if current.quiet >= (stops ? Self.pauseAfterStop : Self.pause) {
+            end(current)
+        } else if current.length >= Self.longest {
+            // Never quiet: the room is louder than it was taken to be.
+            room = max(room, loudness)
+            end(current)
         }
     }
 
-    /// Cuts speech into utterances at pauses, and closes the microphone when idle.
+    private func begin() {
+        guard let recognizer else { return }
+        let utterance = Utterance()
+        utterance.request.shouldReportPartialResults = true
+        utterance.request.requiresOnDeviceRecognition = true
+        // Heard as plain dictation, a short "stop" is easily taken for something else.
+        utterance.request.contextualStrings = Array(Spoken.stop.union(Spoken.off)) + (wake.map { [$0] } ?? [])
+        for buffer in before { utterance.request.append(buffer) }
+        before = []
+        speaking = utterance
+        utterance.task = recognizer.recognitionTask(with: utterance.request) { [weak self] result, error in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if let result {
+                let text = result.bestTranscription.formattedString
+                // An update can come back empty after words were heard.
+                if !text.isEmpty { utterance.words = text }
+                let sure = result.bestTranscription.segments.map(\.confidence).filter { $0 > 0 }
+                if !sure.isEmpty { utterance.confidence = sure.reduce(0, +) / Float(sure.count) }
+            }
+            if error != nil || result?.isFinal == true { utterance.final = true }
+        }
+    }
+
+    private func end(_ utterance: Utterance) {
+        utterance.request.endAudio()
+        utterance.ended = Date()
+        finishing.append(utterance)
+        speaking = nil
+    }
+
+    /// Cuts sound into utterances, hands over the finished ones in order, and
+    /// closes the microphone when idle.
     private func watch(session: Int) {
         while true {
-            usleep(100_000)
+            usleep(30_000)
             lock.lock()
             guard on, self.session == session else {
                 lock.unlock()
                 return
             }
-            let quiet = Date().timeIntervalSince(changed)
-            var said: (String, Float)?
-            if !words.isEmpty, quiet > Self.pause || request == nil {
-                said = (words, confidence)
-                nextUtterance()
-            } else if words.isEmpty, request == nil, !muted, quiet > 0.5 {
-                nextUtterance()
+            let sound = arriving
+            arriving = []
+            for buffer in sound { hear(buffer) }
+            // speak began: what was said before it is complete.
+            if muted {
+                before = []
+                if let speaking { end(speaking) }
+            }
+            var said: [(String, Float)] = []
+            while let first = finishing.first,
+                  first.final || -(first.ended ?? Date()).timeIntervalSinceNow > Self.patience {
+                finishing.removeFirst()
+                first.task?.cancel()
+                if !first.words.isEmpty { said.append((first.words, first.confidence)) }
             }
             lock.unlock()
-            if let said { arrived(session: session, said.0, said.1) }
+            for (text, confidence) in said { arrived(session: session, text, confidence) }
             if UserStop.shared.quiet(for: Self.idleOff) {
                 close(session: session, why: "no tool was called for 5 minutes")
             }
@@ -385,7 +463,11 @@ final class VoiceControl: @unchecked Sendable {
         closed = why
         let engine = self.engine
         self.engine = nil
-        nextUtterance()
+        for utterance in finishing + (speaking.map { [$0] } ?? []) { utterance.task?.cancel() }
+        speaking = nil
+        finishing = []
+        arriving = []
+        before = []
         recognizer = nil
         lock.broadcast()
         lock.unlock()
