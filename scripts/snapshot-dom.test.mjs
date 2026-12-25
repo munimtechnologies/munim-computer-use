@@ -650,10 +650,9 @@ try {
     // A span that was never editable still fails, and nothing is written into it.
     await set('<span id="plain" tabindex="0" role="textbox" aria-label="Plain">Keep</span>');
     const plainIndex = (await snapshot()).elements.find((el) => el.label === "Plain")?.i;
-    if (Number.isInteger(plainIndex)) {
-      assert.equal((await evaluate(fill.prepare(plainIndex))).ok, false);
-      assert.equal(await evaluate("document.getElementById('plain').innerText"), "Keep");
-    }
+    assert.ok(Number.isInteger(plainIndex), 'no element "Plain" in the snapshot');
+    assert.equal((await evaluate(fill.prepare(plainIndex))).ok, false);
+    assert.equal(await evaluate("document.getElementById('plain').innerText"), "Keep");
     console.log("PASS fill still refuses an element that is not a text field");
     await command("Emulation.setFocusEmulationEnabled", { enabled: false });
   }

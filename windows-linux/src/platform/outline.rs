@@ -533,8 +533,10 @@ mod tests {
             offscreen_line(42),
             "… 42 off-screen elements skipped; scroll, or pass offscreen=true to list them"
         );
-        assert!(DIALOG_NOTE.starts_with("note: a dialog is open — only its controls are listed"));
-        assert_eq!(dialog_note(&[]), DIALOG_NOTE);
+        assert_eq!(
+            dialog_note(&[]),
+            "note: a dialog is open — only its controls are listed; dismiss it (for example with Escape) to reach the window behind"
+        );
         let label = dialog_label("Window", "Confirm discard", Some("window 0 (window_id=12)"));
         assert_eq!(label, "Window \"Confirm discard\" in window 0 (window_id=12)");
         assert_eq!(
@@ -713,5 +715,13 @@ mod tests {
         assert_eq!(a.iou(&a), 1.0);
         assert_eq!(a.iou(&b(20.0, 0.0, 10.0, 10.0)), 0.0);
         assert!((a.iou(&b(5.0, 0.0, 10.0, 10.0)) - 50.0 / 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn truncation_collapses_newlines_and_marks_elision() {
+        assert_eq!(truncate("one\ntwo", 40), "one two");
+        let long = truncate(&"x".repeat(200), 10);
+        assert_eq!(long.chars().count(), 11, "10 chars plus the ellipsis");
+        assert!(long.ends_with('…'));
     }
 }

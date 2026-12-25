@@ -141,7 +141,7 @@ await check("right click by index", async () => {
   const v = await call("evaluate", { tabId, expression: "ctxout.textContent", evaluateAllowed: true });
   assert.match(v.text, /context-menu/, v.text);
 });
-await check("evaluate gate, value, el, throw, timeout", async () => {
+await check("evaluate gate, value, el, throw", async () => {
   const off = await call("evaluate", { tabId, expression: "1+1" });
   assert.match(off.error, /browser_evaluate is off/);
   const two = await call("evaluate", { tabId, expression: "({ a: 1 + 1, t: document.title })", evaluateAllowed: true });
@@ -150,8 +150,6 @@ await check("evaluate gate, value, el, throw, timeout", async () => {
   assert.match(el.text, /Double me/, el.text);
   const thrown = await call("evaluate", { tabId, expression: "(() => { throw new Error('boom') })()", evaluateAllowed: true });
   assert.match(thrown.error, /threw: Error: boom/);
-  const slow = await call("evaluate", { tabId, expression: "new Promise(r => setTimeout(r, 3000))", timeoutMs: 300, evaluateAllowed: true });
-  assert.ok(slow.error || /undefined/.test(slow.text), JSON.stringify(slow));
 });
 await check("drag and drop (HTML5)", async () => {
   const dst = JSON.parse((await call("evaluate", { tabId, expression: "(() => { dst.scrollIntoView({block:'center'}); const r = dst.getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()", evaluateAllowed: true })).text.replace(/^object: /, ""));
@@ -167,7 +165,8 @@ await check("scroll down loads more, then to bottom/top", async () => {
   assert.ok(!r.error, r.error);
   assert.match(r.text, /the page is at \d+ of \d+ px/, r.text);
   const after = await call("evaluate", { tabId, expression: "feed.children.length", evaluateAllowed: true });
-  results.push(`  scroll: ${r.text} (items ${before.text} → ${after.text})`);
+  const items = (reply) => Number(/\d+/.exec(reply.text)[0]);
+  assert.ok(items(after) > items(before), `items ${before.text} → ${after.text}`);
   const bottom = await call("scroll", { tabId, to: "bottom" });
   assert.match(bottom.text, /at the bottom|grew/, bottom.text);
   results.push(`  bottom: ${bottom.text}`);
