@@ -641,11 +641,9 @@ fn strip_query_and_fragment(raw: &str) -> &str {
 /// The first URL token in a title/outline haystack.
 fn first_url(raw: &str) -> Option<String> {
     let idx = raw.find("://")?;
-    let prefix = &raw[..idx];
-    let scheme_start = prefix
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.'))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let scheme_start = raw[..idx]
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .len();
     let after = &raw[idx + 3..];
     let end = if after.starts_with('[') {
         // IPv6 literals: consume through `]` and optional `:port`.
@@ -877,7 +875,7 @@ fn uuid_like() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matches, parse_app_line, window_title_from_outline};
+    use super::{first_url, host_matches, parse_app_line, window_title_from_outline};
 
     #[test]
     fn parses_frontmost_app_line() {
@@ -930,6 +928,16 @@ mod tests {
         let outline = "Firefox\n[e40] document  about:privatebrowsing";
         let title = window_title_from_outline(outline, "Firefox").expect("title");
         assert_eq!(title, "about:privatebrowsing");
+    }
+
+    /// A character of more than one byte right before the scheme used to be
+    /// sliced in half, which panicked and ended the recorder.
+    #[test]
+    fn a_url_right_after_a_non_ascii_character_is_read() {
+        for before in ["\u{201c}", "\u{2014}", "\u{ff1a}", "\u{1f517}", "(", ""] {
+            assert_eq!(first_url(&format!("Read {before}https://a.example/x now")).as_deref(), Some("https://a.example/x"), "{before:?}");
+        }
+        assert_eq!(first_url("\u{201c}://a.example").as_deref(), Some("://a.example"));
     }
 
     #[test]
