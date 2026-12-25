@@ -16,6 +16,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable 
     private let synthesizer = AVSpeechSynthesizer()
     private let lock = NSLock()
     private var finished: DispatchSemaphore?
+    /// The speech `finished` belongs to; one it cut short ends too.
+    private var current: AVSpeechUtterance?
 
     override init() {
         super.init()
@@ -49,7 +51,10 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable 
         let done = DispatchSemaphore(value: 0)
         lock.lock()
         finished = done
+        current = utterance
         lock.unlock()
+        // Voice control must not take the agent's voice for the person's.
+        VoiceControl.shared.mute(true)
         DispatchQueue.main.async {
             if self.synthesizer.isSpeaking { self.synthesizer.stopSpeaking(at: .immediate) }
             self.synthesizer.speak(utterance)
@@ -81,16 +86,22 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable 
         return voices.first(where: { $0.name.lowercased().contains(lower) })
     }
 
-    private func signalFinished() {
+    private func signalFinished(_ utterance: AVSpeechUtterance) {
         lock.lock()
+        guard current === utterance else {
+            lock.unlock()
+            return
+        }
         let done = finished
         finished = nil
+        current = nil
         lock.unlock()
+        VoiceControl.shared.mute(false)
         done?.signal()
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { signalFinished() }
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { signalFinished() }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { signalFinished(utterance) }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { signalFinished(utterance) }
 }
 
 func toolSpeak(_ args: [String: Any]) -> String { Speaker.shared.speak(args) }
@@ -106,9 +117,9 @@ func toolSpeak(_ args: [String: Any]) -> String { Speaker.shared.speak(args) }
 /// into its signature and break the agent-cursor overlay bundle, which is a
 /// copy of this executable with its own Info.plist.
 enum ListenPermissions {
-    static func ensure() -> String? {
+    static func ensure(microphone: Bool = true) -> String? {
         let needsSpeech = SFSpeechRecognizer.authorizationStatus() == .notDetermined
-        let needsMic = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        let needsMic = microphone && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
         if needsSpeech || needsMic, let problem = askInChild() { return problem }
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized: break
@@ -117,7 +128,7 @@ enum ListenPermissions {
         default:
             return "error: speech recognition is not allowed for the app that runs this server. Allow it in System Settings → Privacy & Security → Speech Recognition, then try again"
         }
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        guard !microphone || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             return "error: the microphone is not allowed for the app that runs this server. Allow it in System Settings → Privacy & Security → Microphone, then try again"
         }
         return nil
@@ -167,6 +178,7 @@ func toolListen(_ args: [String: Any]) -> String {
         }
         timeout = value
     }
+    if let heard = VoiceControl.shared.listen(timeout) { return heard }
     let locale: Locale
     if let code = (args["language"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
         locale = Locale(identifier: code.replacingOccurrences(of: "_", with: "-"))

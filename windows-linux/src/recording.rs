@@ -101,7 +101,7 @@ pub fn after_call(tool: &str, args: &Value, is_error: bool) -> Option<ShotTarget
 }
 
 pub fn shot_target(tool: &str, args: &Value, last_app: Option<&str>) -> Option<ShotTarget> {
-    if matches!(tool, "quit_app" | "speak" | "clipboard_write" | "run_script" | "browser_close_tab" | "browser_close_all_tabs") {
+    if matches!(tool, "quit_app" | "speak" | "voice_control" | "clipboard_write" | "run_script" | "browser_close_tab" | "browser_close_all_tabs") {
         return None;
     }
     if tool.starts_with("browser_") {

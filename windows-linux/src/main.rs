@@ -40,6 +40,7 @@ mod speed;
 mod tools;
 mod user_stop;
 mod voice;
+mod voice_control;
 
 use std::io::{self, BufRead, Write};
 
@@ -361,7 +362,16 @@ fn dispatch(
             "instructions": tools::SERVER_INSTRUCTIONS
         })),
         "tools/list" => Ok(json!({ "tools": tools::tool_defs() })),
-        "tools/call" => Ok(recorded_call(params, desktop, browser)),
+        "tools/call" => {
+            let mut result = recorded_call(params, desktop, browser);
+            let tool = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            if let Some(said) = voice_control::said_meanwhile(tool)
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({ "type": "text", "text": said }));
+            }
+            Ok(result)
+        }
         // Ping is part of the base protocol and some clients probe with it.
         "ping" => Ok(json!({})),
         other => Err(method_not_found(other)),
@@ -522,8 +532,9 @@ fn call_tool(
 
     // After the person pressed Escape twice, only tools that look still run.
     // run_steps is refused whole, and each of its steps is checked again here.
-    if user_stop::stopped() && !tools::is_read_only(&name) {
-        return reply(Err(user_stop::STOPPED_TEXT));
+    // Turning voice control off must always work.
+    if user_stop::stopped() && !tools::is_read_only(&name) && name != "voice_control" {
+        return reply(Err(user_stop::stopped_text()));
     }
 
     if name == "run_steps" {
@@ -542,9 +553,15 @@ fn call_tool(
     match name.as_str() {
         "start_recording" => return reply(recording::start(&args)),
         "stop_recording" => return reply(recording::stop()),
+        "voice_control" => {
+            return reply(voice_control::Request::parse(&args).and_then(|request| voice_control::run(&request)));
+        }
         "speak" => return reply(voice::SpeakRequest::parse(&args).and_then(|request| voice::speak(&request))),
         "listen" => {
             return reply(voice::ListenRequest::parse(&args).and_then(|request| {
+                if let Some(heard) = voice_control::listen(request.seconds) {
+                    return heard;
+                }
                 voice::listen(&request).map(|heard| voice::heard_text(heard.as_deref(), request.seconds))
             }));
         }
@@ -927,7 +944,7 @@ fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
     loop {
         if user_stop::stopped() {
-            return Err(DesktopError::new(user_stop::STOPPED_TEXT));
+            return Err(DesktopError::new(user_stop::stopped_text()));
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -1335,7 +1352,7 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
             },
             elapsed.as_millis()
         )),
-        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(user_stop::STOPPED_TEXT)),
+        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(user_stop::stopped_text())),
         Err(desktop_extra::PollEnd::Failed(error)) => Err(error),
         Err(desktop_extra::PollEnd::TimedOut(elapsed, listing)) => {
             Err(DesktopError::new(desktop_extra::wait_timeout_text(state, query, &app, elapsed, &listing)))

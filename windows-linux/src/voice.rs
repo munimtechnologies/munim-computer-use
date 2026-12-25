@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::voice_control;
+
 /// The longest text speak accepts.
 pub const MAX_TEXT: usize = 1000;
 /// listen's default and largest listening time, in seconds.
@@ -85,9 +87,30 @@ pub fn quote(text: &str) -> String {
     if text.chars().count() > 60 { format!("{short}…") } else { short }
 }
 
-/// Say `request.text` out loud.
+/// Say `request.text` out loud. Voice control does not listen meanwhile.
 pub fn speak(request: &SpeakRequest) -> Result<String, String> {
     stop_speaking();
+    voice_control::mute(true);
+    let said = say(request);
+    if request.wait || said.is_err() {
+        voice_control::mute(false);
+    } else {
+        std::thread::spawn(|| {
+            while still_speaking() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            voice_control::mute(false);
+        });
+    }
+    said
+}
+
+fn still_speaking() -> bool {
+    let mut speaking = SPEAKING.lock().unwrap_or_else(|e| e.into_inner());
+    speaking.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+}
+
+fn say(request: &SpeakRequest) -> Result<String, String> {
     let mut child = speech_command(request)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -114,7 +137,7 @@ pub fn speak(request: &SpeakRequest) -> Result<String, String> {
             }
             Ok(None) if crate::user_stop::stopped() => {
                 let _ = child.kill();
-                return Err(crate::user_stop::STOPPED_TEXT.to_string());
+                return Err(crate::user_stop::stopped_text().to_string());
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
@@ -216,19 +239,17 @@ impl ListenRequest {
                 _ => return Err(format!("timeout_seconds must be a number from 1 to {MAX_LISTEN_SECS:.0}")),
             },
         };
-        let language = args
-            .get("language")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|language| !language.is_empty())
-            .map(str::to_string);
-        if let Some(language) = &language
-            && !language.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err("language must be a code such as en-US".into());
-        }
-        Ok(Self { seconds, language })
+        Ok(Self { seconds, language: language_arg(args)? })
     }
+}
+
+/// `language` of listen and voice_control, when given.
+pub fn language_arg(args: &Value) -> Result<Option<String>, String> {
+    let language = args.get("language").and_then(Value::as_str).map(str::trim).filter(|language| !language.is_empty());
+    if language.is_some_and(|language| !language.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        return Err("language must be a code such as en-US".into());
+    }
+    Ok(language.map(|language| language.replace('_', "-")))
 }
 
 /// What listen heard, worded for the reply.
@@ -247,6 +268,7 @@ fn trim_float(value: f64) -> String {
 #[cfg(windows)]
 const LISTEN_PS: &str = r#"
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Speech
 $installed = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
 if ($installed.Count -eq 0) { [Console]::Error.WriteLine('no speech recognizer is installed (Settings > Time & language > Speech adds one)'); exit 3 }

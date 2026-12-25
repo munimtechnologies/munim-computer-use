@@ -5560,7 +5560,7 @@ let toolDefs: [[String: Any]] = [
     ],
     [
         "name": "listen",
-        "description": "Listen to the person at the computer through the microphone and return what they said as text, for a spoken instruction or a spoken answer to a question (ask with speak first). Recognition runs on this computer. It stops after a pause in speech or at timeout_seconds. The first use may ask the user for microphone and speech-recognition permission. macOS and Windows; on Linux it returns an error.",
+        "description": "Listen to the person at the computer through the microphone and return what they said as text, for a spoken instruction or a spoken answer to a question (ask with speak first). Recognition runs on this computer. It stops after a pause in speech or at timeout_seconds. While voice_control is on it returns what was said since you last listened, or waits for the next thing said. The first use may ask the user for microphone and speech-recognition permission. macOS and Windows; on Linux it returns an error.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -5581,6 +5581,36 @@ let toolDefs: [[String: Any]] = [
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": false,
+            "openWorldHint": false,
+        ],
+    ],
+    [
+        "name": "voice_control",
+        "description": "Let the person drive the session by speaking. Use it when they ask for voice control or to talk instead of type. action start opens the microphone and keeps it open between calls; then work in a loop: listen for an instruction, do it, say the result in a few words with speak, and listen again, until they end it. Whatever they say while you work is added to that tool's result, so follow corrections as they come. Saying \"stop\" refuses your actions until you listen again; saying \"stop listening\" closes the microphone. It also closes after 5 minutes without a tool call. Recognition runs on this computer, and nothing is heard while speak is talking. A microphone also picks up videos and other people, so ask before anything that cannot be undone. macOS and Windows; on Linux it returns an error.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "action": [
+                    "type": "string",
+                    "enum": ["start", "stop"],
+                    "description": "start or stop",
+                ],
+                "language": [
+                    "type": "string",
+                    "description": "Language code such as en-US (default: the system language)",
+                ],
+                "wake_word": [
+                    "type": "string",
+                    "description": "Pass on only what starts with this word or phrase, such as computer, for a room where people talk to each other. Stopping never needs it",
+                ],
+            ],
+            "required": ["action"],
+        ],
+        "annotations": [
+            "title": "Voice control",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
             "openWorldHint": false,
         ],
     ],
@@ -7339,6 +7369,7 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
     case "browser_list_downloads": return toolBrowserListDownloads(args)
     case "speak": return toolSpeak(args)
     case "listen": return toolListen(args)
+    case "voice_control": return VoiceControl.shared.run(args)
     case "browser_use_tab": return toolBrowserUseTab(args)
     case "browser_release_tab": return toolBrowserReleaseTab(args)
     case "browser_select_tab": return toolBrowserSelectTab(args)
@@ -7434,7 +7465,7 @@ func runSteps(_ args: [String: Any]) -> [String: Any] {
     var failed: (number: Int, tool: String)?
     for (index, (tool, stepArgs)) in plan.enumerated() {
         let number = index + 1
-        let result = UserStop.shared.isStopped && !isReadOnlyTool(tool)
+        let result = UserStop.shared.isStopped && !UserStop.runsWhileStopped(tool)
             ? textResult(UserStop.refusal, isError: true)
             : callTool(tool, stepArgs)
         var items = result["content"] as? [[String: Any]] ?? []
@@ -7544,7 +7575,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     // Recording / Chrome bridge only. Keep them ahead of the AX gate so
     // the Screen Recording-only flow can still recover (Bot finding).
     if name == "wait" || name == "list_displays" || name == "launch_app" || name.hasPrefix("browser_") || name.hasPrefix("clipboard_")
-        || name == "speak" || name == "listen" {
+        || name == "speak" || name == "listen" || name == "voice_control" {
         let out = dispatch(name, args)
         return textResult(out, isError: out.hasPrefix("error:"))
     }
@@ -7781,8 +7812,16 @@ while let line = readLine(strippingNewline: true) {
             }
             let args = requestParams["arguments"] as? [String: Any] ?? [:]
 
+            /// The result, with anything the person said meanwhile.
+            func reply(_ result: [String: Any]) {
+                guard let said = VoiceControl.shared.saidMeanwhile(name),
+                      let content = result["content"] as? [[String: Any]] else { return answer(result) }
+                var result = result
+                result["content"] = content + [["type": "text", "text": said]]
+                answer(result)
+            }
             if let refusal = UserStop.shared.admit(name) {
-                answer(textResult(refusal, isError: true))
+                reply(textResult(refusal, isError: true))
                 break
             }
             let began = Date()
@@ -7790,7 +7829,7 @@ while let line = readLine(strippingNewline: true) {
             if name != "start_recording" && name != "stop_recording" {
                 Recorder.shared.record(name, args, result, ms: Int(Date().timeIntervalSince(began) * 1000))
             }
-            answer(result)
+            reply(result)
         }
 
     case "ping":
