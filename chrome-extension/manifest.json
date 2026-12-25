@@ -35,7 +35,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["icons/cursor-112.png", "icons/cursor-224.png"],
+      "resources": ["icons/cursor-224.png"],
       "matches": ["<all_urls>"]
     }
   ]

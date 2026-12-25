@@ -37,29 +37,15 @@ export function tokenize(source) {
     const ch = source[i];
     if (/\s/.test(ch)) {
       i++;
-    } else if (source.startsWith("//", i)) {
-      while (i < source.length && source[i] !== "\n") i++;
-    } else if (source.startsWith("/*", i)) {
-      i = source.indexOf("*/", i + 2) + 2;
     } else if (ch === '"') {
       let value = "";
       i++;
       while (source[i] !== '"') {
         if (source[i] === "\\") {
           const next = source[i + 1];
-          if (next === "u" && source[i + 2] === "{") {
-            const end = source.indexOf("}", i);
-            value += String.fromCodePoint(parseInt(source.slice(i + 3, end), 16));
-            i = end + 1;
-            continue;
-          }
-          if (next === "\n") {
-            // Rust line continuation: skip the newline and leading whitespace.
-            i += 2;
-            while (/\s/.test(source[i])) i++;
-            continue;
-          }
-          value += { n: "\n", t: "\t", r: "\r", "0": "\0", '"': '"', "\\": "\\", "'": "'" }[next] ?? next;
+          const plain = { n: "\n", t: "\t", r: "\r", "0": "\0", '"': '"', "\\": "\\", "'": "'" }[next];
+          if (plain === undefined) throw new Error(`unknown escape \\${next}`);
+          value += plain;
           i += 2;
         } else {
           value += source[i++];
@@ -119,11 +105,6 @@ export function parseLiteral(source) {
       result = token.value;
     } else if (token.type === "ident" && (token.value === "true" || token.value === "false")) {
       result = token.value === "true";
-    } else if (token.type === "ident" && isPunct("(")) {
-      // A wrapper call such as obj([...]).
-      next();
-      result = value();
-      expect(")");
     } else if (token.value === "{") {
       result = {};
       while (!isPunct("}")) {
@@ -186,11 +167,7 @@ function balanced(source, open) {
     const ch = source[i];
     if (ch === '"') {
       i++;
-      while (source[i] !== '"') i += source[i] === "\\" ? 2 : 1;
-      continue;
-    }
-    if (source.startsWith("//", i)) {
-      i = source.indexOf("\n", i);
+      while (i < source.length && source[i] !== '"') i += source[i] === "\\" ? 2 : 1;
       continue;
     }
     if (ch === opener) depth++;
