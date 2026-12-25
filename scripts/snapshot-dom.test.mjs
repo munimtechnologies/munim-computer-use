@@ -367,7 +367,7 @@ try {
     assert.equal(paged[560].label, "Ana | Admin");
     const parts = [];
     for (let pass = 0; parts.length < 561; pass++) {
-      const part = await snapshot({ offset: parts.length, limit: 4000, budgetMs: 0.001 });
+      const part = await snapshot({ offset: parts.length, limit: 4000, budgetMs: -1 });
       assert.equal(part.elements.length, [250, 250, 61][pass], "at least a page of elements a pass");
       assert.equal(part.total, 561, "elements it had no time to name are still numbered");
       assert.equal(part.cut, pass < 2 ? true : undefined);

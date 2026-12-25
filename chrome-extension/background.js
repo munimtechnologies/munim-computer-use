@@ -1896,7 +1896,7 @@ const SNAPSHOT_JS = `((options = {}) => {
   const base = options.base ?? 0;
   // A search asks for far more than one page of elements. Naming them stops
   // after budgetMs, once a full page is named, and the caller asks for the rest.
-  const stopAt = options.budgetMs ? performance.now() + options.budgetMs : Infinity;
+  const stopAt = options.budgetMs ? Date.now() + options.budgetMs : Infinity;
   let cut = false;
   const out = [];
   // Every spelling that makes an element editable (contenteditable="",
@@ -2118,7 +2118,7 @@ const SNAPSHOT_JS = `((options = {}) => {
     // actionable when paging an unchanged UI. Only label/serialize this page.
     el.setAttribute('data-cu-idx', String(index));
     if (index < offset || index >= offset + limit || cut) continue;
-    if (stopAt !== Infinity && out.length >= 250 && performance.now() > stopAt) {
+    if (stopAt !== Infinity && out.length >= 250 && Date.now() > stopAt) {
       cut = true;
       continue;
     }
