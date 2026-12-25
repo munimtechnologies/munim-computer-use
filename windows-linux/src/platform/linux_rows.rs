@@ -407,6 +407,8 @@ mod tests {
         assert_eq!(onward(&mut wide, first + 1, 60 * 30, 30), Some(expected[1..].to_vec()));
     }
 
+    /// Up to `BATCH` of them: a longer block cuts off what is past it, on
+    /// whichever side of the hit it lies.
     #[test]
     fn hidden_rows_inside_the_view_do_not_end_it() {
         let look = |indexes: &[usize]| -> Vec<Look> {
@@ -458,5 +460,46 @@ mod tests {
         assert_eq!(view.points()[0], (480, 547));
         assert!(view.share.is_some_and(|(starts, shown)| (starts[0] - 503.0 / 2100.0).abs() < 1e-9 && (shown - 1.0 / 3.0).abs() < 1e-9));
         assert!(View::of(None, None, None, false).points().is_empty());
+    }
+
+    /// Sections of `size` rows, each under a header that sticks to the top.
+    fn sections(size: usize, by: i32) -> impl Fn(&[usize]) -> Vec<Look> {
+        move |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|index| {
+                    let (top, last) = (*index as i32 * 20 - by, (index + size - 1) as i32 * 20 - by);
+                    let top = if index % size == 0 && top < 0 { last.min(0) } else { top };
+                    if top + 20 <= 0 {
+                        Look::Hidden(Place::Above)
+                    } else if top >= 700 {
+                        Look::Hidden(Place::Below)
+                    } else {
+                        Look::Visible
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_header_that_sticks_does_not_stand_for_its_rows() {
+        for size in [26, 41, 90] {
+            for by in (0..39_000).step_by(130) {
+                let look = sections(size, by);
+                let rows: Vec<usize> = (0..2000).filter(|index| index % size != 0 && look(&[*index])[0] == Look::Visible).collect();
+                let mut looker = looker(look);
+                let hit = seek(&mut looker, 0, 2000).expect("a visible row");
+                let found = around(&mut looker, hit, 0, 2000, 1).expect("rows");
+                let found: Vec<usize> = found.into_iter().filter(|index| index % size != 0).collect();
+                assert_eq!(found, rows, "sections of {size} scrolled by {by}");
+                // And from the header itself.
+                let stuck = by as usize / 20 / size * size;
+                if sections(size, by)(&[stuck])[0] == Look::Visible {
+                    let found = around(&mut looker, stuck, 0, 2000, 1).expect("rows");
+                    assert!(rows.iter().all(|row| found.contains(row)), "from the header of {size} scrolled by {by}");
+                }
+            }
+        }
     }
 }
