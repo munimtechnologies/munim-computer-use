@@ -76,6 +76,9 @@ enum Visit {
 /// Lists with more children than this are read one child at a time, as far as
 /// needed: asked for all of them, an app creates an object for every row.
 const WHOLE_LIST: usize = 256;
+/// More than this are never asked for at once. Most toolkits refuse, and
+/// LibreOffice tries: its sheets have 2^31 children.
+const MOST_CHILDREN: usize = 65_536;
 /// How many children to fetch at once from such a list.
 const CHILD_BATCH: usize = 32;
 /// How many rows must be left to look for the visible ones, not read them all.
@@ -1165,7 +1168,7 @@ impl LinuxDesktop {
             let count = count.ok().map(|count| count.max(0) as usize);
             let children = match count {
                 Some(0) => Some(Vec::new()),
-                Some(count) if count > WHOLE_LIST && is_ordered(role) && !everything => None,
+                Some(count) if count > MOST_CHILDREN || count > WHOLE_LIST && is_ordered(role) && !everything => None,
                 _ => proxy.get_children().await.ok().map(|list| list.iter().map(to_ref).collect()),
             };
             (role, count, children)
@@ -2454,6 +2457,10 @@ mod tests {
     /// walk came to and how many calls the app got. `None` without a
     /// dbus-daemon to run.
     fn read_app(app: fn(&[usize]) -> Item, max_depth: usize, max_elements: usize) -> Option<(super::Walk, usize)> {
+        read_app_with(app, max_depth, max_elements, false)
+    }
+
+    fn read_app_with(app: fn(&[usize]) -> Item, max_depth: usize, max_elements: usize, offscreen: bool) -> Option<(super::Walk, usize)> {
         use futures_lite::StreamExt as _;
         use std::io::{BufRead as _, BufReader};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2512,7 +2519,8 @@ mod tests {
                         "GetRole" => server.reply(&header, &(it.role as u32)).await,
                         "GetState" => server.reply(&header, &vec![u32::from(it.showing) << (State::Showing as u64).trailing_zeros(), 0]).await,
                         "GetExtents" => server.reply(&header, &(it.rect,)).await,
-                        "GetChildren" if it.count <= 65_536 => server.reply(&header, &(0..it.count).map(child).collect::<Vec<_>>()).await,
+                        "GetChildren" if it.count > 65_536 => panic!("asked for {} children at once", it.count),
+                        "GetChildren" => server.reply(&header, &(0..it.count).map(child).collect::<Vec<_>>()).await,
                         "GetChildAtIndex" => server.reply(&header, &(child(body.deserialize().unwrap()),)).await,
                         _ => server.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no").await,
                     };
@@ -2521,7 +2529,7 @@ mod tests {
         });
         let accessibility = block_on(super::AccessibilityConnection::from_address(address.trim().parse().unwrap())).unwrap();
         let mut desktop = super::LinuxDesktop { accessibility: Some(accessibility), x11: None, registry: Default::default() };
-        let options = super::StateOptions { max_depth, max_elements, offscreen: false, ocr: super::OcrMode::Never };
+        let options = super::StateOptions { max_depth, max_elements, offscreen, ocr: super::OcrMode::Never };
         let mut walk = super::Walk::new(options, true);
         calls.store(0, Ordering::SeqCst);
         desktop.walk(&mut walk, &ElementRef { bus, path: "/app".into() }, None, 0, None, false);
@@ -2558,6 +2566,8 @@ mod tests {
                 [cell, ..] => item(Role::ListItem, 0, (cell as i32 * 90, place[1] as i32 * 30, 90, 20)),
             })
         }
+        let Some((walk, _)) = read_app_with(sheet, 18, 300, true) else { return };
+        assert_eq!((walk.visited, listed(&walk, "truncated at 300")), (300, 1));
         for max_elements in [800, 5000] {
             let Some((walk, calls)) = read_app(sheet, 18, max_elements) else { return };
             assert_eq!(listed(&walk, "\"TableCell "), 12, "{:?}", walk.rows);
