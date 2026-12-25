@@ -842,15 +842,21 @@ async function attach(tabId) {
   await nextFrames(tabId);
 }
 
-/// True after two animation frames in the page, false after `ms` without. Never
-/// throws: a page that will not answer is the caller's next command's problem.
-async function nextFrames(tabId, ms = 300) {
+/// True after `frames` animation frames in the page, false after `ms` without.
+/// Never throws: a page that will not answer is the caller's next command's problem.
+async function nextFrames(tabId, ms = 300, frames = 2) {
   try {
     const res = await withDeadline(
       chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
         expression: `new Promise((done) => {
           const timer = setTimeout(() => done(false), ${ms});
-          requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); done(true); }));
+          let left = ${frames};
+          const drawn = () => {
+            if (--left > 0) return requestAnimationFrame(drawn);
+            clearTimeout(timer);
+            done(true);
+          };
+          requestAnimationFrame(drawn);
         })`,
         awaitPromise: true,
         returnByValue: true,
@@ -2470,7 +2476,10 @@ const PAINT_CURSOR_JS = `
   })
 `;
 
-async function paintCursor(tabId, x, y) {
+/// Draw the agent pointer flying to a point, and wait until it is there.
+/// `wait: false` only starts it, for an action that has already landed: Chrome
+/// draws the flight on its own, and a new one starts from wherever it is.
+async function paintCursor(tabId, x, y, { wait = true } = {}) {
   try {
     const res = await send(tabId, "Runtime.evaluate", {
       expression:
@@ -2483,7 +2492,7 @@ async function paintCursor(tabId, x, y) {
     }
     const value = res?.result?.value || { ok: false, reason: "empty paint result" };
     const waitMs = Math.max(0, Math.min(1200, Number(value.waitMs) || 0));
-    if (waitMs > 0) {
+    if (wait && waitMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
     return value;
@@ -2524,7 +2533,12 @@ async function hideCursor(tabId) {
 /// checkbox, a dialog), the click fails: pressing there would press that
 /// instead. When it can, a probe records which trusted events land on it, so
 /// the click can check its hover reached the element before pressing anything.
-const CLICK_TARGET_JS = (index) => `(() => {
+/// With `early` the probe also takes the move from pointerrawupdate: the same
+/// trusted move at the same hit-tested target, but dispatched when it arrives
+/// instead of with the page's next frame, which in a background tab is up to a
+/// second away. Only secure contexts have the event; `early` in the answer says
+/// whether this document does.
+const CLICK_TARGET_JS = (index, early = false) => `(() => {
   const dom = (${pageDomInPage.toString()})();
   const labelOf = ${controlLabelInPage.toString()};
   const stateOf = ${controlStateInPage.toString()};
@@ -2590,6 +2604,8 @@ const CLICK_TARGET_JS = (index) => `(() => {
   }
   const seen = { hover: false, press: false, click: false };
   const kinds = { pointerover: 'hover', pointermove: 'hover', mousemove: 'hover', pointerdown: 'press', mousedown: 'press', click: 'click' };
+  const early = ${early} && 'onpointerrawupdate' in window;
+  if (early) kinds.pointerrawupdate = 'hover';
   const accept = (node) => own(node) || (via === 'label' && belongs(node));
   const listener = (e) => {
     if (!e.isTrusted) return;
@@ -2598,7 +2614,7 @@ const CLICK_TARGET_JS = (index) => `(() => {
   };
   for (const type in kinds) addEventListener(type, listener, true);
   window.__cuClickProbe = { seen, done: () => { for (const type in kinds) removeEventListener(type, listener, true); } };
-  return { ...found, x, y, reachable: true, via };
+  return { ...found, x, y, reachable: true, via, early };
 })()`;
 
 /// The state of a clicked toggle after the press, so the reply can say what
@@ -2625,6 +2641,10 @@ const CLICK_PROBE_JS = (finish) => `(() => {
 /// macOS e2e "frames in a background tab" flake).
 const HOVER_WAIT_MS = 400;
 
+/// How long a press waits, in the tab its window shows, for the frame its
+/// hover is handled in. A covered window draws as rarely as a background tab.
+const HOVER_FRAME_MS = 50;
+
 /// The probe once it has seen the hover, or as it is after HOVER_WAIT_MS.
 /// Woken by the move itself, not by polling: Chrome runs a hidden page's
 /// timers about once a second. The probe's own listeners were added first, so
@@ -2633,7 +2653,7 @@ const CLICK_HOVER_JS = `new Promise((done) => {
   const probe = window.__cuClickProbe;
   if (!probe) return done({ gone: true });
   if (probe.seen.hover) return done({ ...probe.seen });
-  const types = ['pointerover', 'pointermove', 'mousemove'];
+  const types = ['pointerrawupdate', 'pointerover', 'pointermove', 'mousemove'];
   let timer;
   const finish = () => {
     clearTimeout(timer);
@@ -2741,7 +2761,7 @@ async function pointInPage(tabId, frame, x, y) {
 /// an ignored click can be told from a stale index.
 async function clickElement(tabId, index, access, how = clickHow({})) {
   const frame = await liveFrameForIndex(tabId, index, access);
-  const found = await evaluateValue(tabId, CLICK_TARGET_JS(index), "click failed", frame);
+  const found = await evaluateValue(tabId, CLICK_TARGET_JS(index, true), "click failed", frame);
   if (!found.ok) throw new Error(found.reason || "click failed");
   const target = describeTarget(index, found, frame) +
     (how.plain ? "" : ` (${how.name})`);
@@ -2769,8 +2789,23 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
       // page reads differently (zoom, a layout shift) would hit something else.
       const move = (at) =>
         send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", ...at, button: "none", buttons: 0, pointerType: "mouse" });
-      await move({ x, y });
-      let hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+      let moving = true;
+      const moved = move({ x, y }).then(() => { moving = false; });
+      moved.catch(() => {});
+      // Chrome answers the move with the page's next frame, up to a second
+      // away in a background tab. Where the probe can see it sooner, press as
+      // soon as it has: Chrome handles input in order, so the page's own hover
+      // handlers still run before the press, and the press is hit-tested after them.
+      // What they put off to a later frame or timer may run after it there.
+      let hovered = found.early && (await hoverSeen(tabId, frame, "click failed")).hover;
+      if (hovered) {
+        // In the tab its window shows that frame is a few milliseconds away:
+        // take it, for a page that reacts to the hover in a frame or a timer.
+        if ((await chrome.tabs.get(tabId)).active) await Promise.race([moved, sleep(HOVER_FRAME_MS)]);
+      } else if (!found.early || moving) {
+        await moved;
+        hovered = (await hoverSeen(tabId, frame, "click failed")).hover;
+      }
       if (!hovered) {
         // Chrome 159 (Linux, background tab) sometimes never delivers the
         // first move into a frame from another site, whatever the wait. A
@@ -2784,7 +2819,9 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
         try {
           await pressAt(tabId, x, y, how);
         } catch (error) {
-          if (!error?.opened) throw error;
+          // With the move still unanswered, the page's hover handler opened the
+          // dialog, not the press.
+          if (!error?.opened || moving) throw error;
           return openedDialog(error.dialog, { ok: true, tag: found.tag, x, y, route: "input", target });
         }
         // A press that navigated took the probe (or the whole context) with
@@ -2830,7 +2867,7 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
       if (after.state === found.before) note = `its state did not change (still ${after.state || "the same"})`;
     }
   }
-  const cursor = await paintCursor(tabId, x, y);
+  const cursor = await paintCursor(tabId, x, y, { wait: false });
   await markTab(tabId);
   return {
     ok: true, tag: found.tag, href: found.href, x, y, route,
@@ -4458,13 +4495,38 @@ async function settle(tabId, pauseMs = 350, loadBudgetMs = 8000) {
   }
 }
 
+/** tabId → the settle its last click started, until it is over. */
+const clickSettles = new Map();
+
+/**
+ * A click answers once its press has landed, before the page has had time to
+ * react. Settle in the meantime, so whatever is done next in the tab waits only
+ * for what is left of it: the usual pause and, as a background tab draws about
+ * once a second, the frame in which the page shows what the click changed.
+ */
+function settleAfterClick(tabId) {
+  const settled = Promise.all([settle(tabId, 350, 550), nextFrames(tabId, 1100, 1)]).catch(() => {}).then(() => {
+    if (clickSettles.get(tabId) === settled) clickSettles.delete(tabId);
+  });
+  clickSettles.set(tabId, settled);
+}
+
+/** Wait for the tab's last click to settle. A dialog pauses the page, so it ends the wait. */
+async function clickSettled(tabId) {
+  const settling = clickSettles.get(tabId);
+  if (settling && !dialogs.has(tabId)) await whileNoDialog(tabId, settling).catch(() => {});
+}
+
 /** Attach current state and separate action success from readiness/timeout. */
 async function withState(p, result) {
   // A dialog the page opened just after the action returned still pauses it.
   const pending = dialogs.get(p.tabId);
   if (pending && !result?.jsDialog) result = openedDialog(pending, result);
   if (p.returnState !== true) return result;
-  const readiness = hasWait(p) ? await waitForReadiness(p) : await settle(p.tabId);
+  // Not before the page has reacted to a click: text it is about to show can
+  // still be missing, which would meet a wait for that text to go.
+  if (hasWait(p)) await clickSettled(p.tabId);
+  const [readiness] = await Promise.all([hasWait(p) ? waitForReadiness(p) : settle(p.tabId), clickSettled(p.tabId)]);
   await checkTab(requireClientId(p), p.tabId, p.sites, "read");
   return { ...result, readiness, snapshot: await snapshot(p.tabId, { access: p }) };
 }
@@ -5821,6 +5883,7 @@ const handlers = {
     noteAgentInput(clientId, p.tabId);
     const how = clickHow(p);
     const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p, how) : await clickAt(p.tabId, p.x, p.y, how);
+    if (!result.jsDialog) settleAfterClick(p.tabId);
     return withState(p, result);
   },
   type: async (p) => {
@@ -5968,6 +6031,9 @@ async function handleCommand(msg, replyPort) {
       const entry = { command, since: Date.now() };
       running.set(clientId, entry);
       try {
+        // Another click checks its own target; anything else looks at the page
+        // or goes to what has focus, so the last click settles first.
+        if (command !== "click") await clickSettled(params.tabId);
         return await handler({ ...params, clientId });
       } finally {
         if (running.get(clientId) === entry) running.delete(clientId);

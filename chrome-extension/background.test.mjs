@@ -931,6 +931,116 @@ test("a first move Chrome does not deliver is nudged once, then pressed for real
   assert.equal(result.route, "input");
 });
 
+/** Hold back Chrome's answer to the first mouse move, as a background tab does until its next frame. */
+function holdFirstMove(log) {
+  const page = pageEval;
+  let answer;
+  const held = new Promise((resolve) => { answer = () => { log.input.push("move answered"); resolve({}); }; });
+  let first = true;
+  pageEval = (method, params, ...rest) => {
+    const reply = page(method, params, ...rest);
+    if (method !== "Input.dispatchMouseEvent" || params.type !== "mouseMoved" || !first) return reply;
+    first = false;
+    return held;
+  };
+  return answer;
+}
+
+test("a click presses once the probe saw the move early, without waiting for the frame that answers it", async () => {
+  const log = playClick({ found: { reachable: true, early: true } });
+  const answer = holdFirstMove(log);
+  const result = await callAndWait("click", { tabId: pageTab, index: 4 });
+  assert.deepEqual(log.input, ["mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.equal(result.route, "input");
+  answer();
+});
+
+test("in the tab its window shows, a press lets the page handle the hover's frame first", async () => {
+  const log = playClick({ found: { reachable: true, early: true } });
+  const answer = holdFirstMove(log);
+  tabs.get(pageTab).active = true;
+  try {
+    setTimeout(answer, 10);
+    await callAndWait("click", { tabId: pageTab, index: 4 });
+    assert.deepEqual(log.input, ["mouseMoved", "move answered", "mousePressed", "mouseReleased"]);
+  } finally {
+    tabs.get(pageTab).active = false;
+  }
+});
+
+test("where the move cannot be seen early (plain http), the press waits for its answer", async () => {
+  const log = playClick({ found: { reachable: true, early: false } });
+  const answer = holdFirstMove(log);
+  setTimeout(answer, 30);
+  await callAndWait("click", { tabId: pageTab, index: 4 });
+  assert.deepEqual(log.input, ["mouseMoved", "move answered", "mousePressed", "mouseReleased"]);
+});
+
+test("a move not seen early is waited for, nudged once, and never pressed if it lands elsewhere", async () => {
+  const log = playClick({ found: { reachable: true, early: true }, hover: false });
+  const answer = holdFirstMove(log);
+  setTimeout(answer, 30);
+  assert.match(await callAndWait("click", { tabId: pageTab, index: 4 }).then(() => "clicked", (error) => error.message),
+    /moved before it could be pressed.*Nothing was pressed/);
+  assert.deepEqual(log.input, ["mouseMoved", "move answered", "mouseMoved", "mouseMoved"]);
+  assert.equal(log.pageEvents, 0);
+});
+
+test("a dialog the hover opened before the move was answered is not reported as a click", async () => {
+  const tab = (await call("open_tab", { url: "https://shop.example/", sessionId: "dlg-hover" })).tabId;
+  const log = playClick({ found: { reachable: true, early: true } });
+  holdFirstMove(log);
+  const page = pageEval;
+  pageEval = (method, params, tabId) => {
+    if (method !== "Input.dispatchMouseEvent" || params.type !== "mousePressed") return page(method, params, tabId);
+    setTimeout(() => openDialog(tabId, "alert", "Hovered"), 5);
+    return new Promise(() => {});
+  };
+  try {
+    assert.match(await callAndWait("click", { tabId: tab, index: 4, sessionId: "dlg-hover" }).then(() => "clicked", (error) => error.message),
+      /opened a JavaScript alert dialog d\d+: "Hovered" while the agent was acting on it/);
+    assert.equal(log.pageEvents, 0);
+  } finally {
+    pageEval = () => ({ result: { value: {} } });
+    await call("close_all_tabs", { sessionId: "dlg-hover" });
+  }
+});
+
+test("a click by index draws the pointer's flight without waiting for it", async () => {
+  playClick({ found: { reachable: true } });
+  const page = pageEval;
+  let painted = 0;
+  pageEval = (method, params, ...rest) => {
+    if (!(params.expression ?? "").includes("__munimAgentCursor")) return page(method, params, ...rest);
+    painted += 1;
+    return { result: { value: { ok: true, waitMs: 890 } } };
+  };
+  const start = Date.now();
+  await callAndWait("click", { tabId: pageTab, index: 4 });
+  assert.equal(painted, 1);
+  assert.ok(Date.now() - start < 600, "the click waited for the pointer to land");
+});
+
+test("what follows a click waits for the page's next frame; another click does not", async () => {
+  const log = playClick({ found: { reachable: true } });
+  const page = pageEval;
+  let draw;
+  pageEval = (method, params, ...rest) => {
+    if ((params.expression ?? "").includes("requestAnimationFrame(drawn)")) {
+      return new Promise((resolve) => { draw = () => { log.input.push("frame"); resolve({ result: { value: true } }); }; });
+    }
+    if (method === "Input.insertText") log.input.push("text");
+    return page(method, params, ...rest);
+  };
+  await callAndWait("click", { tabId: pageTab, index: 4 });
+  await callAndWait("click", { tabId: pageTab, index: 4 });
+  setTimeout(() => draw(), 500);
+  await callAndWait("type", { tabId: pageTab, text: "hi" });
+  assert.deepEqual(log.input, [
+    "mouseMoved", "mousePressed", "mouseReleased", "mouseMoved", "mousePressed", "mouseReleased", "frame", "text",
+  ]);
+});
+
 // Play Console: a checkbox below the fold was "covered", the press went out as
 // page events, and the Admin box at the top was the one that changed.
 test("a covered element is never pressed: no real input, no page events, an error naming the cover", async () => {
