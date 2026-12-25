@@ -1284,17 +1284,21 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
         offscreen: offscreen_arg(args).unwrap_or(before.offscreen),
         ..before
     };
+    let timeout = std::time::Duration::from_millis(timeout);
+    let started = std::time::Instant::now();
     let outcome = desktop_extra::poll_until(
         state,
-        std::time::Duration::from_millis(timeout),
+        timeout,
         std::time::Duration::from_millis(200),
         || {
+            desktop.limit_patience(Some(timeout.saturating_sub(started.elapsed())));
             let listing = read_app_state(desktop, &app, options, Some(query))?;
             remember_read(&app, after);
             Ok(listing)
         },
         user_stop::stopped,
     );
+    desktop.limit_patience(None);
     match outcome {
         Ok((elapsed, listing)) => Ok(format!(
             "{} after {} ms\n{listing}",
