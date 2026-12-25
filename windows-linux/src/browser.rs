@@ -822,12 +822,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Room for a whole ordinary message: a 250-element snapshot is about 25 KB.
 const MESSAGE_BUFFER: usize = 64 * 1024;
 
-/// Write one bridge message: compact JSON and a newline. Pipes and sockets are
+/// Write one message as a line: compact JSON and a newline. Pipes and sockets are
 /// unbuffered and serde_json writes each quote, comma and escape on its own, so
 /// written straight to one, a 250-element snapshot took 11,000 system calls and
 /// woke its reader for most of them: 60 ms of a peer's call. Long strings (a
 /// screenshot's base64) go straight through the buffer without a copy.
-fn write_message(writer: &mut impl Write, message: &Value) -> std::io::Result<()> {
+pub(crate) fn write_message(writer: &mut impl Write, message: &Value) -> std::io::Result<()> {
     let mut buffered = std::io::BufWriter::with_capacity(MESSAGE_BUFFER, writer);
     let written = writeln!(buffered, "{message}").and_then(|()| buffered.flush());
     // After an error, drop what is left: BufWriter would try to send it again.
