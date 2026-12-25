@@ -175,7 +175,7 @@ fn lookup_tunable(
     suffix: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(prefix) = identity.env_prefix.as_deref().filter(|p| !p.is_empty()) {
+    if let Some(prefix) = identity.env_prefix.as_deref() {
         if let Some(value) = env(&format!("{prefix}{suffix}")) {
             return Some(value);
         }
@@ -371,8 +371,6 @@ impl Identity {
         };
         #[cfg(windows)]
         let bridge = self.bridge_pipe_name();
-        #[cfg(not(any(unix, windows)))]
-        let bridge = String::new();
         json!({
             "name": self.name,
             "supportDir": self.support_dir().map(|p| p.to_string_lossy().into_owned()),
@@ -426,7 +424,9 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Chrome's rule for native-messaging host names.
+/// Chrome's rule for native-messaging host names: lowercase letters, digits,
+/// `_` and `.`, with no leading, trailing or doubled dot. A `-` is the usual
+/// way to break it.
 pub fn valid_host_name(name: &str) -> bool {
     !name.is_empty()
         && name.split('.').all(|part| {
@@ -528,6 +528,7 @@ mod tests {
         assert!(Identity::resolve(Some("[1]"), &env).is_err());
         assert!(Identity::resolve(Some(r#"{"name":"../escape"}"#), &env).is_err());
         assert!(Identity::resolve(Some(r#"{"name":""}"#), &env).is_err());
+        assert!(Identity::resolve(Some(r#"{"envPrefix":""}"#), &env).is_err());
         assert!(Identity::resolve(Some(r#"{"nativeHostNames":["Bad Name"]}"#), &env).is_err());
         assert!(Identity::resolve(Some(r#"{"nativeHostNames":[]}"#), &env).is_err());
         assert!(Identity::resolve(Some(r#"{"agentCursorName":3}"#), &env).is_err());
@@ -559,6 +560,7 @@ mod tests {
         assert!(valid_host_name("a_b.c1"));
         assert!(!valid_host_name("Com.Upper"));
         assert!(!valid_host_name("a..b"));
-        assert!(!valid_host_name("has-dash"));
+        assert!(!valid_host_name(".leading"));
+        assert!(!valid_host_name("com.munimtech.computer-use.desktop"));
     }
 }

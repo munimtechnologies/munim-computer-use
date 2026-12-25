@@ -337,17 +337,12 @@ impl WindowsDesktop {
     /// app's window covers the target there, refuse rather than act on it,
     /// and say which window that is (#50).
     fn check_uncovered(id: u32, window: HWND, x: f64, y: f64) -> Result<()> {
-        let owner = |hwnd: HWND| {
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            pid
-        };
         let Some(at) = Self::window_at(POINT { x: x.round() as i32, y: y.round() as i32 }) else {
             return Ok(());
         };
         let root = unsafe { GetAncestor(at, GA_ROOT) };
-        let top = owner(root);
-        if top == owner(window) || top == std::process::id() {
+        let top = window_pid(root);
+        if top == window_pid(window) || top == std::process::id() {
             return Ok(());
         }
         // A Windows Security prompt (a firewall or credential prompt) lays an
@@ -360,11 +355,11 @@ impl WindowsDesktop {
         let ex_style = unsafe { GetWindowLongW(root, GWL_EXSTYLE) } as u32;
         let foreground = unsafe { GetForegroundWindow() };
         let cover = outline::Cover {
-            program: crate::bridge_diag::process_exe(owner(root))
+            program: crate::bridge_diag::process_exe(window_pid(root))
                 .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())),
             class,
             topmost: ex_style & WS_EX_TOPMOST.0 != 0,
-            target_in_front: !foreground.0.is_null() && owner(foreground) == owner(window),
+            target_in_front: !foreground.0.is_null() && window_pid(foreground) == window_pid(window),
         };
         Err(outline::covered_error(id, x, y, &cover))
     }
@@ -509,7 +504,7 @@ impl WindowsDesktop {
     }
 
     /// Top-level visible windows belonging to `pid`.
-    fn top_level_windows(pid: u32) -> Vec<HWND> {
+    pub(crate) fn top_level_windows(pid: u32) -> Vec<HWND> {
         struct Search {
             pid: u32,
             found: Vec<HWND>,
@@ -519,9 +514,7 @@ impl WindowsDesktop {
             // SAFETY: `param` is the `&mut Search` handed to EnumWindows below,
             // which outlives the enumeration.
             let search = unsafe { &mut *(param.0 as *mut Search) };
-            let mut owner = 0u32;
-            unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-            if owner == search.pid && unsafe { IsWindowVisible(window) }.as_bool() {
+            if window_pid(window) == search.pid && unsafe { IsWindowVisible(window) }.as_bool() {
                 search.found.push(window);
             }
             // Non-zero keeps the enumeration going.
@@ -553,8 +546,7 @@ impl WindowsDesktop {
         let point = POINT { x, y };
         let mut hwnd = Self::window_at(point)?;
         // Walk into nested children — a single ChildWindowFromPointEx only
-        // returns the immediate child, which misses grandchildren (Bot: nested
-        // Win32 controls).
+        // returns the immediate child, which misses grandchildren.
         loop {
             let mut client = point;
             if !unsafe { ScreenToClient(hwnd, &mut client) }.as_bool() {
@@ -575,15 +567,7 @@ impl WindowsDesktop {
     /// Everything else (Chromium, Qt, DirectInput, unknown) falls through to
     /// the real cursor path so we never report a false click success.
     fn accepts_posted_mouse(hwnd: HWND) -> bool {
-        let mut buf = [0u16; 256];
-        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-        if len == 0 {
-            return false;
-        }
-        let class = String::from_utf16_lossy(&buf[..len as usize]);
-        if class.starts_with("Chrome_") || class.starts_with("Chrome_WidgetWin") {
-            return false;
-        }
+        let class = Self::class_name(hwnd);
         if class == "Static" {
             // Static labels ignore mouse messages unless SS_NOTIFY is set.
             const SS_NOTIFY: i32 = 0x0001_0000;
@@ -613,9 +597,7 @@ impl WindowsDesktop {
     fn root_at(x: f64, y: f64) -> Option<HWND> {
         let at = Self::window_at(POINT { x: x.round() as i32, y: y.round() as i32 })?;
         let root = unsafe { GetAncestor(at, GA_ROOT) };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-        (!root.0.is_null() && pid != std::process::id()).then_some(root)
+        (!root.0.is_null() && window_pid(root) != std::process::id()).then_some(root)
     }
 
     /// Put `window` in front for a keystroke. Returns the loan when the
@@ -666,15 +648,11 @@ impl WindowsDesktop {
 
     /// Return the foreground to the window the user had, once the keystrokes
     /// have been routed. Input is routed to whichever window is in front when
-    /// it is processed, not when it is sent, so switching back at once could
-    /// deliver the tail of the burst to the user's window.
+    /// it is processed, not when it is sent, so callers first wait for their
+    /// keys to land: switching back at once could deliver the tail of the burst
+    /// to the user's window.
     /// The user's keys held meanwhile are replayed after, into their window.
-    fn give_foreground_back(&self, lent: Lent, keys: usize) {
-        // type_text passes 0: it has already waited for its keys to land.
-        if keys > 0 {
-            let settle = (40 + keys as u64 / 4).min(1500);
-            std::thread::sleep(std::time::Duration::from_millis(settle));
-        }
+    fn give_foreground_back(&self, lent: Lent) {
         if !lent.previous.0.is_null() && unsafe { IsWindow(Some(lent.previous)) }.as_bool() {
             if self.activate(lent.previous) {
                 // Keys that reach a window before it has handled its
@@ -683,13 +661,6 @@ impl WindowsDesktop {
                 settle_activation(lent.previous, 80);
             }
         }
-    }
-
-    /// Deliver a left/right click via posted mouse messages so the system
-    /// cursor does not move. Only used for known-good Win32 classes; callers
-    /// fall back to the cursor path when this returns false.
-    fn background_click(x: f64, y: f64, right: bool) -> bool {
-        Self::background_button(x, y, if right { Button::Right } else { Button::Left }, Mods::default())
     }
 
     /// Run `act` with `mods` down in the key state of `hwnd`'s thread, and put
@@ -735,8 +706,20 @@ impl WindowsDesktop {
         unsafe { SendMessageTimeoutW(hwnd, message, WPARAM(wparam), lparam, SMTO_ABORTIFHUNG, 1000, None) }.0 != 0
     }
 
-    /// `background_click` for any button, with modifier keys held (see
-    /// `with_thread_mods`) and their MK_ bits in the messages.
+    /// Deliver a mouse message without the cursor: posted, so a busy app does not
+    /// hold the call up, or sent while `with_thread_mods` has a key state in place.
+    fn deliver(hwnd: HWND, mods: Mods, message: u32, wparam: usize, lparam: LPARAM) -> bool {
+        if mods.is_empty() {
+            unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), lparam) }.is_ok()
+        } else {
+            Self::send_now(hwnd, message, wparam, lparam)
+        }
+    }
+
+    /// Click through window messages so the system cursor does not move, with
+    /// modifier keys held (see `with_thread_mods`) and their MK_ bits in the
+    /// messages. Only used for known-good Win32 classes; callers fall back to
+    /// the cursor path when this returns false.
     fn background_button(x: f64, y: f64, button: Button, mods: Mods) -> bool {
         let mk = mods.mk_bits();
         let sx = x.round() as i32;
@@ -759,20 +742,14 @@ impl WindowsDesktop {
             Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x0010usize),
             Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize),
         };
-        if !mods.is_empty() {
-            return Self::with_thread_mods(hwnd, mods, || {
-                let _ = Self::send_now(hwnd, WM_MOUSEMOVE, mk, lp);
-                let down_ok = Self::send_now(hwnd, down, held | mk, lp);
-                let up_ok = Self::send_now(hwnd, up, mk, lp);
-                down_ok && up_ok
-            })
-            .unwrap_or(false);
-        }
-        // Prime hover state; some controls ignore down without a prior move.
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(mk), lp) };
-        let down_ok = unsafe { PostMessageW(Some(hwnd), down, WPARAM(held | mk), lp) }.is_ok();
-        let up_ok = unsafe { PostMessageW(Some(hwnd), up, WPARAM(mk), lp) }.is_ok();
-        down_ok && up_ok
+        Self::with_thread_mods(hwnd, mods, || {
+            // Prime hover state; some controls ignore down without a prior move.
+            let _ = Self::deliver(hwnd, mods, WM_MOUSEMOVE, mk, lp);
+            let down_ok = Self::deliver(hwnd, mods, down, held | mk, lp);
+            let up_ok = Self::deliver(hwnd, mods, up, mk, lp);
+            down_ok && up_ok
+        })
+        .unwrap_or(false)
     }
 
     /// Remote control puts the real cursor exactly where the viewer's pointer
@@ -897,7 +874,6 @@ impl WindowsDesktop {
         (!window.0.is_null()).then_some((window, vertical))
     }
 
-    /// The portable actions an element's patterns support.
     /// The expand/collapse pattern for an element: its own, or, for a header
     /// button inside an expander, the expander's (up to two levels up).
     fn expand_collapse_owner(&self, element: &UIElement) -> Option<UIExpandCollapsePattern> {
@@ -917,6 +893,7 @@ impl WindowsDesktop {
         None
     }
 
+    /// The portable actions an element's patterns support.
     fn supported_actions(element: &UIElement) -> Vec<ElementAction> {
         let mut supported = Vec::new();
         if element.get_pattern::<UIInvokePattern>().is_ok() {
@@ -961,7 +938,7 @@ impl WindowsDesktop {
         moved.and(released)
     }
 
-    /// Hover counterpart of `background_click`: prime the window under the point
+    /// Hover counterpart of `background_button`: prime the window under the point
     /// with a mouse-move so it paints hover state, without touching the cursor.
     fn background_hover(x: f64, y: f64) -> bool {
         let sx = x.round() as i32;
@@ -983,11 +960,7 @@ impl WindowsDesktop {
 
     /// Drag inside one classic Win32 control with posted messages, so the
     /// user's cursor stays put. Both ends must land in the same window.
-    fn background_drag(from: (f64, f64), to: (f64, f64)) -> bool {
-        Self::background_drag_with(from, to, Mods::default())
-    }
-
-    /// `background_drag` with modifier keys held (see `with_thread_mods`).
+    /// Modifier keys are held as in `background_button`.
     fn background_drag_with(from: (f64, f64), to: (f64, f64), mods: Mods) -> bool {
         let mk = mods.mk_bits();
         let start = (from.0.round() as i32, from.1.round() as i32);
@@ -1011,40 +984,22 @@ impl WindowsDesktop {
             return false;
         };
         const MK_LBUTTON: usize = 0x0001;
-        if !mods.is_empty() {
-            return Self::with_thread_mods(hwnd, mods, || {
-                let mut delivered = Self::send_now(hwnd, WM_MOUSEMOVE, mk, down_at)
-                    && Self::send_now(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | mk, down_at);
-                let steps = 12;
-                for step in 1..=steps {
-                    let t = f64::from(step) / f64::from(steps);
-                    let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
-                    let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
-                    if let Some(at) = client(x, y) {
-                        delivered &= Self::send_now(hwnd, WM_MOUSEMOVE, MK_LBUTTON | mk, at);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+        Self::with_thread_mods(hwnd, mods, || {
+            let deliver = |message, wparam, lparam| Self::deliver(hwnd, mods, message, wparam, lparam);
+            let mut delivered = deliver(WM_MOUSEMOVE, mk, down_at) && deliver(WM_LBUTTONDOWN, MK_LBUTTON | mk, down_at);
+            let steps = 12;
+            for step in 1..=steps {
+                let t = f64::from(step) / f64::from(steps);
+                let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
+                let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
+                if let Some(at) = client(x, y) {
+                    delivered &= deliver(WM_MOUSEMOVE, MK_LBUTTON | mk, at);
                 }
-                delivered && Self::send_now(hwnd, WM_LBUTTONUP, mk, up_at)
-            })
-            .unwrap_or(false);
-        }
-        let post = |message, wparam: usize, lparam| unsafe {
-            PostMessageW(Some(hwnd), message, WPARAM(wparam), lparam)
-        }
-        .is_ok();
-        let mut delivered = post(WM_MOUSEMOVE, mk, down_at) && post(WM_LBUTTONDOWN, MK_LBUTTON | mk, down_at);
-        let steps = 12;
-        for step in 1..=steps {
-            let t = f64::from(step) / f64::from(steps);
-            let x = start.0 + ((end.0 - start.0) as f64 * t).round() as i32;
-            let y = start.1 + ((end.1 - start.1) as f64 * t).round() as i32;
-            if let Some(at) = client(x, y) {
-                delivered &= post(WM_MOUSEMOVE, MK_LBUTTON | mk, at);
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        delivered && post(WM_LBUTTONUP, mk, up_at)
+            delivered && deliver(WM_LBUTTONUP, mk, up_at)
+        })
+        .unwrap_or(false)
     }
 
     /// Scroll through UI Automation: the nearest ScrollPattern at or above the
@@ -1080,13 +1035,9 @@ impl WindowsDesktop {
         false
     }
 
-    /// Post wheel messages to the classic Win32 control under a point, one per
-    /// notch, without moving the cursor. Wheel messages carry screen coordinates.
-    fn post_wheel(x: f64, y: f64, horizontal: i32, vertical: i32) -> bool {
-        Self::post_wheel_with(x, y, horizontal, vertical, Mods::default())
-    }
-
-    /// `post_wheel` with modifier keys held (see `with_thread_mods`).
+    /// Send wheel messages to the classic Win32 control under a point, one per
+    /// notch, without moving the cursor, with modifier keys held (see
+    /// `with_thread_mods`). Wheel messages carry screen coordinates.
     fn post_wheel_with(x: f64, y: f64, horizontal: i32, vertical: i32, mods: Mods) -> bool {
         let mk = mods.mk_bits();
         let (sx, sy) = (x.round() as i32, y.round() as i32);
@@ -1103,40 +1054,37 @@ impl WindowsDesktop {
             (WM_MOUSEWHEEL, vertical)
         };
         let notch = (delta.signum() * WHEEL_DELTA) as i16 as u16 as usize;
-        if !mods.is_empty() {
-            return Self::with_thread_mods(hwnd, mods, || {
-                (0..delta.unsigned_abs()).all(|_| Self::send_now(hwnd, message, (notch << 16) | mk, lparam))
-            })
-            .unwrap_or(false);
-        }
-        (0..delta.unsigned_abs()).all(|_| {
-            unsafe { PostMessageW(Some(hwnd), message, WPARAM((notch << 16) | mk), lparam) }.is_ok()
+        Self::with_thread_mods(hwnd, mods, || {
+            (0..delta.unsigned_abs()).all(|_| Self::deliver(hwnd, mods, message, (notch << 16) | mk, lparam))
         })
+        .unwrap_or(false)
     }
 
-    fn scroll_wheel(horizontal: bool, notches: i32) -> Result<()> {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: (notches * WHEEL_DELTA) as u32,
-                    dwFlags: if horizontal {
-                        MOUSEEVENTF_HWHEEL
-                    } else {
-                        MOUSEEVENTF_WHEEL
+    /// Turn the real wheel by this many notches on each axis.
+    fn scroll_wheel(horizontal: i32, vertical: i32) -> Result<()> {
+        for (axis, notches) in [(MOUSEEVENTF_HWHEEL, horizontal), (MOUSEEVENTF_WHEEL, vertical)] {
+            if notches == 0 {
+                continue;
+            }
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (notches * WHEEL_DELTA) as u32,
+                        dwFlags: axis,
+                        time: 0,
+                        dwExtraInfo: 0,
                     },
-                    time: 0,
-                    dwExtraInfo: 0,
                 },
-            },
-        };
-        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            return Err(DesktopError::new(
-                "the system rejected synthetic scrolling — another app may be holding an input grab",
-            ));
+            };
+            let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                return Err(DesktopError::new(
+                    "the system rejected synthetic scrolling — another app may be holding an input grab",
+                ));
+            }
         }
         Ok(())
     }
@@ -1604,6 +1552,19 @@ const VK_CONTROL: u16 = 0x11;
 const VK_MENU: u16 = 0x12;
 const VK_LWIN: u16 = 0x5B;
 
+/// 5 → "5", 2.5 → "2.5": a range value as the result says it.
+fn trim_number(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The process a window belongs to, or 0.
+fn window_pid(window: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid
+}
+
 /// Translate the tool's modifier names into virtual keys.
 ///
 /// `cmd` maps to Win rather than failing: models trained on macOS reach for it
@@ -1612,12 +1573,6 @@ const VK_LWIN: u16 = 0x5B;
 /// Unknown modifiers are rejected (except `fn`, which has no synthetic
 /// equivalent and is intentionally ignored) so a typo like `ctl` cannot
 /// silently send the bare key while reporting success.
-/// 5 → "5", 2.5 → "2.5": a range value as the result says it.
-fn trim_number(value: f64) -> String {
-    let text = format!("{value:.3}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 fn modifier_vks(modifiers: &[String]) -> Result<Vec<u16>> {
     let mut held = Vec::new();
     for modifier in modifiers {
@@ -1856,8 +1811,8 @@ fn read_field(field: &UIElement) -> Option<String> {
         .ok()
 }
 
-/// The fixed pause the foreground used to be held for after a burst, now the
-/// least time to watch a field that does not yet hold the text.
+/// The least time to wait after a burst whose text could not be confirmed in
+/// the field, scaled to its length.
 fn typing_settle(text: &str) -> std::time::Duration {
     std::time::Duration::from_millis((40 + text.chars().count() as u64 / 4).min(1500))
 }
@@ -1867,7 +1822,7 @@ fn typing_settle(text: &str) -> std::time::Duration {
 /// accessibility tree only once the page's main thread is free, so while a
 /// slow page works through the burst the value can sit still for a second or
 /// more and then jump to the whole text. Anything short of verified waits at
-/// least `settle`, the fixed pause typing always had.
+/// least `settle`.
 fn await_typed(field: Option<&UIElement>, text: &str, before: Option<&str>, settle: std::time::Duration) -> typed::TypedCheck {
     use std::time::{Duration, Instant};
     let start = Instant::now();
@@ -1997,11 +1952,7 @@ impl WindowsDesktop {
             let front = unsafe { GetForegroundWindow() };
             match requested {
                 Some(_) => (unsafe { GetAncestor(front, GA_ROOTOWNER) }) == window,
-                None => {
-                    let mut owner = 0u32;
-                    unsafe { GetWindowThreadProcessId(front, Some(&mut owner)) };
-                    owner == pid
-                }
+                None => window_pid(front) == pid,
             }
         };
         let warning = super::desktop_access_warning();
@@ -2127,8 +2078,7 @@ impl Desktop for WindowsDesktop {
             }
             InputAt::Screen(x, y) => Self::root_at(x, y)?,
         };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        let pid = window_pid(window);
         (pid != 0).then_some(pid)
     }
 
@@ -2327,13 +2277,9 @@ impl Desktop for WindowsDesktop {
     fn activate_window(&mut self, app: &str, id: u64) -> Result<String> {
         let pid = apps::resolve_pid(app)?;
         let window = HWND(id as usize as *mut _);
-        let mut owner = 0u32;
         let open = unsafe { IsWindow(Some(window)) }.as_bool()
             && unsafe { IsWindowVisible(window) }.as_bool()
-            && {
-                unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-                owner == pid
-            };
+            && window_pid(window) == pid;
         if !open {
             return Err(DesktopError::new(format!(
                 "window_id {id} is not an open window of {app} (pid {pid}) — call get_app_state on {app} to see \
@@ -2373,7 +2319,7 @@ impl Desktop for WindowsDesktop {
         AgentCursor::shared().press(x, y);
         // Prefer window-message delivery so the user's cursor stays put --
         // unless this is remote control, where moving the cursor is the point.
-        if !identity::remote_control() && click_count <= 1 && Self::background_click(x, y, false) {
+        if !identity::remote_control() && click_count <= 1 && Self::background_button(x, y, Button::Left, Mods::default()) {
             return Ok(format!("clicked at ({x:.0}, {y:.0}) in background"));
         }
 
@@ -2402,7 +2348,7 @@ impl Desktop for WindowsDesktop {
         // window that owns it.
         self.input_window = Self::root_at(x, y).map(|root| root.0 as isize);
         AgentCursor::shared().press(x, y);
-        if !identity::remote_control() && Self::background_click(x, y, true) {
+        if !identity::remote_control() && Self::background_button(x, y, Button::Right, Mods::default()) {
             return Ok(format!("right-clicked at ({x:.0}, {y:.0}) in background"));
         }
         Self::jump_cursor(x, y)?;
@@ -2433,24 +2379,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn drag(&mut self, from: Point, to: Point) -> Result<String> {
-        let (from_x, from_y) = self.point_coordinates(from)?;
-        let (to_x, to_y) = self.point_coordinates(to)?;
-        AgentCursor::shared().show(from_x, from_y);
-        if !identity::remote_control() && Self::background_drag((from_x, from_y), (to_x, to_y)) {
-            AgentCursor::shared().press(to_x, to_y);
-            return Ok(format!(
-                "dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) in background"
-            ));
-        }
-        // Everything else (Chromium, WPF, UWP, drags between windows) only
-        // responds to real mouse input, which moves the user's pointer.
-        // Fly overlay to the end before the real drag starts (button still up).
-        AgentCursor::shared().press(to_x, to_y);
-        Self::cursor_drag((from_x, from_y), (to_x, to_y))
-            .map_err(|error| DesktopError::new(format!("drag failed: {error}")))?;
-        Ok(format!(
-            "dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) via cursor"
-        ))
+        self.drag_with(from, to, Mods::default())
     }
 
     fn click_with(&mut self, target: Point, click_count: u32, button: Button, mods: Mods) -> Result<String> {
@@ -2487,9 +2416,6 @@ impl Desktop for WindowsDesktop {
     }
 
     fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
-        if mods.is_empty() {
-            return self.drag(from, to);
-        }
         let (from_x, from_y) = self.point_coordinates(from)?;
         let (to_x, to_y) = self.point_coordinates(to)?;
         let extras = describe_extras(Button::Left, mods);
@@ -2500,6 +2426,9 @@ impl Desktop for WindowsDesktop {
             AgentCursor::shared().press(to_x, to_y);
             return Ok(format!("dragged ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) in background{extras}"));
         }
+        // Everything else (Chromium, WPF, UWP, drags between windows) only
+        // responds to real mouse input, which moves the user's pointer.
+        // Fly overlay to the end before the real drag starts (button still up).
         AgentCursor::shared().press(to_x, to_y);
         Self::with_held_mods(mods, || Self::cursor_drag((from_x, from_y), (to_x, to_y)))
             .map_err(|error| DesktopError::new(format!("drag failed: {error}")))?;
@@ -2513,15 +2442,7 @@ impl Desktop for WindowsDesktop {
         let (horizontal, vertical) = direction.deltas(amount);
         let label = format!("scrolled {direction:?} by {amount}").to_lowercase();
         let extras = describe_extras(Button::Left, mods);
-        let wheel = || -> Result<()> {
-            if horizontal != 0 {
-                Self::scroll_wheel(true, horizontal)?;
-            }
-            if vertical != 0 {
-                Self::scroll_wheel(false, vertical)?;
-            }
-            Ok(())
-        };
+        let wheel = || Self::scroll_wheel(horizontal, vertical);
         if let Some(id) = element {
             let resolved = self.resolve(id)?;
             let (x, y) = self.target_point(id, &resolved)?;
@@ -2806,7 +2727,7 @@ impl Desktop for WindowsDesktop {
         };
         if let Some(lent) = lent {
             // await_typed already waited out the settle, or saw the text arrive.
-            self.give_foreground_back(lent, 0);
+            self.give_foreground_back(lent);
         }
         sent?;
         Ok(typed::describe_typed(text.chars().count(), &describe_window(receiving), &check))
@@ -2824,7 +2745,9 @@ impl Desktop for WindowsDesktop {
             let receiving = unsafe { GetForegroundWindow() };
             let sent = send_key_plan(&plan);
             if let Some(lent) = lent {
-                self.give_foreground_back(lent, 1);
+                // Let the key land before the user's window is in front again.
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                self.give_foreground_back(lent);
             }
             sent?;
             receiving
@@ -2857,7 +2780,7 @@ impl Desktop for WindowsDesktop {
                     return Ok(format!("{label} in background (UI Automation)"));
                 }
                 if let Ok((x, y)) = point
-                    && Self::post_wheel(x, y, horizontal, vertical)
+                    && Self::post_wheel_with(x, y, horizontal, vertical, Mods::default())
                 {
                     return Ok(format!("{label} in background"));
                 }
@@ -2866,21 +2789,11 @@ impl Desktop for WindowsDesktop {
             // pointer, so the pointer has to move there.
             let (x, y) = point?;
             Self::jump_cursor(x, y)?;
-            if horizontal != 0 {
-                Self::scroll_wheel(true, horizontal)?;
-            }
-            if vertical != 0 {
-                Self::scroll_wheel(false, vertical)?;
-            }
+            Self::scroll_wheel(horizontal, vertical)?;
             return Ok(format!("{label} via cursor"));
         }
         // No element: scroll whatever is under the pointer where it already is.
-        if horizontal != 0 {
-            Self::scroll_wheel(true, horizontal)?;
-        }
-        if vertical != 0 {
-            Self::scroll_wheel(false, vertical)?;
-        }
+        Self::scroll_wheel(horizontal, vertical)?;
         Ok(format!("{label} at the pointer"))
     }
 
@@ -2920,7 +2833,7 @@ impl Desktop for WindowsDesktop {
         })?;
         let total = text.chars().count();
         let start = start.min(total);
-        let end = length.map_or(total, |count| (start + count).min(total));
+        let end = length.map_or(total, |count| start.saturating_add(count).min(total));
 
         let range = document.clone();
         range
@@ -2947,7 +2860,6 @@ impl Desktop for WindowsDesktop {
 /// and a remote viewer aims at pixels anyway.
 pub(crate) mod raw {
     use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP};
 
     pub(crate) fn hover(x: f64, y: f64) -> Result<String> {
         check_display_point(x, y)?;
@@ -2983,12 +2895,7 @@ pub(crate) mod raw {
             WindowsDesktop::jump_cursor(x, y)?;
         }
         let (horizontal, vertical) = direction.deltas(amount);
-        if horizontal != 0 {
-            WindowsDesktop::scroll_wheel(true, horizontal)?;
-        }
-        if vertical != 0 {
-            WindowsDesktop::scroll_wheel(false, vertical)?;
-        }
+        WindowsDesktop::scroll_wheel(horizontal, vertical)?;
         Ok(format!("scrolled {direction:?} by {amount}").to_lowercase())
     }
 

@@ -387,22 +387,11 @@ mod tests {
     use super::{BACKGROUND_WINDOW, Clock, Event, Timing, background, reactions, wait_for_quiet};
     use std::time::{Duration, Instant};
 
-    /// Time only moves when the wait sleeps.
-    struct FakeClock(Duration);
-
-    impl Clock for FakeClock {
-        fn elapsed(&mut self) -> Duration {
-            self.0
-        }
-        fn sleep(&mut self, duration: Duration) {
-            self.0 += duration;
-        }
-    }
-
     const TIMING: Timing = super::TIMING;
 
     /// A probe whose count follows `at(ms)` on the fake clock.
     fn run(at: impl Fn(u64) -> u64) -> super::Settled {
+        // Time only moves when the wait sleeps.
         let clock = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
         struct Shared(std::rc::Rc<std::cell::Cell<Duration>>);
         impl Clock for Shared {
@@ -459,9 +448,7 @@ mod tests {
     #[test]
     fn events_before_the_first_poll_count_as_a_reaction() {
         // The action itself raised events before the wait began.
-        let mut clock = FakeClock(Duration::ZERO);
-        let mut probe = || 4;
-        let settled = wait_for_quiet(&mut probe, 0, &TIMING, &mut clock);
+        let settled = run(|_| 4);
         assert!(settled.reacted);
         assert_eq!(
             settled.elapsed,

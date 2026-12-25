@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, valid_host_name};
 
 /// How long a started host may take to report that the throwaway bridge is
 /// not there. It normally takes milliseconds; a cold antivirus scan does not.
@@ -54,7 +54,7 @@ impl Outcome {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Step {
     name: &'static str,
     ok: bool,
@@ -160,10 +160,10 @@ pub fn check(identity: &Identity, extension_id: &str, launch: bool) -> Report {
                 continue;
             }
             let step = match launched.iter().find(|(path, _)| *path == program) {
-                Some((_, step)) => Step { name: step.name, ok: step.ok, detail: step.detail.clone() },
+                Some((_, step)) => step.clone(),
                 None => {
                     let step = launch_like_chrome(&program, &origin);
-                    launched.push((program.clone(), Step { name: step.name, ok: step.ok, detail: step.detail.clone() }));
+                    launched.push((program.clone(), step.clone()));
                     step
                 }
             };
@@ -386,16 +386,6 @@ pub fn check_manifest(bytes: &[u8], manifest: &Path, host: &str, origin: &str) -
         return Err((Outcome::FailedToStart, format!("names {}, which does not exist", program.display())));
     }
     Ok(program)
-}
-
-/// Chrome's rule: lowercase letters, digits, `_` and `.`, with no leading,
-/// trailing or doubled dot. A `-` is the usual way to break it.
-pub fn valid_host_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
 }
 
 /// Load a manifest Chrome found and record what Chrome would make of it; on
@@ -877,15 +867,5 @@ mod tests {
         // A program that is gone fails at start, after the lookup succeeded.
         assert_eq!(outcome(&with("path", json!(dir.join("gone").to_string_lossy()))).0, Outcome::FailedToStart);
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn host_names_follow_chromes_rule() {
-        assert!(valid_host_name(HOST));
-        assert!(valid_host_name("com.munim.mtcode.desktop"));
-        assert!(!valid_host_name("com.munimtech.computer-use.desktop"));
-        assert!(!valid_host_name("Com.Upper"));
-        assert!(!valid_host_name(".leading"));
-        assert!(!valid_host_name("double..dot"));
     }
 }

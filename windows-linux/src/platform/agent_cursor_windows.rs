@@ -218,18 +218,11 @@ fn ensure_fade_watcher() {
 }
 
 fn task_fade_grace() -> Duration {
-    match crate::identity::env_var("AGENT_CURSOR_TASK_FADE_SECS").ok_or(()) {
-        Ok(raw) => {
-            if let Ok(secs) = raw.trim().parse::<f64>() {
-                // from_secs_f64 panics on inf/NaN/overflow — reject those.
-                if secs.is_finite() && (0.0..3600.0).contains(&secs) {
-                    return Duration::from_secs_f64(secs);
-                }
-            }
-            DEFAULT_TASK_FADE
-        }
-        Err(_) => DEFAULT_TASK_FADE,
-    }
+    crate::identity::env_var("AGENT_CURSOR_TASK_FADE_SECS")
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        // from_secs_f64 panics on inf/NaN/overflow; the range rejects those.
+        .filter(|secs| (0.0..3600.0).contains(secs))
+        .map_or(DEFAULT_TASK_FADE, Duration::from_secs_f64)
 }
 
 fn move_and_wait(x: f64, y: f64, press: bool) {
@@ -298,13 +291,10 @@ fn agent_cursor_enabled() -> bool {
     if crate::identity::remote_control() {
         return false;
     }
-    match crate::identity::env_var("AGENT_CURSOR").ok_or(()) {
-        Ok(value) => {
-            let v = value.trim();
-            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
-    }
+    crate::identity::env_var("AGENT_CURSOR").is_none_or(|value| {
+        let v = value.trim();
+        !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+    })
 }
 
 fn post(msg: u32, x: f64, y: f64) {
@@ -321,8 +311,6 @@ fn post(msg: u32, x: f64, y: f64) {
 
 struct Anim {
     current: Option<(f64, f64)>,
-    target: (f64, f64),
-    vel: (f64, f64),
     path_from: (f64, f64),
     path_c1: (f64, f64),
     path_c2: (f64, f64),
@@ -342,8 +330,6 @@ impl Anim {
     fn new() -> Self {
         Self {
             current: None,
-            target: (0.0, 0.0),
-            vel: (0.0, 0.0),
             path_from: (0.0, 0.0),
             path_c1: (0.0, 0.0),
             path_c2: (0.0, 0.0),
@@ -720,11 +706,9 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
-    state.target = (x, y);
     let fresh = state.current.is_none() || !state.visible || state.alpha < 0.05;
     if fresh {
         state.current = Some((x, y));
-        state.vel = (0.0, 0.0);
         state.path_active = false;
         state.tilt = 0.0;
         // Fade in — never pop to full opacity.
@@ -744,7 +728,6 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
 
     if dist < 2.0 {
         state.current = Some((x, y));
-        state.vel = (0.0, 0.0);
         state.path_active = false;
         state.tilt = 0.0;
         return;
@@ -773,7 +756,6 @@ fn begin(state: &mut Anim, x: f64, y: f64, _popping: bool) {
     state.path_duration = crate::speed::current().flight_seconds(dist);
     state.path_elapsed = 0.0;
     state.path_active = true;
-    state.vel = (0.0, 0.0);
 }
 
 fn cubic_bezier(
@@ -865,7 +847,6 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
                 state.path_to,
                 t,
             );
-            state.vel = ((pos.0 - cur.0) / dt, (pos.1 - cur.1) / dt);
             cur = pos;
             state.current = Some(cur);
 
@@ -885,7 +866,6 @@ unsafe fn tick(hwnd: HWND, state: &mut Anim, fb: Option<&mut Framebuf>) -> bool 
 
             if u >= 1.0 {
                 state.current = Some(state.path_to);
-                state.vel = (0.0, 0.0);
                 state.tilt = 0.0; // path flared upright
                 state.path_active = false;
             }

@@ -202,7 +202,7 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
             Ask::Call(name, args) => {
                 let reply = if crate::user_stop::stopped() {
                     abort.store(true, Ordering::SeqCst);
-                    json!({ "thrown": crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ") })
+                    json!({ "thrown": crate::user_stop::STOPPED_TEXT })
                 } else if forbidden(&name) {
                     json!({ "thrown": format!("run_script cannot call {name}") })
                 } else if !known.iter().any(|tool| tool == &name) {
@@ -237,7 +237,7 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
                     Ending::Threw(message) => {
                         let timed_out = Instant::now() >= deadline;
                         outcome.threw = Some(if crate::user_stop::stopped() {
-                            crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ").to_string()
+                            crate::user_stop::STOPPED_TEXT.to_string()
                         } else if timed_out && message.contains("interrupted") {
                             format!("stopped after {} ms (timeout_ms)", started.elapsed().as_millis())
                         } else {
@@ -256,7 +256,8 @@ pub fn run(request: &ScriptRequest, mut run_tool: impl FnMut(&str, &Value) -> Va
     outcome
 }
 
-fn known_tools() -> Vec<String> {
+/// The names of every advertised tool.
+pub(crate) fn known_tools() -> Vec<String> {
     match crate::tools::tool_defs() {
         Value::Array(defs) => defs
             .iter()
@@ -281,30 +282,26 @@ fn evaluate(
     };
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(1024 * 1024);
-    let interrupt = abort.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupt.load(Ordering::SeqCst) || Instant::now() >= deadline || crate::user_stop::stopped()
+        abort.load(Ordering::SeqCst) || Instant::now() >= deadline || crate::user_stop::stopped()
     })));
     let context = match Context::full(&runtime) {
         Ok(context) => context,
         Err(error) => return Ending::Threw(format!("could not start the script engine: {error}")),
     };
-    let replies = std::rc::Rc::new(replies);
     context.with(|ctx| {
         let call_asks = asks.clone();
-        let call_replies = replies.clone();
         let call = Function::new(ctx.clone(), move |name: String, args: String| -> String {
             let args: Value = serde_json::from_str(&args).unwrap_or(json!({}));
             if call_asks.send(Ask::Call(name, args)).is_err() {
                 return json!({ "thrown": "the server stopped the script" }).to_string();
             }
-            call_replies
+            replies
                 .recv()
                 .unwrap_or_else(|_| json!({ "thrown": "the server stopped the script" }).to_string())
         });
-        let log_asks = asks.clone();
         let log = Function::new(ctx.clone(), move |line: String| {
-            let _ = log_asks.send(Ask::Log(line));
+            let _ = asks.send(Ask::Log(line));
         });
         let globals = ctx.globals();
         let installed = call

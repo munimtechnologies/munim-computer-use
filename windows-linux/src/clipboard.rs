@@ -29,28 +29,24 @@ pub fn describe_read(text: Option<String>, max_chars: usize) -> String {
 
 #[cfg(any(windows, target_os = "linux"))]
 mod imp {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     use super::{DesktopError, Result};
 
     /// One handle for the life of the process. On X11 the owner of a selection
     /// has to stay alive to answer paste requests, so a handle dropped after
     /// each write would take the text with it.
-    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
     fn with<T>(body: impl FnOnce(&mut arboard::Clipboard) -> Result<T>) -> Result<T> {
-        let cell = CLIPBOARD.get_or_init(|| Mutex::new(None));
-        let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.is_none() {
             let clipboard = arboard::Clipboard::new().map_err(|error| {
                 DesktopError::new(format!("the clipboard is unavailable: {error}"))
             })?;
             *guard = Some(clipboard);
         }
-        match guard.as_mut() {
-            Some(clipboard) => body(clipboard),
-            None => Err(DesktopError::new("the clipboard is unavailable")),
-        }
+        body(guard.as_mut().expect("filled above"))
     }
 
     pub fn read() -> Result<Option<String>> {

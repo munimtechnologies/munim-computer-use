@@ -6,21 +6,11 @@
 
 use serde_json::{Value, json};
 
-/// Host settings pass `COMPUTER_USE_BROWSER=0` when browser control is off.
-/// `name` is the tunable without its prefix (`BROWSER`); an embedder's
-/// `envPrefix` is read first (see identity.rs).
-pub fn env_flag_disabled(name: &str) -> bool {
-    match crate::identity::env_var(name).ok_or(()) {
-        Ok(raw) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            matches!(trimmed.as_str(), "0" | "false" | "off" | "no")
-        }
-        Err(_) => false,
-    }
-}
-
+/// Host settings pass `COMPUTER_USE_BROWSER=0` when browser control is off; an
+/// embedder's `envPrefix` is read first (see identity.rs).
 pub fn browser_control_enabled() -> bool {
-    !env_flag_disabled("BROWSER")
+    !crate::identity::env_var("BROWSER")
+        .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 /// Returned in the `initialize` result; identical in the Swift server.
