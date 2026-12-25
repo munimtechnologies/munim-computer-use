@@ -130,14 +130,14 @@ impl View {
 }
 
 /// Looks at several children in one go, and how many more looks are allowed.
-pub struct Looker<F> {
+pub struct Looker<'a, F> {
     pub look: F,
-    pub left: usize,
+    pub left: &'a mut usize,
 }
 
-impl<F: FnMut(&[usize]) -> Vec<Look>> Looker<F> {
+impl<F: FnMut(&[usize]) -> Vec<Look>> Looker<'_, F> {
     fn at(&mut self, indexes: &[usize]) -> Option<Vec<Look>> {
-        self.left = self.left.checked_sub(indexes.len())?;
+        *self.left = self.left.checked_sub(indexes.len())?;
         Some((self.look)(indexes)).filter(|looks| looks.len() == indexes.len())
     }
 }
@@ -150,7 +150,7 @@ const BATCH_MAX: usize = 64;
 /// `low..high`. Stops past the edge of the view, or after `gap` hidden
 /// children in a row that say neither. `None` when out of looks.
 fn reach<F: FnMut(&[usize]) -> Vec<Look>>(
-    looker: &mut Looker<F>, from: usize, low: usize, high: usize, back: bool, gap: usize, found: &mut Vec<(usize, bool)>,
+    looker: &mut Looker<'_, F>, from: usize, low: usize, high: usize, back: bool, gap: usize, found: &mut Vec<(usize, bool)>,
 ) -> Option<()> {
     let (mut run, mut batch) = (0, BATCH);
     let mut next = from;
@@ -191,7 +191,7 @@ fn settle(mut found: Vec<(usize, bool)>) -> Vec<usize> {
 }
 
 /// The visible children around `hit`, which is one of them, in `low..total`.
-pub fn around<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, hit: usize, low: usize, total: usize, gap: usize) -> Option<Vec<usize>> {
+pub fn around<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, hit: usize, low: usize, total: usize, gap: usize) -> Option<Vec<usize>> {
     // A gap of hidden rows (filtered out, collapsed) can sit inside the view.
     let gap = gap.max(BATCH);
     let mut found = vec![(hit, false)];
@@ -201,7 +201,7 @@ pub fn around<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, hit: usiz
 }
 
 /// The visible children from `from` on, in a table wider than its view.
-pub fn onward<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, from: usize, total: usize, gap: usize) -> Option<Vec<usize>> {
+pub fn onward<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, from: usize, total: usize, gap: usize) -> Option<Vec<usize>> {
     let mut found = Vec::new();
     reach(looker, from, from, total, false, gap, &mut found)?;
     Some(settle(found))
@@ -211,7 +211,7 @@ pub fn onward<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, from: usi
 /// scrolled and then looked for up and down from there, a quarter of a view at
 /// a time. Goes on only while the rows do not say where they are; `seek` does
 /// better when they do.
-pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, share: Option<&(Vec<f64>, f64)>, low: usize, total: usize) -> Option<usize> {
+pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, share: Option<&(Vec<f64>, f64)>, low: usize, total: usize) -> Option<usize> {
     let (starts, shown) = share?;
     let (count, last) = (total as f64, total.checked_sub(1)?.max(low));
     let middles: Vec<usize> = starts.iter().map(|start| (((start + shown / 2.0) * count) as usize).clamp(low, last)).collect();
@@ -238,7 +238,7 @@ pub fn guess<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, share: Opt
 /// The first visible child of `low..total` by a 16-way search on rectangles,
 /// for rows that come in order. `None` when a probed child has no place, or
 /// when what the search leads to is not visible.
-pub fn seek<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<F>, low: usize, total: usize) -> Option<usize> {
+pub fn seek<F: FnMut(&[usize]) -> Vec<Look>>(looker: &mut Looker<'_, F>, low: usize, total: usize) -> Option<usize> {
     let (mut low, mut high) = (low, total);
     while high.saturating_sub(low) > BATCH {
         let step = (high - low).div_ceil(BATCH);
@@ -292,8 +292,8 @@ mod tests {
         }
     }
 
-    fn looker<F: FnMut(&[usize]) -> Vec<Look>>(look: F) -> Looker<F> {
-        Looker { look, left: 1000 }
+    fn looker<F: FnMut(&[usize]) -> Vec<Look>>(look: F) -> Looker<'static, F> {
+        Looker { look, left: Box::leak(Box::new(1000)) }
     }
 
     /// `count` rows of height 20 (and every seventh of 90) scrolled by `by`.
@@ -324,7 +324,7 @@ mod tests {
                 let mut looker = looker(list(rects, view));
                 let hit = seek(&mut looker, 0, count).expect("a visible row");
                 assert_eq!(around(&mut looker, hit, 0, count, 1), Some(expected), "{count} rows scrolled by {by}");
-                assert!(looker.left > 700, "{count} rows took {} looks", 1000 - looker.left);
+                assert!(*looker.left > 700, "{count} rows took {} looks", 1000 - *looker.left);
             }
         }
     }
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(seek(&mut looker(list(below, view)), 0, 500), None);
         // An empty list, and one past its budget.
         assert_eq!(seek(&mut looker(list(vec![], view)), 0, 0), None);
-        let mut spent = Looker { look: list(uneven(500, 900), view), left: 10 };
+        let mut spent = Looker { look: list(uneven(500, 900), view), left: &mut 10 };
         assert_eq!(seek(&mut spent, 0, 500), None);
         // A reply that is short.
         assert_eq!(seek(&mut looker(|_: &[usize]| vec![]), 0, 500), None);
@@ -406,7 +406,7 @@ mod tests {
                 .collect()
         };
         let expected: Vec<usize> = (15 * 30..45 * 30).filter(|index| (3..15).contains(&(index % 30))).collect();
-        let mut wide = Looker { look, left: 5000 };
+        let mut wide = Looker { look, left: &mut 5000 };
         assert_eq!(around(&mut wide, 30 * 30 + 5, 1, 60 * 30, 30), Some(expected.clone()));
         let first = expected[0];
         assert_eq!(onward(&mut wide, first + 1, 60 * 30, 30), Some(expected[1..].to_vec()));

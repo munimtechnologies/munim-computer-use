@@ -200,6 +200,9 @@ struct Walk {
     /// Inside a GTK3 viewport that says it is not showing, where positions
     /// wrap around (`linux_rows::unwrap`).
     wraps: bool,
+    /// Children that searches may still look at, over the whole read. These
+    /// come on top of `visited`: most are never listed.
+    looks: usize,
 }
 
 impl Children {
@@ -210,7 +213,7 @@ impl Children {
 
 impl Walk {
     fn new(options: StateOptions, find_dialogs: bool) -> Self {
-        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false }
+        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false, looks: (options.max_elements * 2).max(512) }
     }
 
     /// A modal dialog blocks something only when there is something behind
@@ -1099,8 +1102,7 @@ impl LinuxDesktop {
                     let above = !searched && total - next > SEARCH_FROM && (!seen_visible || place == Place::Above);
                     if beside || above {
                         searched = true;
-                        let budget = limits.max_elements.saturating_sub(walk.visited);
-                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, budget) {
+                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, &mut walk.looks) {
                             // Every other row is off screen; those found are
                             // counted as they are walked.
                             walk.skipped += total - next - rows.len();
@@ -1201,7 +1203,7 @@ impl LinuxDesktop {
     #[allow(clippy::too_many_arguments)]
     fn rows_in_view(
         &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, wraps: bool, view: &View,
-        clip: Option<Bounds>, budget: usize,
+        clip: Option<Bounds>, looks: &mut usize,
     ) -> Option<Vec<usize>> {
         let columns = self.columns(element);
         let wide = columns > WIDE_TABLE;
@@ -1233,9 +1235,7 @@ impl LinuxDesktop {
             children.nodes.extend(indexes.iter().copied().zip(nodes).filter_map(|(index, node)| Some((index, node?))));
             looks
         };
-        // Looks share round trips, but a table can be wider than any view:
-        // they are bounded too.
-        let mut looker = Looker { look, left: (budget * 4).max(1024) };
+        let mut looker = Looker { look, left: looks };
         if onward {
             return linux_rows::onward(&mut looker, from, total, gap);
         }
