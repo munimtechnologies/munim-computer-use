@@ -298,11 +298,6 @@ fn main() {
     platform::agent_cursor::AgentCursor::shared().hide();
 }
 
-/// Echo the client's protocol version when it is a legacy one we speak, else fall back.
-fn negotiate_protocol_version(params: &Value) -> &'static str {
-    protocol::negotiate_legacy_version(params)
-}
-
 /// Who this server is, as `initialize` and every modern result say it.
 fn server_info() -> Value {
     json!({
@@ -359,7 +354,7 @@ fn dispatch(
 ) -> Result<Value, RpcError> {
     match method {
         "initialize" => Ok(json!({
-            "protocolVersion": negotiate_protocol_version(params),
+            "protocolVersion": protocol::negotiate_legacy_version(params),
             "capabilities": server_capabilities(),
             "serverInfo": server_info(),
             "instructions": tools::SERVER_INSTRUCTIONS
@@ -382,7 +377,7 @@ fn text_result(text: impl Into<String>, is_error: bool) -> Value {
 }
 
 /// A text reply, or `error: …` for a failure.
-fn reply(outcome: Result<String, String>) -> Value {
+fn reply(outcome: Result<String, impl std::fmt::Display>) -> Value {
     match outcome {
         Ok(text) => text_result(text, false),
         Err(error) => text_result(format!("error: {error}"), true),
@@ -416,6 +411,10 @@ fn with_cursor(mut result: Value, args: &Value) -> Value {
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, DesktopError> {
+    arg_str(args, key).ok_or_else(|| DesktopError::new(format!("missing required argument '{key}'")))
 }
 
 fn arg_i64(args: &Value, key: &str) -> Option<i64> {
@@ -523,7 +522,7 @@ fn call_tool(
     // After the person pressed Escape twice, only tools that look still run.
     // run_steps is refused whole, and each of its steps is checked again here.
     if user_stop::stopped() && !tools::is_read_only(&name) {
-        return text_result(user_stop::STOPPED_TEXT, true);
+        return reply(Err(user_stop::STOPPED_TEXT));
     }
 
     if name == "run_steps" {
@@ -565,20 +564,14 @@ fn call_tool(
                 Err(error) => text_result(format!("error: {error}"), true),
             };
         }
-        return match browser.call(rest, &args) {
-            Ok(text) => text_result(text, false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(browser.call(rest, &args));
     }
 
     // Display listing and whole-display screenshots need no accessibility
     // backend, so answer them even when the backend failed to start — they help
     // diagnose a headless session.
     if name == "list_displays" {
-        return match capture::list_displays() {
-            Ok(text) => text_result(text, false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(capture::list_displays());
     }
     if name == "screenshot"
         && let Some(result) = display_screenshot(&args)
@@ -598,32 +591,19 @@ fn call_tool(
         let max_chars = arg_i64(&args, "max_chars")
             .unwrap_or(clipboard::DEFAULT_MAX_CHARS as i64)
             .clamp(1, clipboard::MAX_CHARS_LIMIT as i64) as usize;
-        return match clipboard::read() {
-            Ok(text) => text_result(clipboard::describe_read(text, max_chars), false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(clipboard::read().map(|text| clipboard::describe_read(text, max_chars)));
     }
     if name == "clipboard_write" {
         let Some(text) = arg_str(&args, "text") else {
             return text_result("error: missing required argument 'text'", true);
         };
-        return match clipboard::write(text) {
-            Ok(()) => text_result(
-                format!(
-                    "copied {} characters to the clipboard, replacing what was there",
-                    text.chars().count()
-                ),
-                false,
-            ),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(clipboard::write(text).map(|()| {
+            format!("copied {} characters to the clipboard, replacing what was there", text.chars().count())
+        }));
     }
     // Launching reads the system's app list, not the accessibility tree.
     if name == "launch_app" {
-        return match launch_app(&args) {
-            Ok(text) => text_result(text, false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(launch_app(&args));
     }
     // Window listing and changes, and quitting, go through the system's
     // window list rather than the accessibility tree.
@@ -632,16 +612,10 @@ fn call_tool(
         if let Some(desktop) = desktop.as_deref_mut().filter(|_| policy::current().has_app_rules()) {
             desktop.learn_names();
         }
-        return match window_tool(&name, &args) {
-            Ok(text) => text_result(text, false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(window_tool(&name, &args));
     }
     if name == "wait" {
-        return match wait_seconds(&args) {
-            Ok(text) => text_result(text, false),
-            Err(error) => text_result(format!("error: {error}"), true),
-        };
+        return reply(wait_seconds(&args));
     }
 
     let Some(desktop) = desktop else {
@@ -677,7 +651,8 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
     if let Some(info) = launch::already_running(app, query, &running) {
         if !open.is_empty() {
             policy::check_app(&app.name, &app.id)?;
-            launch::open_in(app, &open)?;
+            // A single-instance app hands the items to the copy that is running.
+            launch::start(app, &open)?;
             return Ok(format!(
                 "opened {} item{} in {} (pid {}), which was already running. Read it with get_app_state app=\"{}\"",
                 open.len(),
@@ -771,13 +746,7 @@ fn plan_steps(args: &Value) -> Result<Vec<(String, Value)>, String> {
     if steps.len() > MAX_STEPS {
         return Err(format!("{} steps is more than the {MAX_STEPS} one call may run — split them", steps.len()));
     }
-    let known: Vec<String> = match tools::tool_defs() {
-        Value::Array(defs) => defs
-            .iter()
-            .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let known = script::known_tools();
     let mut plan = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let number = index + 1;
@@ -952,9 +921,7 @@ fn wait_seconds(args: &Value) -> Result<String, DesktopError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
     loop {
         if user_stop::stopped() {
-            return Err(DesktopError::new(
-                user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
-            ));
+            return Err(DesktopError::new(user_stop::STOPPED_TEXT));
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
@@ -1285,7 +1252,7 @@ fn same_pid(desktop: &mut dyn Desktop, a: &str, b: &str) -> bool {
 /// (appear) or nothing does (gone). Each read is a get_app_state, so its ids
 /// replace the earlier ones.
 fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopError> {
-    let app = arg_str(args, "app").ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+    let app = required(args, "app")?;
     let query = arg_str(args, "query")
         .filter(|query| !query.trim().is_empty())
         .ok_or_else(|| DesktopError::new("missing required argument 'query'"))?;
@@ -1317,17 +1284,21 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
         offscreen: offscreen_arg(args).unwrap_or(before.offscreen),
         ..before
     };
+    let timeout = std::time::Duration::from_millis(timeout);
+    let started = std::time::Instant::now();
     let outcome = desktop_extra::poll_until(
         state,
-        std::time::Duration::from_millis(timeout),
+        timeout,
         std::time::Duration::from_millis(200),
         || {
+            desktop.limit_patience(Some(timeout.saturating_sub(started.elapsed())));
             let listing = read_app_state(desktop, &app, options, Some(query))?;
             remember_read(&app, after);
             Ok(listing)
         },
         user_stop::stopped,
     );
+    desktop.limit_patience(None);
     match outcome {
         Ok((elapsed, listing)) => Ok(format!(
             "{} after {} ms\n{listing}",
@@ -1337,9 +1308,7 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
             },
             elapsed.as_millis()
         )),
-        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(
-            user_stop::STOPPED_TEXT.strip_prefix("error: ").unwrap_or(user_stop::STOPPED_TEXT),
-        )),
+        Err(desktop_extra::PollEnd::Stopped) => Err(DesktopError::new(user_stop::STOPPED_TEXT)),
         Err(desktop_extra::PollEnd::Failed(error)) => Err(error),
         Err(desktop_extra::PollEnd::TimedOut(elapsed, listing)) => {
             Err(DesktopError::new(desktop_extra::wait_timeout_text(state, query, &app, elapsed, &listing)))
@@ -1359,8 +1328,7 @@ fn run_desktop_tool(
     let text = match name {
         "list_apps" => desktop.list_apps()?,
         "get_app_state" => {
-            let app = arg_str(args, "app")
-                .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+            let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
             check_app_policy(desktop, &app)?;
             let options = StateOptions {
@@ -1374,8 +1342,7 @@ fn run_desktop_tool(
         "hover" => desktop.hover(point_from(args, "element_id", "x", "y")?)?,
         "point_at" => point_at(args, desktop)?,
         "activate_app" => {
-            let app = arg_str(args, "app")
-                .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+            let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
             check_app_policy(desktop, &app)?;
             match args.get("window_id").filter(|value| !value.is_null()) {
@@ -1415,18 +1382,12 @@ fn run_desktop_tool(
             desktop.drag_with(from, to, mods)?
         }
         "perform_action" => {
-            let element = element_id(
-                arg_str(args, "element_id")
-                    .ok_or_else(|| DesktopError::new("missing required argument 'element_id'"))?,
-            )?;
-            let action = desktop_extra::ElementAction::parse(
-                arg_str(args, "action").ok_or_else(|| DesktopError::new("missing required argument 'action'"))?,
-            )?;
+            let element = element_id(required(args, "element_id")?)?;
+            let action = desktop_extra::ElementAction::parse(required(args, "action")?)?;
             desktop.perform_action(element, action)?
         }
         "invoke_menu" => {
-            let app = arg_str(args, "app")
-                .ok_or_else(|| DesktopError::new("missing required argument 'app'"))?;
+            let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
             check_app_policy(desktop, &app)?;
             let path = desktop_extra::menu_path(args.get("path"))?;
@@ -1434,14 +1395,12 @@ fn run_desktop_tool(
         }
         "wait_for" => wait_for(desktop, args)?,
         "type_text" => {
-            let text = arg_str(args, "text")
-                .ok_or_else(|| DesktopError::new("missing required argument 'text'"))?;
+            let text = required(args, "text")?;
             let element = arg_str(args, "element_id").map(element_id).transpose()?;
             desktop.type_text(text, element)?
         }
         "press_key" => {
-            let key = arg_str(args, "key")
-                .ok_or_else(|| DesktopError::new("missing required argument 'key'"))?;
+            let key = required(args, "key")?;
             let modifiers: Vec<String> = args
                 .get("modifiers")
                 .and_then(Value::as_array)
@@ -1500,26 +1459,14 @@ fn run_desktop_tool(
             desktop.scroll_with(direction, amount, element, mods)?
         }
         "set_value" => {
-            let element = element_id(
-                arg_str(args, "element_id")
-                    .ok_or_else(|| DesktopError::new("missing required argument 'element_id'"))?,
-            )?;
-            let value = arg_str(args, "value")
-                .ok_or_else(|| DesktopError::new("missing required argument 'value'"))?;
+            let element = element_id(required(args, "element_id")?)?;
+            let value = required(args, "value")?;
             desktop.set_value(element, value)?
         }
         "select_text" => {
-            let element = element_id(
-                arg_str(args, "element_id")
-                    .ok_or_else(|| DesktopError::new("missing required argument 'element_id'"))?,
-            )?;
+            let element = element_id(required(args, "element_id")?)?;
             let start = arg_i64(args, "start").unwrap_or(0).max(0) as usize;
             let length = arg_i64(args, "length").filter(|value| *value >= 0).map(|v| v as usize);
-            if let Some(len) = length
-                && start.checked_add(len).is_none()
-            {
-                return Err(DesktopError::new("start + length overflows"));
-            }
             desktop.select_text(element, start, length)?
         }
         "screenshot" => {
@@ -1527,14 +1474,6 @@ fn run_desktop_tool(
                 .unwrap_or(capture::DEFAULT_MAX_WIDTH as i64)
                 .clamp(0, 8000) as u32;
             let format = capture::CaptureFormat::parse(arg_str(args, "format"), arg_i64(args, "quality"))?;
-            if let Some(display) = arg_i64(args, "display") {
-                let index = usize::try_from(display).map_err(|_| {
-                    DesktopError::new("display index must be zero or greater")
-                })?;
-                let capture = capture::capture_display(index, max_width, format)?;
-                let text = capture::caption(&capture, &format!("display {index}"));
-                return Ok(with_cursor(image_result(capture.bytes, format.mime_type(), text), args));
-            }
             let app = arg_str(args, "app").ok_or_else(|| {
                 DesktopError::new("provide 'app' to capture a window, or 'display' for a whole screen")
             })?;

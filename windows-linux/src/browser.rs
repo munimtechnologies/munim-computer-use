@@ -358,7 +358,8 @@ impl Hub {
             let waited = wait_until(STARTUP_WAIT.min(timeout / 2), || lock(&self.extension).is_some());
             timeout = timeout.saturating_sub(waited);
         }
-        self.send(&self.extension, &self.pending, command, params, timeout, None, Link::NoHost)
+        self.try_send(&self.extension, &self.pending, command, params, timeout, None, Link::NoHost)
+            .unwrap_or_else(|link| Err(CallError::Link(link)))
     }
 
     /// Write one request to `writer` and wait for the reply routed to its id.
@@ -366,23 +367,8 @@ impl Hub {
     /// sees no writer or is failed by the drain; it is never stranded.
     /// `owner_wait` goes to a bridge owner with a peer's request: how long the
     /// owner should wait for the extension on the peer's behalf (#103).
-    #[allow(clippy::too_many_arguments)]
-    fn send(
-        &self,
-        writer: &Mutex<Option<SendHalf>>,
-        pending: &Mutex<HashMap<u64, Waiter>>,
-        command: &str,
-        params: Value,
-        timeout: Duration,
-        owner_wait: Option<Duration>,
-        gone: Link,
-    ) -> Result<Value, CallError> {
-        self.try_send(writer, pending, command, params, timeout, owner_wait, gone)
-            .unwrap_or_else(|link| Err(CallError::Link(link)))
-    }
-
-    /// `send`, with a request that was never written kept apart (the outer
-    /// error): only that one is certain not to have reached Chrome.
+    /// The outer error is a request that was never written: only that one is
+    /// certain not to have reached Chrome.
     #[allow(clippy::too_many_arguments)]
     fn try_send(
         &self,
@@ -899,10 +885,6 @@ impl BrowserBridge {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected()
-    }
-
-    fn connected(&self) -> bool {
         self.hub.connected()
     }
 
@@ -953,10 +935,10 @@ impl BrowserBridge {
                 return Err(crate::policy::evaluate_off_message());
             }
         }
-        if !self.connected() {
+        if !self.is_connected() {
             self.hub.await_startup();
         }
-        if !self.connected() {
+        if !self.is_connected() {
             return Err(self.hub.explain(command, args, CallError::Link(Link::NoHost)));
         }
 
@@ -1053,43 +1035,14 @@ impl BrowserBridge {
     }
 }
 
-impl Default for BrowserBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Whether a Unix bridge socket path is owned by a live listener.
-#[cfg(unix)]
-fn bridge_socket_is_live(path: &std::path::Path) -> Result<bool, ()> {
-    use std::os::unix::net::UnixStream;
-    if !path.exists() {
-        return Ok(false);
-    }
-    match UnixStream::connect(path) {
-        Ok(_) => Ok(true),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.kind() == std::io::ErrorKind::ConnectionRefused =>
-        {
-            Ok(false)
-        }
-        Err(error) if error.raw_os_error() == Some(107) =>
-        {
-            // ECONNREFUSED on platforms that map it oddly.
-            Ok(false)
-        }
-        Err(_) => Err(()),
-    }
-}
-
+/// Remove the bridge socket file unless something may still answer behind it.
 #[cfg(unix)]
 fn unlink_stale_bridge_socket(path: &std::path::Path) {
-    match bridge_socket_is_live(path) {
-        Ok(false) => {
-            let _ = std::fs::remove_file(path);
-        }
-        Ok(true) | Err(()) => {}
+    use std::io::ErrorKind;
+    let dead = std::os::unix::net::UnixStream::connect(path)
+        .is_err_and(|error| matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused));
+    if dead {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1146,7 +1099,8 @@ fn bind_bridge() -> Option<(interprocess::local_socket::Listener, Option<BridgeS
         // A live owner holds the lock: nothing to probe, and nothing bound.
         let lock = take_bridge_lock(&path)?;
         // Create-first: never unlink based on a probe that can race another
-        // server binding between `bridge_socket_is_live` and `remove_file`.
+        // server binding between the connect in `unlink_stale_bridge_socket`
+        // and its `remove_file`.
         // With the lock held, only an owner from before 0.17.1, which takes
         // no lock, can still be behind a socket file that answers.
         let listener = ListenerOptions::new().name(endpoint_name(&path).ok()?).create_sync().ok().or_else(|| {
@@ -1803,9 +1757,7 @@ fn describe(command: &str, result: &Value, args: &Value) -> String {
                     }
                     // Backspace says when it could not check or had to edit itself, and a
                     // shortcut says when it was sent as this platform's version of it.
-                    if let Some(note) = result.get("note").and_then(Value::as_str) {
-                        line.push_str(&format!(" — {note}"));
-                    }
+                    line.push_str(&note_suffix(result));
                     line
                 }
                 "navigate" => match result.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
@@ -1857,9 +1809,7 @@ fn describe_fill(tab: i64, result: &Value, args: &Value) -> String {
         }
         line.push_str(" (the page changed or limited what was entered)");
     }
-    if let Some(note) = result.get("note").and_then(Value::as_str) {
-        line.push_str(&format!(" — {note}"));
-    }
+    line.push_str(&note_suffix(result));
     line
 }
 
@@ -2032,9 +1982,7 @@ fn describe_click_route(result: &Value) -> String {
     if let Some(state) = result.get("state").and_then(Value::as_str).filter(|state| !state.is_empty()) {
         line.push_str(&format!(" — it is now {state}"));
     }
-    if let Some(note) = result.get("note").and_then(Value::as_str) {
-        line.push_str(&format!(" — {note}"));
-    }
+    line.push_str(&note_suffix(result));
     line
 }
 
@@ -2068,9 +2016,7 @@ fn describe_readiness(result: &Value) -> String {
     if let Some(frames) = readiness.get("frames").and_then(Value::as_u64).filter(|&n| n > 0) {
         line.push_str(&format!(" — not searched: {}", frames_phrase(frames)));
     }
-    if let Some(note) = readiness.get("note").and_then(Value::as_str) {
-        line.push_str(&format!(" — {note}"));
-    }
+    line.push_str(&note_suffix(readiness));
     line.push_str("; only the stated condition was checked, not general app readiness. Re-observe with browser_snapshot before repeating a non-idempotent action.\n");
     line
 }
@@ -2292,8 +2238,8 @@ fn describe_credentials(result: &Value, args: &Value) -> String {
     if let Some(reason) = result.get("failed").and_then(Value::as_str) {
         return format!("error: could not show the sign-in prompt: {reason}");
     }
+    let tab = args.get("tab_id").and_then(Value::as_i64).unwrap_or(-1);
     if let Some(moot) = result.get("moot").and_then(Value::as_str) {
-        let tab = args.get("tab_id").and_then(Value::as_i64).unwrap_or(-1);
         return describe_moot_credentials(moot, origin, tab);
     }
     let ids = |key: &str| -> Vec<String> {
@@ -2304,7 +2250,6 @@ fn describe_credentials(result: &Value, args: &Value) -> String {
             .unwrap_or_default()
     };
     let (filled, missing) = (ids("filled"), ids("missing"));
-    let tab = args.get("tab_id").and_then(Value::as_i64).unwrap_or(-1);
     let who = if result.get("fromHost").and_then(Value::as_bool) == Some(true) {
         "the host app's secret prompt filled"
     } else {

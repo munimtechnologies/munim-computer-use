@@ -13,7 +13,7 @@
 //! copy, and another account's HKCU is not the one the user's Chrome reads.
 
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows::Win32::Security::{
     EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted,
     LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -145,7 +145,8 @@ fn is_app_container(token: &Owned) -> bool {
 fn package_name() -> Option<String> {
     let mut length = 0u32;
     let status = unsafe { GetCurrentPackageFullName(&mut length, None) };
-    if status == APPMODEL_ERROR_NO_PACKAGE || status != ERROR_INSUFFICIENT_BUFFER || length == 0 {
+    // An unpackaged process gets APPMODEL_ERROR_NO_PACKAGE here.
+    if status != ERROR_INSUFFICIENT_BUFFER || length == 0 {
         return None;
     }
     let mut buffer = vec![0u16; length as usize];
@@ -173,7 +174,7 @@ fn object_name(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
-fn session_of(pid: u32) -> Option<u32> {
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
     let mut session = 0u32;
     unsafe { ProcessIdToSessionId(pid, &mut session) }.ok()?;
     Some(session)

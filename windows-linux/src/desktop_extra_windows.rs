@@ -7,39 +7,17 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsZoomed, PostMessageW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
 };
-use windows::core::BOOL;
 
 use super::{WindowChange, WindowRow, WindowState, still_running, window_now};
+use crate::platform::windows::WindowsDesktop;
 use crate::platform::{DesktopError, Result};
 
 fn hwnd(id: u64) -> HWND {
     HWND(id as usize as *mut _)
-}
-
-/// The visible top-level windows of a process.
-fn top_level_windows(pid: u32) -> Vec<HWND> {
-    struct Search {
-        pid: u32,
-        found: Vec<HWND>,
-    }
-    unsafe extern "system" fn visit(window: HWND, param: LPARAM) -> BOOL {
-        // SAFETY: `param` is the `&mut Search` passed to EnumWindows below,
-        // which outlives the enumeration.
-        let search = unsafe { &mut *(param.0 as *mut Search) };
-        let mut owner = 0u32;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.pid && unsafe { IsWindowVisible(window) }.as_bool() {
-            search.found.push(window);
-        }
-        BOOL(1)
-    }
-    let mut search = Search { pid, found: Vec::new() };
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
 }
 
 fn title(window: HWND) -> String {
@@ -51,7 +29,7 @@ fn title(window: HWND) -> String {
 /// Ask every top-level window of the process to close, as its close button
 /// would. Returns how many were asked.
 pub fn request_quit(pid: u32) -> Result<usize> {
-    let windows = top_level_windows(pid);
+    let windows = WindowsDesktop::top_level_windows(pid);
     for window in &windows {
         let _ = unsafe { PostMessageW(Some(*window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
@@ -95,8 +73,10 @@ pub fn close_hosted(pid: u32, label: &str, title_hint: Option<&str>, force: bool
         )));
     };
     let wanted = hint.to_lowercase();
-    let windows: Vec<HWND> =
-        top_level_windows(pid).into_iter().filter(|window| title(*window).to_lowercase().contains(&wanted)).collect();
+    let windows: Vec<HWND> = WindowsDesktop::top_level_windows(pid)
+        .into_iter()
+        .filter(|window| title(*window).to_lowercase().contains(&wanted))
+        .collect();
     if windows.is_empty() {
         return Err(DesktopError::new(format!("no window titled like \"{hint}\" is open — call list_windows")));
     }

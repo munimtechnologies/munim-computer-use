@@ -17,6 +17,8 @@ pub mod linux;
 mod linux_rows;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod agent_cursor;
+#[cfg(target_os = "linux")]
+mod linux_bus;
 #[cfg(windows)]
 mod ocr;
 // OCR exists only on Windows; Linux uses the rest, macOS builds only test it.
@@ -53,6 +55,9 @@ impl DesktopError {
 }
 
 pub type Result<T> = std::result::Result<T, DesktopError>;
+
+/// In every error about an app that does not answer: `wait_for` waits on.
+pub const NOT_RESPONDING: &str = "is not responding";
 
 /// Why this process may not see the signed-in user's desktop, when its token
 /// or desktop says so; attached to results that came back empty or black.
@@ -352,6 +357,9 @@ pub trait Desktop {
     }
     /// Bring `apps::accessible_name` up to date before app rules are matched.
     fn learn_names(&mut self) {}
+    /// How long an app may take to answer at all, for a call with a timeout of
+    /// its own; None for the backend's default.
+    fn limit_patience(&mut self, _limit: Option<std::time::Duration>) {}
     /// Resolve an app query to a pid so shared capture can find its windows.
     fn resolve_pid(&mut self, app: &str) -> Result<u32>;
 }

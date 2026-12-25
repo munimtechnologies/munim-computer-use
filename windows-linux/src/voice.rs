@@ -114,7 +114,7 @@ pub fn speak(request: &SpeakRequest) -> Result<String, String> {
             }
             Ok(None) if crate::user_stop::stopped() => {
                 let _ = child.kill();
-                return Err(crate::user_stop::STOPPED_TEXT.trim_start_matches("error: ").to_string());
+                return Err(crate::user_stop::STOPPED_TEXT.to_string());
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
@@ -134,7 +134,6 @@ pub fn stop_speaking() {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn last_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).last()
 }

@@ -46,15 +46,13 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, OpenInputDesktop, SetThreadDesktop,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess,
-    INFINITE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    INFINITE, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -68,6 +66,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::platform::ScrollDirection;
+use crate::platform::session::session_of;
 use crate::platform::windows::raw;
 use crate::{arg_f64, arg_i64, arg_str, text_result};
 
@@ -109,11 +108,6 @@ pub fn run(mode: &str) -> Option<i32> {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn session_of(pid: u32) -> Option<u32> {
-    let mut session = 0u32;
-    unsafe { ProcessIdToSessionId(pid, &mut session) }.ok().map(|_| session)
 }
 
 fn pipe_name(session: u32) -> String {
@@ -470,13 +464,10 @@ fn run_helper() -> i32 {
     };
     loop {
         // No one signed in yet (the boot-time lock screen): nobody to serve.
-        match session_user_sid(session) {
-            Some(sid) => {
-                if let Err(error) = serve_pipe(session, &sid) {
-                    eprintln!("munim-computer-use: secure desktop pipe failed: {error}");
-                }
-            }
-            None => {}
+        if let Some(sid) = session_user_sid(session)
+            && let Err(error) = serve_pipe(session, &sid)
+        {
+            eprintln!("munim-computer-use: secure desktop pipe failed: {error}");
         }
         std::thread::sleep(Duration::from_secs(3));
     }
@@ -564,22 +555,8 @@ fn client_allowed(pipe: HANDLE, session: u32) -> bool {
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.is_err() || session_of(pid) != Some(session) {
         return false;
     }
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut buffer = [0u16; 1024];
-    let mut length = buffer.len() as u32;
-    let named = unsafe {
-        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length)
-    }
-    .is_ok();
-    unsafe {
-        let _ = CloseHandle(process);
-    }
-    named
-        && Path::new(&String::from_utf16_lossy(&buffer[..length as usize]))
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(BINARY_NAME))
+    crate::bridge_diag::process_exe(pid)
+        .is_some_and(|exe| exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(BINARY_NAME)))
 }
 
 /// Puts the calling thread on whichever desktop has input. A thread with no
@@ -627,7 +604,6 @@ fn serve_client(stream: File) {
                 desktop.follow();
                 helper_tool(&params)
             }
-            Some("ping") => json!({}),
             other => text_result(format!("error: unsupported method {other:?}"), true),
         };
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });

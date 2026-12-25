@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::platform::{DesktopError, Result};
+use crate::platform::{DesktopError, NOT_RESPONDING, Result};
 
 // ── Buttons and modifiers ──────────────────────────────────────────────────
 
@@ -231,12 +231,8 @@ pub fn unsupported_action(action: ElementAction, id: u32, role: &str, name: &str
 
 /// A menu title as invoke_menu compares it: trimmed, lower case, without a
 /// trailing ellipsis, without an `&` access-key marker or a tab-separated
-/// shortcut ("&Save\tCtrl+S" is "save").
-pub fn menu_key(title: &str) -> String {
-    key_of(title, true)
-}
-
-/// `menu_key` for what the agent asked for: an `&` there is a real ampersand.
+/// shortcut ("&Save\tCtrl+S" is "save"). `access_keys` is false for what the
+/// agent asked for: an `&` there is a real ampersand.
 fn key_of(title: &str, access_keys: bool) -> String {
     let title = title.split('\t').next().unwrap_or(title);
     let mut text = String::with_capacity(title.len());
@@ -259,7 +255,7 @@ fn key_of(title: &str, access_keys: bool) -> String {
 
 /// Whether a menu item's title is the one asked for.
 pub fn menu_matches(title: &str, wanted: &str) -> bool {
-    let key = menu_key(title);
+    let key = key_of(title, true);
     !key.is_empty() && key == key_of(wanted, false)
 }
 
@@ -349,8 +345,7 @@ pub fn window_matches_app(row: &WindowRow, query: &str) -> bool {
     }
     let wanted = query.to_lowercase();
     let name = row.app.to_lowercase();
-    name == wanted
-        || row.app_id == wanted
+    row.app_id == wanted
         || name.contains(&wanted)
         || crate::apps::accessible_name(row.pid).is_some_and(|shown| shown.to_lowercase().contains(&wanted))
 }
@@ -486,7 +481,7 @@ pub fn window_rows() -> Result<Vec<WindowRow>> {
         let app = window
             .app_name()
             .ok()
-            .map(|name| crate::apps::readable_name(&name))
+            .map(|name| crate::apps::readable_app_name(&name))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("pid {pid}"));
         rows.push(WindowRow {
@@ -700,7 +695,14 @@ pub fn poll_until(
         if stopped() {
             return Err(PollEnd::Stopped);
         }
-        let listing = probe().map_err(PollEnd::Failed)?;
+        let listing = match probe() {
+            // An app can freeze while it loads, which is what a wait is for.
+            Err(error) if error.0.contains(NOT_RESPONDING) && started.elapsed() < timeout => {
+                std::thread::sleep(interval.min(timeout.saturating_sub(started.elapsed())));
+                continue;
+            }
+            result => result.map_err(PollEnd::Failed)?,
+        };
         let count = match_count(&listing).unwrap_or(0);
         let done = match state {
             WaitState::Appear => count > 0,
@@ -1000,6 +1002,16 @@ mod tests {
             Err(PollEnd::TimedOut(elapsed, _)) => assert!(elapsed >= Duration::from_millis(30)),
             _ => panic!("expected a timeout"),
         }
+        // An app that is frozen at first is waited for, but not past the timeout.
+        let frozen = || DesktopError::new(format!("Calc {NOT_RESPONDING}"));
+        let mut calls = 0;
+        let thawed = poll_until(WaitState::Appear, Duration::from_secs(2), Duration::from_millis(5), || {
+            calls += 1;
+            if calls >= 3 { Ok(listing(1)) } else { Err(frozen()) }
+        }, || false);
+        assert!(thawed.is_ok());
+        let stuck = poll_until(WaitState::Gone, Duration::from_millis(30), Duration::from_millis(5), || Err(frozen()), || false);
+        assert!(matches!(stuck, Err(PollEnd::Failed(_))), "no answer is not the same as gone");
         let mut once = 0;
         let zero = poll_until(WaitState::Appear, Duration::ZERO, Duration::from_millis(5), || {
             once += 1;
