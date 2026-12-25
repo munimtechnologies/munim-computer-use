@@ -166,6 +166,9 @@ impl Node {
         if is_header(self.role) {
             return Look::Header;
         }
+        if self.role == Role::Invalid && self.state.is_none() {
+            return Look::Hidden(Place::Unknown);
+        }
         let not_showing = self.state.is_some_and(|state| !state.contains(State::Showing));
         if outline::is_off_screen(self.window.map(to_bounds), clip, not_showing, floats(self.role), is_row(self.role)) {
             Look::Hidden(view.place(self.window, self.screen))
@@ -2621,6 +2624,13 @@ mod tests {
         assert_eq!(listed(&walk, "TableColumnHeader \""), 40);
         assert_eq!(walk.skipped, 40 * 5000);
         assert!(walk.looks < super::Walk::new(walk.options, true).looks, "searches draw on the walk's allowance");
+    }
+
+    #[test]
+    fn an_element_that_answers_nothing_is_not_visible() {
+        let gone = super::Node { name: String::new(), role: Role::Invalid, count: None, children: None, state: None, window: None, screen: None };
+        let view = super::View::of(Some(VIEW), Some(VIEW), None, false);
+        assert_eq!(gone.look(&view, None), super::Look::Hidden(super::Place::Unknown));
     }
 
     #[test]
