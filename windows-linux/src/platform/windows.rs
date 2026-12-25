@@ -2074,16 +2074,20 @@ fn describe_window(window: HWND) -> String {
     if window.0.is_null() {
         return "no window".to_string();
     }
-    let mut buffer = [0u16; 256];
-    let len = unsafe { GetWindowTextW(window, &mut buffer) }.max(0) as usize;
-    let title = String::from_utf16_lossy(&buffer[..len]);
-    format!("\"{}\" (window_id {})", truncate(&title, 80), window_id(window))
+    format!("\"{}\" (window_id {})", truncate(&window_title(window), 80), window_id(window))
 }
 
-/// The section header of a window that did not answer. Its title comes from
-/// the system, which does not ask the window.
+/// The title as the system has it, without asking the window.
+fn window_title(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetWindowTextW(window, &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+/// The section header of a window that did not answer.
 fn silent_header(window: &WindowInfo) -> String {
-    format!("── window {}: {} — not responding", window.index, describe_window(window.hwnd))
+    let (title, id) = (window_title(window.hwnd), window_id(window.hwnd));
+    format!("── window {}: \"{title}\"  window_id={id} — not responding", window.index)
 }
 
 /// Whether a screen point is on an attached display. The real cursor is
