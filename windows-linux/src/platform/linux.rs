@@ -109,7 +109,7 @@ impl LinuxDesktop {
         // click by coordinate, and a session with no X11 can still read a tree.
         // AT-SPI starts unset and is retried lazily — a bus that appears after
         // process start must not leave accessibility permanently disabled.
-        let x11 = x11rb::connect(None).ok().map(|(conn, screen)| (conn, screen));
+        let x11 = x11rb::connect(None).ok();
         Ok(Self {
             accessibility: None,
             x11,
@@ -142,23 +142,30 @@ impl LinuxDesktop {
         })
     }
 
-    fn proxy<'a>(
-        &'a self,
+    /// Build a proxy for an element; `failed` leads the error when it cannot be.
+    ///
+    /// No property cache: a cached proxy subscribes to PropertiesChanged
+    /// and fetches every property when it is built, two extra bus round
+    /// trips per element for the one property (Name) a read wants.
+    fn build_proxy<'a, P: From<zbus::Proxy<'a>>>(
+        &self,
+        builder: zbus::proxy::Builder<'a, P>,
         element: &ElementRef,
-    ) -> Result<AccessibleProxy<'a>> {
-        let connection = self.bus()?;
-        // No property cache: a cached proxy subscribes to PropertiesChanged
-        // and fetches every property when it is built, two extra bus round
-        // trips per element for the one property (Name) a read wants.
+        failed: &str,
+    ) -> Result<P> {
         block_on(
-            AccessibleProxy::builder(connection.connection())
+            builder
                 .destination(element.bus.clone())
                 .and_then(|builder| builder.path(element.path.clone()))
                 .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build(),
         )
-        .map_err(|error| DesktopError::new(format!("element is gone: {error}")))
+        .map_err(|error| DesktopError::new(format!("{failed}: {error}")))
+    }
+
+    fn proxy<'a>(&'a self, element: &ElementRef) -> Result<AccessibleProxy<'a>> {
+        self.build_proxy(AccessibleProxy::builder(self.bus()?.connection()), element, "element is gone")
     }
 
     /// Resolve an id, rechecking that the element is still what was listed:
@@ -180,30 +187,20 @@ impl LinuxDesktop {
 
     /// A Component proxy for an element, built without a bus round trip.
     fn component(&self, element: &ElementRef) -> Option<atspi::proxy::component::ComponentProxy<'_>> {
-        block_on(
-            atspi::proxy::component::ComponentProxy::builder(self.bus().ok()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .ok()?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .ok()
+        self.build_proxy(
+            atspi::proxy::component::ComponentProxy::builder(self.bus().ok()?.connection()),
+            element,
+            "element has no geometry",
+        ).ok()
     }
 
     /// Screen rectangle centre of an element, via the Component interface.
     fn center(&self, element: &ElementRef) -> Result<(f64, f64)> {
-        let proxy = self.proxy(element)?;
-        let component = block_on(
-            atspi::proxy::component::ComponentProxy::builder(self.bus()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .map_err(|error| DesktopError::new(format!("element has no geometry: {error}")))?;
-        drop(proxy);
+        let component = self.build_proxy(
+            atspi::proxy::component::ComponentProxy::builder(self.bus()?.connection()),
+            element,
+            "element has no geometry",
+        )?;
 
         let extents = block_on(component.get_extents(atspi::CoordType::Screen))
             .map_err(|error| DesktopError::new(format!("could not read bounds: {error}")))?;
@@ -224,15 +221,11 @@ impl LinuxDesktop {
     /// currently holds X11 focus, which under a compositor is not reliably the
     /// element we were asked to type into. This addresses the element directly.
     fn insert_text(&self, element: &ElementRef, text: &str, replace: bool) -> Result<()> {
-        let editable = block_on(
-            atspi::proxy::editable_text::EditableTextProxy::builder(self.bus()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .map_err(|error| DesktopError::new(format!("element is not editable: {error}")))?;
+        let editable = self.build_proxy(
+            atspi::proxy::editable_text::EditableTextProxy::builder(self.bus()?.connection()),
+            element,
+            "element is not editable",
+        )?;
 
         if replace {
             return match block_on(editable.set_text_contents(text)) {
@@ -261,15 +254,11 @@ impl LinuxDesktop {
         &'a self,
         element: &ElementRef,
     ) -> Result<atspi::proxy::text::TextProxy<'a>> {
-        block_on(
-            atspi::proxy::text::TextProxy::builder(self.bus()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
+        self.build_proxy(
+            atspi::proxy::text::TextProxy::builder(self.bus()?.connection()),
+            element,
+            "element exposes no text",
         )
-        .map_err(|error| DesktopError::new(format!("element exposes no text: {error}")))
     }
 
     fn caret_offset(&self, element: &ElementRef) -> Result<i32> {
@@ -297,15 +286,11 @@ impl LinuxDesktop {
     /// Ask the toolkit to focus an element, which also raises its window on most
     /// desktops — the closest portable equivalent to activating an app.
     fn grab_focus(&self, element: &ElementRef) -> Result<bool> {
-        let component = block_on(
-            atspi::proxy::component::ComponentProxy::builder(self.bus()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .map_err(|error| DesktopError::new(format!("element cannot take focus: {error}")))?;
+        let component = self.build_proxy(
+            atspi::proxy::component::ComponentProxy::builder(self.bus()?.connection()),
+            element,
+            "element cannot take focus",
+        )?;
         block_on(component.grab_focus())
             .map_err(|error| DesktopError::new(format!("focus refused: {error}")))
     }
@@ -384,44 +369,6 @@ impl LinuxDesktop {
         Ok(())
     }
 
-    /// Run a click/press accessible action when one is advertised.
-    fn invoke(&self, element: &ElementRef) -> Result<()> {
-        let action = block_on(
-            atspi::proxy::action::ActionProxy::builder(self.bus()?.connection())
-                .destination(element.bus.clone())
-                .and_then(|builder| builder.path(element.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .map_err(|error| DesktopError::new(format!("element exposes no actions: {error}")))?;
-
-        let actions = block_on(action.get_actions()).map_err(|error| {
-            DesktopError::new(format!("could not list element actions: {error}"))
-        })?;
-        let index = actions
-            .iter()
-            .position(|entry| {
-                let name = entry.name.to_lowercase();
-                name == "press"
-                    || name == "click"
-                    || name == "activate"
-                    || name.contains("press")
-                    || name.contains("click")
-            })
-            .ok_or_else(|| {
-                DesktopError::new(
-                    "element exposes no press/click action — use coordinates or set_value",
-                )
-            })?;
-
-        match block_on(action.do_action(index as i32)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(DesktopError::new("the element refused its press action")),
-            Err(error) => Err(DesktopError::new(format!("press failed: {error}"))),
-        }
-    }
-
     /// The keycodes of held modifier keys, in press order.
     fn mod_keycodes(&self, mods: Mods) -> Result<Vec<Keycode>> {
         let mut codes = Vec::new();
@@ -440,7 +387,7 @@ impl LinuxDesktop {
     fn press_keycodes(&self, codes: &[Keycode]) -> Result<()> {
         for (index, code) in codes.iter().enumerate() {
             if let Err(error) = self.key(*code, true) {
-                self.release_keycodes(&codes[..index]);
+                self.release_keycodes(&codes[..=index]);
                 return Err(error);
             }
         }
@@ -478,29 +425,19 @@ impl LinuxDesktop {
     }
 
     fn action_proxy(&self, element: &ElementRef) -> Option<atspi::proxy::action::ActionProxy<'_>> {
-        block_on(
-            atspi::proxy::action::ActionProxy::builder(self.bus().ok()?.connection())
-                .destination(element.bus.clone())
-                .ok()?
-                .path(element.path.clone())
-                .ok()?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .ok()
+        self.build_proxy(
+            atspi::proxy::action::ActionProxy::builder(self.bus().ok()?.connection()),
+            element,
+            "element exposes no actions",
+        ).ok()
     }
 
     fn value_proxy(&self, element: &ElementRef) -> Option<atspi::proxy::value::ValueProxy<'_>> {
-        block_on(
-            atspi::proxy::value::ValueProxy::builder(self.bus().ok()?.connection())
-                .destination(element.bus.clone())
-                .ok()?
-                .path(element.path.clone())
-                .ok()?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .ok()
+        self.build_proxy(
+            atspi::proxy::value::ValueProxy::builder(self.bus().ok()?.connection()),
+            element,
+            "element has no value",
+        ).ok()
     }
 
     /// The element's AT-SPI action names, lower case.
@@ -535,15 +472,11 @@ impl LinuxDesktop {
             bus: parent.name().map(|name| name.to_string()).unwrap_or_else(|| element.bus.clone()),
             path: parent.path().to_string(),
         };
-        let selection = block_on(
-            atspi::proxy::selection::SelectionProxy::builder(self.bus()?.connection())
-                .destination(parent.bus.clone())
-                .and_then(|builder| builder.path(parent.path.clone()))
-                .map_err(|error| DesktopError::new(format!("bad element address: {error}")))?
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .map_err(|_| DesktopError::new("no Selection interface on its list"))?;
+        let selection = self.build_proxy(
+            atspi::proxy::selection::SelectionProxy::builder(self.bus()?.connection()),
+            &parent,
+            "no Selection interface on its list",
+        )?;
         match block_on(selection.select_child(index)) {
             Ok(true) => Ok(format!("selected e{id}")),
             Ok(false) => Err(DesktopError::new(format!("its list refused to select e{id}"))),
@@ -620,6 +553,22 @@ impl LinuxDesktop {
                 .await
                 .unwrap_or(0)
         })
+    }
+
+    /// Raise an app that accessibility does not list, by its X11 window. `why`
+    /// says in the error what accessibility was missing.
+    fn raise_unlisted_app(&self, app: &str, why: &str) -> Result<String> {
+        let pid = apps::resolve_pid(app)?;
+        let name = apps::list_apps()
+            .ok()
+            .and_then(|apps| apps.into_iter().find(|entry| entry.pid == pid).map(|entry| entry.name))
+            .unwrap_or_else(|| app.to_string());
+        match self.raise_x11_window(pid) {
+            Ok(()) => Ok(format!("activated {name} (pid {pid})")),
+            Err(error) => Err(DesktopError::new(format!(
+                "{name} refused focus ({error}) — {why} and no X11 window could be raised"
+            ))),
+        }
     }
 
     /// The process a window says it belongs to (_NET_WM_PID).
@@ -743,27 +692,22 @@ impl LinuxDesktop {
         Ok(None)
     }
 
+    /// Prefer Shift_L, then Shift_R — never send an unshifted key when
+    /// the caller asked for Shift (that types the wrong character).
+    fn shift_keycode(&self, what: &str) -> Result<Keycode> {
+        for keysym in [0xffe1 /* Shift_L */, 0xffe2 /* Shift_R */] {
+            if let Some((code, _)) = self.keycode_for(keysym)? {
+                return Ok(code);
+            }
+        }
+        Err(DesktopError::new(format!(
+            "Shift is required for this {what} but no Shift key is available \
+             on the current keyboard layout"
+        )))
+    }
+
     fn tap_keycode(&self, keycode: Keycode, shift: bool) -> Result<()> {
-        let shift_code = if shift {
-            // Prefer Shift_L, then Shift_R — never send an unshifted key when
-            // the caller asked for Shift (that types the wrong character).
-            Some(
-                match self.keycode_for(0xffe1 /* Shift_L */)? {
-                    Some((code, _)) => code,
-                    None => self
-                        .keycode_for(0xffe2 /* Shift_R */)?
-                        .map(|(code, _)| code)
-                        .ok_or_else(|| {
-                            DesktopError::new(
-                                "Shift is required for this character but no Shift key is available \
-                                 on the current keyboard layout",
-                            )
-                        })?,
-                },
-            )
-        } else {
-            None
-        };
+        let shift_code = if shift { Some(self.shift_keycode("character")?) } else { None };
         if let Some(code) = shift_code {
             self.key(code, true)?;
         }
@@ -814,40 +758,27 @@ impl LinuxDesktop {
                 ))
             })?;
 
-        let replacement = vec![keysym; per];
-        let remap = connection
-            .change_keyboard_mapping(1, scratch, per as u8, &replacement)
-            .map_err(|error| DesktopError::new(format!("could not remap keycode: {error}")))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|error| DesktopError::new(format!("could not remap keycode: {error}")))
-            })
-            .and_then(|()| {
-                connection
-                    .flush()
-                    .map_err(|error| DesktopError::new(format!("X11 flush failed: {error}")))
-            });
-
-        let result = remap.and_then(|()| self.tap_keycode(scratch, false));
+        let set_mapping = |symbol: u32, verb: &str| -> Result<()> {
+            connection
+                .change_keyboard_mapping(1, scratch, per as u8, &vec![symbol; per])
+                .map_err(|error| DesktopError::new(format!("could not {verb} keycode: {error}")))
+                .and_then(|cookie| {
+                    cookie
+                        .check()
+                        .map_err(|error| DesktopError::new(format!("could not {verb} keycode: {error}")))
+                })
+                .and_then(|()| {
+                    connection
+                        .flush()
+                        .map_err(|error| DesktopError::new(format!("X11 flush failed: {error}")))
+                })
+        };
+        let result = set_mapping(keysym, "remap").and_then(|()| self.tap_keycode(scratch, false));
 
         // Always hand the keycode back, even if the tap failed, or the user's
         // keyboard keeps our borrowed mapping. Surface cleanup failures after
         // the tap result so a successful type never leaves a remapped key.
-        let cleared = vec![0u32; per];
-        let restore = connection
-            .change_keyboard_mapping(1, scratch, per as u8, &cleared)
-            .map_err(|error| DesktopError::new(format!("could not restore keycode: {error}")))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|error| DesktopError::new(format!("could not restore keycode: {error}")))
-            })
-            .and_then(|()| {
-                connection
-                    .flush()
-                    .map_err(|error| DesktopError::new(format!("X11 flush failed: {error}")))
-            });
+        let restore = set_mapping(0, "restore");
         match (result, restore) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(tap), _) => Err(tap),
@@ -1098,22 +1029,17 @@ impl LinuxDesktop {
             let name = block_on(proxy.name()).unwrap_or_default();
             // Resolve the a11y bus name to a Unix PID via D-Bus. Application.id
             // is a registry-assigned token, not a process id.
-            let pid = block_on(async {
-                let Ok(dbus) = zbus::fdo::DBusProxy::new(connection.connection()).await else {
-                    return 0u32;
-                };
-                let Ok(bus_name) = zbus::names::BusName::try_from(reference.bus.as_str()) else {
-                    return 0;
-                };
-                dbus.get_connection_unix_process_id(bus_name)
-                    .await
-                    .unwrap_or(0)
-            });
+            let pid = self.pid_for_bus(&reference.bus);
             applications.push((reference, name, pid));
         }
         apps::remember_accessible_names(applications.iter().map(|(_, name, pid)| (*pid, name.clone())).collect());
         Ok(applications)
     }
+}
+
+/// Whether an AT-SPI action name is the one a click stands for.
+fn is_press(name: &str) -> bool {
+    name == "activate" || name.contains("press") || name.contains("click")
 }
 
 /// Prefer PID when the query is numeric, then an exact AT-SPI name match;
@@ -1206,9 +1132,6 @@ fn point_in_x11_window_for_pid(pid: u32, x: f64, y: f64) -> bool {
         };
         let width = window.width().unwrap_or(0);
         let height = window.height().unwrap_or(0);
-        if width == 0 || height == 0 {
-            continue;
-        }
         if xi >= wx && xi < wx + width as i32 && yi >= wy && yi < wy + height as i32 {
             return true;
         }
@@ -1233,11 +1156,7 @@ fn largest_window_id_for_pid(pid: u32) -> Result<u32> {
         let height = window.height().unwrap_or(0);
         // Prefer real geometry; minimized windows may report 0×0 — still keep as fallback.
         let minimized = window.is_minimized().unwrap_or(false);
-        let area = if width == 0 || height == 0 {
-            0
-        } else {
-            width.saturating_mul(height)
-        };
+        let area = width.saturating_mul(height);
         let Ok(id) = window.id() else {
             continue;
         };
@@ -1499,22 +1418,7 @@ impl Desktop for LinuxDesktop {
             Err(_) => {
                 // list_apps can still enumerate X11 windows when AT-SPI is down;
                 // activate those via EWMH instead of failing on the missing bus.
-                let pid = apps::resolve_pid(app)?;
-                let name = apps::list_apps()
-                    .ok()
-                    .and_then(|apps| {
-                        apps.into_iter()
-                            .find(|entry| entry.pid == pid)
-                            .map(|entry| entry.name)
-                    })
-                    .unwrap_or_else(|| app.to_string());
-                return match self.raise_x11_window(pid) {
-                    Ok(()) => Ok(format!("activated {name} (pid {pid})")),
-                    Err(error) => Err(DesktopError::new(format!(
-                        "{name} refused focus ({error}) — accessibility is unavailable and no \
-                         X11 window could be raised"
-                    ))),
-                };
+                return self.raise_unlisted_app(app, "accessibility is unavailable");
             }
         };
         let (reference, name, a11y_pid) = match match_application(&applications, app) {
@@ -1525,37 +1429,12 @@ impl Desktop for LinuxDesktop {
                 if error.0.contains("matches several") {
                     return Err(error);
                 }
-                let pid = apps::resolve_pid(app)?;
-                let name = apps::list_apps()
-                    .ok()
-                    .and_then(|apps| {
-                        apps.into_iter()
-                            .find(|entry| entry.pid == pid)
-                            .map(|entry| entry.name)
-                    })
-                    .unwrap_or_else(|| app.to_string());
-                return match self.raise_x11_window(pid) {
-                    Ok(()) => Ok(format!("activated {name} (pid {pid})")),
-                    Err(raise_error) => Err(DesktopError::new(format!(
-                        "{name} refused focus ({raise_error}) — no AT-SPI match and no X11 window \
-                         could be raised"
-                    ))),
-                };
+                return self.raise_unlisted_app(app, "no AT-SPI match");
             }
         };
 
         // The application object itself cannot take focus; its first frame can.
-        let frames = {
-            match self.proxy(&reference) {
-                Ok(proxy) => block_on(proxy.get_children()).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            }
-        };
-        for frame in frames {
-            let child = ElementRef {
-                bus: frame.name().map(|name| name.to_string()).unwrap_or_default(),
-                path: frame.path().to_string(),
-            };
+        for child in self.children_of(&reference) {
             if self.grab_focus(&child).unwrap_or(false) {
                 return Ok(format!("activated {name}"));
             }
@@ -1613,7 +1492,7 @@ impl Desktop for LinuxDesktop {
                         AgentCursor::shared().press(x, y);
                     }
                 }
-                if self.invoke(&reference).is_ok() {
+                if matches!(self.run_named_action(&reference, is_press), Some(Ok(()))) {
                     return Ok(format!("pressed e{id}"));
                 }
             }
@@ -1634,14 +1513,7 @@ impl Desktop for LinuxDesktop {
         for _ in 0..click_count.max(1) {
             self.tap_button(BUTTON_LEFT)?;
         }
-        Ok(format!(
-            "clicked at ({x:.0}, {y:.0}) via cursor{}",
-            if click_count > 1 {
-                format!(" x{click_count}")
-            } else {
-                String::new()
-            }
-        ))
+        Ok(format!("clicked at ({x:.0}, {y:.0}) via cursor{}", count_suffix(click_count)))
     }
 
     fn right_click(&mut self, target: Point) -> Result<String> {
@@ -1737,9 +1609,6 @@ impl Desktop for LinuxDesktop {
     }
 
     fn drag_with(&mut self, from: Point, to: Point, mods: Mods) -> Result<String> {
-        if mods.is_empty() {
-            return self.drag(from, to);
-        }
         let codes = self.mod_keycodes(mods)?;
         self.press_keycodes(&codes)?;
         let dragged = self.drag(from, to);
@@ -1748,9 +1617,6 @@ impl Desktop for LinuxDesktop {
     }
 
     fn scroll_with(&mut self, direction: ScrollDirection, amount: i32, element: Option<u32>, mods: Mods) -> Result<String> {
-        if mods.is_empty() {
-            return self.scroll(direction, amount, element);
-        }
         let codes = self.mod_keycodes(mods)?;
         self.press_keycodes(&codes)?;
         let scrolled = self.scroll(direction, amount, element);
@@ -1765,7 +1631,6 @@ impl Desktop for LinuxDesktop {
         let role_name = format!("{role:?}");
         let names = self.action_names(&reference);
         let has = |test: &dyn Fn(&str) -> bool| names.iter().any(|name| test(name));
-        let pressable = |name: &str| name == "press" || name == "click" || name == "activate" || name.contains("press") || name.contains("click");
         let toggleable = matches!(role, Role::CheckBox | Role::ToggleButton | Role::RadioButton | Role::CheckMenuItem | Role::RadioMenuItem);
         let expander = |name: &str| name.contains("expand") || name == "open";
         let collapser = |name: &str| name.contains("collapse") || name.contains("contract") || name == "close";
@@ -1780,16 +1645,16 @@ impl Desktop for LinuxDesktop {
         // A row picked through its table or list's Selection interface.
         let selectable_row = matches!(role, Role::TableCell | Role::ListItem | Role::TreeItem | Role::PageTab | Role::TableRow);
         let mut supported = Vec::new();
-        if has(&pressable) {
+        if has(&is_press) {
             supported.push(ElementAction::Press);
         }
-        if has(&|name| name.contains("toggle")) || (toggleable && has(&pressable)) {
+        if has(&|name| name.contains("toggle")) || (toggleable && has(&is_press)) {
             supported.push(ElementAction::Toggle);
         }
-        if has(&expander) || (expandable && has(&pressable)) {
+        if has(&expander) || (expandable && has(&is_press)) {
             supported.push(ElementAction::Expand);
         }
-        if has(&collapser) || (expandable && has(&pressable)) {
+        if has(&collapser) || (expandable && has(&is_press)) {
             supported.push(ElementAction::Collapse);
         }
         if has(&menu) {
@@ -1810,12 +1675,12 @@ impl Desktop for LinuxDesktop {
             }
         };
         match action {
-            ElementAction::Press => run(&pressable),
+            ElementAction::Press => run(&is_press),
             ElementAction::Toggle => {
                 if has(&|name| name.contains("toggle")) {
                     run(&|name: &str| name.contains("toggle"))
                 } else if toggleable {
-                    run(&pressable)
+                    run(&is_press)
                 } else {
                     Err(unsupported())
                 }
@@ -1827,7 +1692,7 @@ impl Desktop for LinuxDesktop {
                 if expanded == want {
                     return Ok(format!("e{id} is already {}", if want { "expanded" } else { "collapsed" }));
                 }
-                match self.run_named_action(&reference, pressable) {
+                match self.run_named_action(&reference, is_press) {
                     Some(Ok(())) => {}
                     Some(Err(error)) => return Err(error),
                     None => return Err(unsupported()),
@@ -1904,7 +1769,6 @@ impl Desktop for LinuxDesktop {
                 "{label} exposes no menu bar to accessibility — use press_key with the item's keyboard shortcut, or click it"
             ))
         })?;
-        let pressable = |name: &str| name == "press" || name == "click" || name == "activate" || name.contains("press") || name.contains("click");
         for (index, wanted) in path.iter().enumerate() {
             // A GTK menu lists its items under a Menu child of the item.
             let mut items: Vec<ElementRef> = Vec::new();
@@ -1933,7 +1797,7 @@ impl Desktop for LinuxDesktop {
                 return Err(DesktopError::new(format!("\"{title}\" is disabled right now — nothing was chosen")));
             }
             if index + 1 == path.len() {
-                return match self.run_named_action(&item, pressable) {
+                return match self.run_named_action(&item, is_press) {
                     Some(Ok(())) => Ok(format!("chose {}", menu_trail(path))),
                     Some(Err(error)) => Err(error),
                     None => Err(DesktopError::new(format!("\"{title}\" has no action to choose it"))),
@@ -1941,7 +1805,7 @@ impl Desktop for LinuxDesktop {
             }
             // Submenus usually list their items while closed; open one that does not.
             if self.children_of(&item).is_empty() {
-                if let Some(Err(error)) = self.run_named_action(&item, pressable) {
+                if let Some(Err(error)) = self.run_named_action(&item, is_press) {
                     return Err(error);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
@@ -2062,39 +1926,14 @@ impl Desktop for LinuxDesktop {
             held.push(code);
         }
         if needs_shift {
-            let shift = match self.keycode_for(0xffe1 /* Shift_L */)? {
-                Some((code, _)) => code,
-                None => self
-                    .keycode_for(0xffe2 /* Shift_R */)?
-                    .map(|(code, _)| code)
-                    .ok_or_else(|| {
-                        DesktopError::new(
-                            "Shift is required for this key but no Shift key is available \
-                             on the current keyboard layout",
-                        )
-                    })?,
-            };
-            held.push(shift);
+            held.push(self.shift_keycode("key")?);
         }
 
-        let press_modifiers = (|| -> Result<()> {
-            for code in &held {
-                self.key(*code, true)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = press_modifiers {
-            for code in held.iter().rev() {
-                let _ = self.key(*code, false);
-            }
-            return Err(error);
-        }
+        self.press_keycodes(&held)?;
         let tapped = self.key(keycode, true).and_then(|()| self.key(keycode, false));
         // Release modifiers even if the tap failed, or the session is left with
         // ctrl stuck down.
-        for code in held.iter().rev() {
-            let _ = self.key(*code, false);
-        }
+        self.release_keycodes(&held);
         tapped?;
 
         Ok(if modifiers.is_empty() {

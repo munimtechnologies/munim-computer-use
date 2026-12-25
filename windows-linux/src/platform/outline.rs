@@ -80,8 +80,7 @@ impl Bounds {
         if shared <= 0.0 {
             return 0.0;
         }
-        let total = self.width * self.height + other.width * other.height - shared;
-        if total <= 0.0 { 0.0 } else { shared / total }
+        shared / (self.width * self.height + other.width * other.height - shared)
     }
 }
 
@@ -319,7 +318,7 @@ fn ocr_fold(text: &str) -> String {
         .chars()
         .map(|character| match character {
             'o' => '0',
-            'i' | 'l' | '|' => '1',
+            'i' | 'l' => '1',
             other => other,
         })
         .collect()

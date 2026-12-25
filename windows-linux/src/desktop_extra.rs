@@ -231,12 +231,8 @@ pub fn unsupported_action(action: ElementAction, id: u32, role: &str, name: &str
 
 /// A menu title as invoke_menu compares it: trimmed, lower case, without a
 /// trailing ellipsis, without an `&` access-key marker or a tab-separated
-/// shortcut ("&Save\tCtrl+S" is "save").
-pub fn menu_key(title: &str) -> String {
-    key_of(title, true)
-}
-
-/// `menu_key` for what the agent asked for: an `&` there is a real ampersand.
+/// shortcut ("&Save\tCtrl+S" is "save"). `access_keys` is false for what the
+/// agent asked for: an `&` there is a real ampersand.
 fn key_of(title: &str, access_keys: bool) -> String {
     let title = title.split('\t').next().unwrap_or(title);
     let mut text = String::with_capacity(title.len());
@@ -259,7 +255,7 @@ fn key_of(title: &str, access_keys: bool) -> String {
 
 /// Whether a menu item's title is the one asked for.
 pub fn menu_matches(title: &str, wanted: &str) -> bool {
-    let key = menu_key(title);
+    let key = key_of(title, true);
     !key.is_empty() && key == key_of(wanted, false)
 }
 
@@ -349,8 +345,7 @@ pub fn window_matches_app(row: &WindowRow, query: &str) -> bool {
     }
     let wanted = query.to_lowercase();
     let name = row.app.to_lowercase();
-    name == wanted
-        || row.app_id == wanted
+    row.app_id == wanted
         || name.contains(&wanted)
         || crate::apps::accessible_name(row.pid).is_some_and(|shown| shown.to_lowercase().contains(&wanted))
 }
@@ -486,7 +481,7 @@ pub fn window_rows() -> Result<Vec<WindowRow>> {
         let app = window
             .app_name()
             .ok()
-            .map(|name| crate::apps::readable_name(&name))
+            .map(|name| crate::apps::readable_app_name(&name))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("pid {pid}"));
         rows.push(WindowRow {

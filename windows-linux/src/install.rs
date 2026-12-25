@@ -124,7 +124,6 @@ fn claimed_by_another_host(existing: Option<&str>, wrapper: &Path) -> bool {
     let Some(path) = existing
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .and_then(|manifest| manifest.get("path").and_then(Value::as_str).map(PathBuf::from))
-        .filter(|path| !path.as_os_str().is_empty())
     else {
         return false;
     };
@@ -234,7 +233,8 @@ fn register(
             let key = format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{name}");
             if index > 0 {
                 // The registry names the manifest file; another app's lives elsewhere.
-                let existing = registered_manifest(&key)
+                let existing = registry_default(&key, None)
+                    .map(PathBuf::from)
                     .filter(|current| current.as_path() != path.as_path())
                     .and_then(|current| std::fs::read_to_string(current).ok());
                 if claimed_by_another_host(existing.as_deref(), wrapper) {
@@ -256,12 +256,6 @@ fn register(
         }
     }
     Ok(registered)
-}
-
-/// The manifest path a host key's default value points at, if any.
-#[cfg(windows)]
-fn registered_manifest(key: &str) -> Option<PathBuf> {
-    registry_default(key, None).map(PathBuf::from)
 }
 
 /// A key's default string value, read through `view` ("32" or "64") when

@@ -17,11 +17,11 @@ pub enum TypedCheck {
     Verified,
     /// The field could be read and does not hold the text. Lengths in
     /// characters, line breaks not counted.
-    Incomplete { before: usize, after: usize, sent: usize },
+    Incomplete { before: usize, after: usize },
     /// The field holds the typed text and more that was neither typed nor
     /// there before: an autocomplete (Chrome's address bar, a search box)
     /// finished it (#69). Pressing Return would use the completed value.
-    Completed { before: usize, after: usize, sent: usize },
+    Completed { before: usize, after: usize },
     /// Nothing to compare against; the reason says why.
     Unverified(&'static str),
 }
@@ -55,13 +55,13 @@ pub fn check_typed(text: &str, before: Option<&str>, after: Option<&str>) -> Typ
         let already = before.as_deref().is_some_and(|b| b.contains(&wanted));
         if !already || after_len >= before_len + sent {
             if !explained(&wanted, before.as_deref(), &after) {
-                return TypedCheck::Completed { before: before_len, after: after_len, sent };
+                return TypedCheck::Completed { before: before_len, after: after_len };
             }
             return TypedCheck::Verified;
         }
         return TypedCheck::Unverified("the field already held this text");
     }
-    TypedCheck::Incomplete { before: before_len, after: after_len, sent }
+    TypedCheck::Incomplete { before: before_len, after: after_len }
 }
 
 /// Whether everything in `after` besides the typed text was already in the
@@ -86,10 +86,10 @@ pub fn describe_typed(sent: usize, target: &str, check: &TypedCheck) -> String {
         TypedCheck::Unverified(why) => format!(
             "sent {sent} characters as keystrokes{into}; not read back ({why}), so check the field if it matters"
         ),
-        TypedCheck::Completed { before, after, .. } => format!(
+        TypedCheck::Completed { before, after } => format!(
             "typed {sent} characters{into}, but the field now holds {after} characters (had {before}): text that was              not typed was added around them, as an autocomplete does (a browser address bar or a search box completing              the entry). Return would act on the completed value. Look at the field first: press Delete to drop a              selected completion, or use set_value to put exactly this text in it."
         ),
-        TypedCheck::Incomplete { before, after, .. } => format!(
+        TypedCheck::Incomplete { before, after } => format!(
             "INCOMPLETE: sent {sent} characters as keystrokes{into}, but the field does not hold them — it has {after} \
              characters (had {before}). Keystrokes were dropped, the app changed the text or acted on a Return, or \
              it reports its content late. Look at the field before going on. Do not type the text again on top of what arrived: set_value \
@@ -125,7 +125,7 @@ mod tests {
         let note: String = "Long multiline note, ".repeat(11) + "and the end";
         let arrived: String = note.chars().take(165).collect();
         let check = check_typed(&note, Some(""), Some(&arrived));
-        assert_eq!(check, TypedCheck::Incomplete { before: 0, after: 165, sent: note.chars().count() });
+        assert_eq!(check, TypedCheck::Incomplete { before: 0, after: 165 });
         let message = describe_typed(note.chars().count(), "\"LinkedIn\" (chrome)", &check);
         assert!(message.starts_with("INCOMPLETE: sent 242 characters"), "{message}");
         assert!(message.contains("it has 165 characters (had 0)"), "{message}");
@@ -138,7 +138,7 @@ mod tests {
         let url = "https://fathom.video/calls/48213";
         let old = "https://example.com/inbox";
         let check = check_typed(url, Some(old), Some("https://fathom.video/calls/482137790"));
-        assert_eq!(check, TypedCheck::Completed { before: 25, after: 36, sent: 32 });
+        assert_eq!(check, TypedCheck::Completed { before: 25, after: 36 });
         let message = describe_typed(32, "\"Fathom\" (chrome)", &check);
         assert!(message.starts_with("typed 32 characters into \"Fathom\" (chrome), but the field now holds 36"), "{message}");
         assert!(!message.contains("fathom.video"), "the field's content must not reach the message: {message}");

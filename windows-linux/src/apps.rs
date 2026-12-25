@@ -98,12 +98,7 @@ fn grouped_windows() -> Result<Vec<Group>> {
 /// executable's full path when it cannot read that, as for packaged apps under
 /// `C:\Program Files\WindowsApps` (Notepad, Terminal). A path is no name to
 /// ask for an app by, so keep its file name without the `.exe`.
-/// An app's display name from what xcap reports (see `readable_app_name`).
-pub fn readable_name(name: &str) -> String {
-    readable_app_name(name)
-}
-
-fn readable_app_name(name: &str) -> String {
+pub fn readable_app_name(name: &str) -> String {
     let name = name.trim();
     if !name.contains(['\\', '/']) {
         return name.to_string();
@@ -116,20 +111,17 @@ fn readable_app_name(name: &str) -> String {
 }
 
 pub fn list_apps() -> Result<Vec<AppInfo>> {
-    Ok(grouped_windows()
-        .map(|groups| {
-            groups
-                .into_iter()
-                .map(|group| AppInfo {
-                    id: group.name.to_lowercase().replace(' ', "-"),
-                    name: group.name,
-                    pid: group.pid,
-                    windows: group.windows,
-                    frontmost: group.focused,
-                    title: group.title,
-                })
-                .collect()
-        })?)
+    Ok(grouped_windows()?
+        .into_iter()
+        .map(|group| AppInfo {
+            id: group.name.to_lowercase().replace(' ', "-"),
+            name: group.name,
+            pid: group.pid,
+            windows: group.windows,
+            frontmost: group.focused,
+            title: group.title,
+        })
+        .collect())
 }
 
 /// Resolve an app query to a pid.

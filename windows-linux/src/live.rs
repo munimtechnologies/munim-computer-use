@@ -42,7 +42,6 @@ pub enum LiveFrame {
 pub enum LiveError {
     /// No live path for this display; the caller takes an ordinary screenshot.
     Unsupported,
-    #[cfg_attr(not(windows), allow(dead_code))]
     Failed(String),
 }
 
