@@ -109,6 +109,33 @@ const pages = {
   "/stencil": `<title>Recording</title><style>call-page{visibility:hidden}.hydrated{visibility:inherit}</style>
     <call-page><h1>Weekly sync</h1><button>Rename</button></call-page>
     <script>requestAnimationFrame(() => document.querySelector('call-page').classList.add('hydrated'));</script>`,
+  // A click presses as soon as the pointer is seen over its target, before the
+  // page's own hover handlers have run: what they do must still come first.
+  "/hoverclick": `<title>Hover then click</title><style>
+      body > * { position: absolute } #row { left: 10px; top: 10px; padding: 10px }
+      #del { opacity: 0 } #row:hover #del { opacity: 1 }
+    </style>
+    <div id="row">Row <button id="del">Delete row</button></div>
+    <button id="mover" style="left:10px;top:80px">Runaway</button>
+    <button id="victim" style="left:10px;top:120px">Covered on hover</button>
+    <button id="menu" style="left:10px;top:160px">Products</button><button id="item" style="left:120px;top:160px" hidden>Laptops</button>
+    <button id="late" style="left:10px;top:200px">Save</button>
+    <button id="ask" style="left:10px;top:240px">Ask</button><script>
+    window.got = [];
+    const byId = (id) => document.getElementById(id);
+    addEventListener('click', (e) => got.push([e.target.id, e.isTrusted]), true);
+    byId('mover').onmouseover = () => { byId('mover').style.left = '400px'; };
+    byId('victim').onmouseover = () => {
+      const cover = document.createElement('div');
+      cover.id = 'cover';
+      cover.style.cssText = 'position:fixed;left:0;top:115px;width:300px;height:35px;background:#fff';
+      document.body.append(cover);
+      setTimeout(() => cover.remove(), 1500);
+    };
+    byId('menu').onmouseover = () => { byId('item').hidden = false; };
+    byId('late').onclick = () => requestAnimationFrame(() => { byId('late').textContent = 'Saved'; });
+    byId('ask').onclick = () => { confirm('Really?'); };
+  </script>`,
   // Issue #42: a menu that, like Gmail's, opens only for a press that carries
   // the left button's state. Every press event is logged with its metadata.
   "/press": `<title>Press</title><button id="more" aria-label="More message options">More</button>
@@ -1281,6 +1308,35 @@ check("browser_hover opens hover menus with real pointer movement and presses no
   assert.match(menu, /readiness: met/, menu);
   assert.match(menu, /a "Laptops"/, menu);
   await ok("browser_close_tab", { tab_id: chooseTab });
+});
+
+check("a click still lets the page's hover handlers run first, and what follows sees its result", async () => {
+  const atHover = (url) => url === `${base}/hoverclick`;
+  const hoverTab = Number(/tab_id=(\d+)/.exec(await ok("browser_open_tab", { url: `${base}/hoverclick` }))[1]);
+  await sleep(500);
+  const snapshot = await ok("browser_snapshot", { tab_id: hoverTab });
+  const click = async (name, from = snapshot) => {
+    await evaluateIn(atHover, "got.length = 0");
+    const text = await ok("browser_click", { tab_id: hoverTab, index: indexOf(from, `button "${name}"`) });
+    return { text, got: await evaluateIn(atHover, "got") };
+  };
+  const last = (clicked) => clicked.got.at(-1)?.[0];
+  if (/button "Delete row"/.test(snapshot)) assert.deepEqual((await click("Delete row")).got, [["del", true]]);
+  // Moved or covered by its own hover: the press that misses is told from one that landed.
+  for (const [name, id] of [["Runaway", "mover"], ["Covered on hover", "victim"]]) {
+    const clicked = await click(name);
+    assert.match(clicked.text, /as page events \(real input did not reach it\)/, name);
+    assert.equal(last(clicked), id, name);
+  }
+  assert.equal(last(await click("Products")), "menu");
+  const opened = await ok("browser_snapshot", { tab_id: hoverTab });
+  assert.deepEqual((await click("Laptops", opened)).got, [["item", true]], "the item its hover revealed");
+  await ok("browser_click", { tab_id: hoverTab, index: indexOf(opened, 'button "Save"') });
+  assert.match(await ok("browser_snapshot", { tab_id: hoverTab }), /button "Saved"/, "a snapshot right after the click is too early");
+  const asked = await ok("browser_click", { tab_id: hoverTab, index: indexOf(opened, 'button "Ask"') });
+  assert.match(asked, /^clicked in tab \d+ .*Really\?/s, "a dialog the click opened is the click's result");
+  await ok("browser_handle_dialog", { tab_id: hoverTab, action: "accept" });
+  await ok("browser_close_tab", { tab_id: hoverTab });
 });
 
 // Headless Chrome reports every tab hidden, the front one too, so only a
