@@ -46,16 +46,41 @@ pub enum Meaning {
     Ignored,
 }
 
-/// Whole utterances that stop the agent, as `plain` writes them.
-const STOP: [&str; 24] = [
-    "stop", "stop it", "stop that", "stop now", "please stop", "stop please", "cancel", "cancel that",
-    "stopp", "halt", "anhalten", "abbrechen", "para", "detente", "alto", "cancela", "arrête", "arrêtez", "annule",
-    "止めて", "ストップ", "停止", "停", "取消",
+/// Whole utterances that stop the agent, as `plain` writes them, by language.
+const STOP: [(&str, &[&str]); 6] = [
+    ("en", &["stop", "stop it", "stop that", "stop now", "cancel", "cancel that"]),
+    ("de", &["stopp", "halt", "anhalten", "abbrechen"]),
+    ("es", &["para", "detente", "alto", "cancela"]),
+    ("fr", &["arrête", "arrêtez", "annule"]),
+    ("ja", &["止めて", "ストップ"]),
+    ("zh", &["停止", "停", "取消"]),
 ];
-const OFF: [&str; 8] = [
-    "stop listening", "stop voice control", "turn off voice control", "voice control off", "end voice control",
-    "nicht mehr zuhören", "deja de escuchar", "arrête d'écouter",
+/// The same for closing the microphone.
+const OFF: [(&str, &[&str]); 4] = [
+    ("en", &["stop listening", "stop voice control", "turn off voice control", "voice control off", "end voice control"]),
+    ("de", &["nicht mehr zuhören"]),
+    ("es", &["deja de escuchar"]),
+    ("fr", &["arrête d'écouter"]),
 ];
+/// Words people put around "stop", and "to", which recognizers hear before it.
+const AROUND: [&str; 13] = ["to", "uh", "um", "oh", "ok", "okay", "no", "please", "hey", "now", "just", "wait", "and"];
+
+/// Whether `said` is one of `phrases` in any language, give or take `AROUND`.
+fn is_one_of(said: &str, phrases: &[(&str, &[&str])]) -> bool {
+    let known = |said: &str| phrases.iter().any(|(_, phrases)| phrases.contains(&said));
+    let around = |word: &&str| AROUND.contains(word);
+    let words: Vec<&str> = said.split(' ').skip_while(around).collect();
+    let end = words.iter().rposition(|word| !around(word)).map_or(0, |last| last + 1);
+    known(said) || known(&words[..end].join(" "))
+}
+
+/// The phrases the recogniser should listen for by name: heard as plain
+/// dictation, a short "stop" is often taken for something else.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn commands() -> String {
+    let lines = STOP.iter().chain(&OFF).map(|(language, phrases)| format!("{language}:{}", phrases.join("|")));
+    lines.collect::<Vec<_>>().join("\n")
+}
 
 /// Lower case, without punctuation around words or doubled spaces.
 fn plain(text: &str) -> String {
@@ -77,10 +102,10 @@ pub fn understand(text: &str, wake: Option<&str>) -> (Meaning, String) {
         (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim_start())
     });
     let command = after_wake.unwrap_or(&said);
-    if OFF.contains(&command) {
+    if is_one_of(command, &OFF) {
         return (Meaning::Off, text.trim().to_string());
     }
-    if STOP.contains(&command) {
+    if is_one_of(command, &STOP) {
         return (Meaning::Stop, text.trim().to_string());
     }
     match (&wake, after_wake) {
@@ -346,7 +371,7 @@ public static class Mcu {
   static readonly ManualResetEvent Idle = new ManualResetEvent(true);
   static volatile bool muted;
   static void Say(string line) { lock (Out) { Out.WriteLine(line.Replace("\r", " ").Replace("\n", " ")); } }
-  public static int Run(string language, string file) {
+  public static int Run(string language, string file, string commands) {
     var all = SpeechRecognitionEngine.InstalledRecognizers();
     if (all.Count == 0) { Say("END:no speech recognizer is installed (Settings > Time & language > Speech adds one)"); return 3; }
     RecognizerInfo info = null;
@@ -357,6 +382,13 @@ public static class Mcu {
     if (info == null) info = all.FirstOrDefault(r => r.Culture.Name == CultureInfo.CurrentUICulture.Name) ?? all[0];
     var engine = new SpeechRecognitionEngine(info);
     engine.LoadGrammar(new DictationGrammar());
+    var phrases = commands.Split('\n').Select(l => l.Split(new[] { ':' }, 2))
+      .Where(l => l.Length == 2 && l[0] == info.Culture.TwoLetterISOLanguageName).SelectMany(l => l[1].Split('|')).ToArray();
+    if (phrases.Length > 0) {
+      try {
+        engine.LoadGrammar(new Grammar(new GrammarBuilder(new Choices(phrases)) { Culture = info.Culture }) { Priority = 127 });
+      } catch (Exception) { /* dictation still hears them, less surely */ }
+    }
     engine.InitialSilenceTimeout = TimeSpan.Zero;
     engine.BabbleTimeout = TimeSpan.Zero;
     engine.EndSilenceTimeout = TimeSpan.FromSeconds(0.8);
@@ -389,7 +421,7 @@ public static class Mcu {
   }
 }
 '@
-exit [Mcu]::Run([string]$env:MCU_LANG, [string]$env:MCU_FILE)
+exit [Mcu]::Run([string]$env:MCU_LANG, [string]$env:MCU_FILE, [string]$env:MCU_COMMANDS)
 "#;
 
     /// Starts the child for `session` and waits until it hears. Returns the
@@ -400,6 +432,7 @@ exit [Mcu]::Run([string]$env:MCU_LANG, [string]$env:MCU_FILE)
             .env("MCU_LANG", language.unwrap_or_default())
             // A recording in place of the microphone, for tests.
             .env("MCU_FILE", crate::identity::env_var("VOICE_FILE").unwrap_or_default())
+            .env("MCU_COMMANDS", super::commands())
             // CREATE_NO_WINDOW
             .creation_flags(0x0800_0000)
             .stdin(Stdio::piped())
@@ -463,15 +496,25 @@ mod tests {
 
     #[test]
     fn only_a_whole_utterance_stops() {
-        for said in ["Stop", "stop.", " STOP it! ", "Cancel that", "Halt", "arrête"] {
+        for said in ["Stop", "stop.", " STOP it! ", "Cancel that", "Halt", "arrête", "to stop", "okay, stop please", "No, stop now!", "wait stop"] {
             assert_eq!(understand(said, None).0, Meaning::Stop, "{said}");
         }
-        for said in ["stop the music", "click the stop button", "cancel my meeting", "open the calculator"] {
+        for said in ["stop the music", "click the stop button", "cancel my meeting", "open the calculator", "no", "to", "okay go", "do not stop"] {
             assert_eq!(understand(said, None), (Meaning::Words, said.to_string()));
         }
-        for said in ["Stop listening.", "turn off voice control"] {
+        for said in ["Stop listening.", "to stop listening", "turn off voice control"] {
             assert_eq!(understand(said, None).0, Meaning::Off, "{said}");
         }
+    }
+
+    #[test]
+    fn the_recogniser_gets_every_stop_phrase_of_its_language() {
+        let commands = commands();
+        let english: Vec<&str> = commands.lines().filter_map(|line| line.strip_prefix("en:")).flat_map(|line| line.split('|')).collect();
+        for said in ["stop", "cancel that", "stop listening"] {
+            assert!(english.contains(&said), "{commands}");
+        }
+        assert!(!english.contains(&"halt"));
     }
 
     #[test]

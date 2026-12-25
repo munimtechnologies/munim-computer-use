@@ -35,14 +35,26 @@ enum SpokenMeaning: Equatable {
 enum Spoken {
     /// Whole utterances that stop the agent, as `plain` writes them.
     static let stop: Set<String> = [
-        "stop", "stop it", "stop that", "stop now", "please stop", "stop please", "cancel", "cancel that",
+        "stop", "stop it", "stop that", "stop now", "cancel", "cancel that",
         "stopp", "halt", "anhalten", "abbrechen", "para", "detente", "alto", "cancela", "arrête", "arrêtez", "annule",
         "止めて", "ストップ", "停止", "停", "取消",
     ]
+    /// The same for closing the microphone.
     static let off: Set<String> = [
         "stop listening", "stop voice control", "turn off voice control", "voice control off", "end voice control",
         "nicht mehr zuhören", "deja de escuchar", "arrête d'écouter",
     ]
+    /// Words people put around "stop", and "to", which recognizers hear before it.
+    static let around: Set<String> = ["to", "uh", "um", "oh", "ok", "okay", "no", "please", "hey", "now", "just", "wait", "and"]
+
+    /// Whether `said` is one of `phrases`, give or take `around`.
+    static func isOne(_ said: String, of phrases: Set<String>) -> Bool {
+        if phrases.contains(said) { return true }
+        var words = said.split(separator: " ").map(String.init)[...]
+        while let first = words.first, around.contains(first) { words.removeFirst() }
+        while let last = words.last, around.contains(last) { words.removeLast() }
+        return phrases.contains(words.joined(separator: " "))
+    }
 
     /// Lower case, without punctuation around words or doubled spaces.
     static func plain(_ text: String) -> String {
@@ -64,8 +76,8 @@ enum Spoken {
         }
         let command = afterWake ?? said
         let whole = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if off.contains(command) { return (.off, whole) }
-        if stop.contains(command) { return (.stop, whole) }
+        if isOne(command, of: off) { return (.off, whole) }
+        if isOne(command, of: stop) { return (.stop, whole) }
         guard let wake else { return (.words, whole) }
         guard let afterWake, !afterWake.isEmpty else { return (.ignored, "") }
         // As it was said, minus as many words as the wake word has.
@@ -283,6 +295,8 @@ final class VoiceControl: @unchecked Sendable {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = true
+        // Heard as plain dictation, a short "stop" is easily taken for something else.
+        request.contextualStrings = Array(Spoken.stop.union(Spoken.off))
         self.request = request
         let mine = utterance
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
