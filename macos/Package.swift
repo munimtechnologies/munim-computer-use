@@ -2,8 +2,7 @@
 import PackageDescription
 
 // Desktop control MCP server. macOS only: it talks to the Accessibility API,
-// which has no counterpart on other platforms, so the build is gated on darwin
-// by the desktop artifact script rather than by a runtime check here.
+// which has no counterpart on other platforms.
 let package = Package(
   name: "munim-computer-use",
   // macOS 14 for SCScreenshotManager, which replaces the deprecated

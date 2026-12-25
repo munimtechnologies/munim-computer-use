@@ -138,11 +138,6 @@ final class WindowParking: @unchecked Sendable {
         return nil
     }
 
-    /// Note an action on the parked app, which keeps it parked a while longer.
-    func touch(_ pid: pid_t) {
-        lock.withLock { if self.pid == pid { lastUse = Date() } }
-    }
-
     /// Minimize or hide again, then move the windows back while out of sight.
     func restore() {
         lock.withLock { restoreLocked() }

@@ -150,10 +150,7 @@ func dialogLabel(_ role: String, _ name: String?, in window: String? = nil) -> S
 /// The dialog note naming the dialogs that scoped the outline (#44), worded as
 /// the Rust server's `dialog_note`.
 func dialogNote(_ names: [String]) -> String {
-    if names.isEmpty {
-        return "note: a dialog is open — only its controls are listed; dismiss it (for example with Escape) to reach the window behind"
-    }
-    return "note: a dialog is open — only its controls are listed: \(names.joined(separator: ", ")); "
+    "note: a dialog is open — only its controls are listed: \(names.joined(separator: ", ")); "
         + "dismiss it (for example with Escape) to reach the window behind"
 }
 
@@ -295,7 +292,7 @@ final class OutlineWalk {
         }
         if controlRoles.contains(role), facts.enabled != false,
            !(facts.subrole.map { windowControlSubroles.contains($0) } ?? false),
-           textInputRoles.contains(role) || (label != nil && (isInteractive || !actions.isEmpty))
+           textInputRoles.contains(role) || (label != nil && isInteractive)
         {
             appControls += 1
         }

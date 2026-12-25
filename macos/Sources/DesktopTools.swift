@@ -87,13 +87,16 @@ func axSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
     return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
 }
 
+/// The portable actions, in the tool schema's order: both messages that list them print it.
+private let elementActions = ["press", "show_menu", "increment", "decrement", "expand", "collapse", "toggle", "select",
+                              "scroll_into_view", "confirm", "cancel", "raise"]
+
 /// Which portable actions an element supports, in the schema's order.
 func supportedActions(_ element: AXUIElement) -> [String] {
     let actions = Set(axActions(element))
     let role = axString(element, kAXRoleAttribute as String) ?? ""
     var names: [String] = []
-    for name in ["press", "show_menu", "increment", "decrement", "expand", "collapse", "toggle", "select",
-                 "scroll_into_view", "confirm", "cancel", "raise"] {
+    for name in elementActions {
         switch name {
         case "expand", "collapse":
             if axSettable(element, "AXExpanded") || axSettable(element, "AXDisclosing")
@@ -116,9 +119,7 @@ func supportedActions(_ element: AXUIElement) -> [String] {
 func toolPerformAction(_ args: [String: Any]) -> String {
     guard let id = args["element_id"] as? String else { return "error: missing required argument 'element_id'" }
     guard let action = (args["action"] as? String)?.lowercased() else { return "error: missing required argument 'action'" }
-    let known = ["press", "show_menu", "increment", "decrement", "expand", "collapse", "toggle", "select",
-                 "scroll_into_view", "confirm", "cancel", "raise"]
-    guard known.contains(action) else { return "error: unknown action '\(action)' — use one of: \(known.joined(separator: ", "))" }
+    guard elementActions.contains(action) else { return "error: unknown action '\(action)' — use one of: \(elementActions.joined(separator: ", "))" }
     if Registry.text(id) != nil {
         return "error: \(id) is text read by OCR, which has no accessibility actions — use click"
     }
@@ -140,18 +141,16 @@ func toolPerformAction(_ args: [String: Any]) -> String {
        let size = axSize(element, kAXSizeAttribute as String), size.width > 0, size.height > 0 {
         AgentCursor.shared.show(at: CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2))
     }
-    func perform(_ name: String) -> String {
-        let result = AXUIElementPerformAction(element, name as CFString)
+    func report(_ result: AXError) -> String {
         guard result == .success else { return "error: \(action) on \(described) failed (accessibility error \(result.rawValue))" }
         return "performed \(action) on \(described)"
     }
+    func perform(_ name: String) -> String { report(AXUIElementPerformAction(element, name as CFString)) }
     switch action {
     case "expand", "collapse":
         let want = action == "expand"
         for attribute in ["AXExpanded", "AXDisclosing"] where axSettable(element, attribute) {
-            let result = AXUIElementSetAttributeValue(element, attribute as CFString, want as CFBoolean)
-            guard result == .success else { return "error: \(action) on \(described) failed (accessibility error \(result.rawValue))" }
-            return "performed \(action) on \(described)"
+            return report(AXUIElementSetAttributeValue(element, attribute as CFString, want as CFBoolean))
         }
         if role == "AXDisclosureTriangle", actions.contains(kAXPressAction as String) {
             let open = (axCopy(element, kAXValueAttribute as String) as? NSNumber)?.intValue == 1
@@ -177,9 +176,7 @@ func toolPerformAction(_ args: [String: Any]) -> String {
         return out + " — it is now \(word(after))"
     case "select":
         guard axSettable(element, kAXSelectedAttribute as String) else { return unsupported() }
-        let result = AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
-        guard result == .success else { return "error: select on \(described) failed (accessibility error \(result.rawValue))" }
-        return "performed select on \(described)"
+        return report(AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue))
     case "press":
         // Blink accepts AXPress on web content and then does nothing with it.
         if isInWebContent(element) {
@@ -409,15 +406,21 @@ func toolSetWindow(_ args: [String: Any]) -> String {
         }
         return nil
     }
-    func setFrame(_ frame: CGRect) {
-        var point = frame.origin
-        var size = frame.size
+    func setPosition(_ origin: CGPoint) {
+        var point = origin
         if let value = AXValueCreate(.cgPoint, &point) {
             AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
         }
+    }
+    func setSize(_ wanted: CGSize) {
+        var size = wanted
         if let value = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
         }
+    }
+    func setFrame(_ frame: CGRect) {
+        setPosition(frame.origin)
+        setSize(frame.size)
     }
     func zoomed() -> Bool {
         guard let visible = screenVisibleFrame(),
@@ -460,23 +463,13 @@ func toolSetWindow(_ args: [String: Any]) -> String {
     default:
         break
     }
-    if let x = values["x"], let y = values["y"] {
-        var point = CGPoint(x: x, y: y)
-        if let value = AXValueCreate(.cgPoint, &point) {
-            AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
-        }
-    }
-    if let w = values["width"], let h = values["height"] {
-        var size = CGSize(width: w, height: h)
-        if let value = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
-        }
-    }
+    if let x = values["x"], let y = values["y"] { setPosition(CGPoint(x: x, y: y)) }
+    if let w = values["width"], let h = values["height"] { setSize(CGSize(width: w, height: h)) }
     usleep(state == nil ? 80_000 : 350_000)
     guard let now = findWindow(UInt32(rawId)) else { return "\(label) is gone" }
     var out = "\(label) is now at (\(Int(now.frame.minX)), \(Int(now.frame.minY))) \(Int(now.frame.width))×\(Int(now.frame.height))"
     if now.minimized { out += ", minimized" }
-    if state == "maximize" || (state == nil && zoomed()) { out += zoomed() ? ", maximized" : "" }
+    if state == nil || state == "maximize", zoomed() { out += ", maximized" }
     if let w = values["width"], let h = values["height"],
        abs(now.frame.width - w) > 2 || abs(now.frame.height - h) > 2, !now.minimized {
         out += " (the app limits its size, so it did not take exactly \(Int(w))×\(Int(h)))"

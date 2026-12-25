@@ -59,11 +59,6 @@ func runScript(_ args: [String: Any]) -> [String: Any] {
     var images: [[String: Any]] = []
     var stopReason: String?
 
-    // Remove what a bare context still offers beyond the language itself.
-    for name in ["setTimeout", "setInterval", "fetch", "XMLHttpRequest", "require", "process"] {
-        context.globalObject.deleteProperty(name)
-    }
-
     let describe: (JSValue) -> String = { value in
         if value.isString { return value.toString() ?? "" }
         if value.isUndefined { return "undefined" }

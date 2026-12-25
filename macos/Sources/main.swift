@@ -21,6 +21,14 @@ extension String: @retroactive Error {}
 //    it is a minimal LSUIElement .app (no Accessibility needed) launched via
 //    NSWorkspace — a bare Process child never gets a real window.
 
+/// Print an object as JSON for the command-line modes.
+func printJSON(_ object: [String: Any], _ options: JSONSerialization.WritingOptions = []) {
+    if let data = try? JSONSerialization.data(withJSONObject: object, options: options),
+       let text = String(data: data, encoding: .utf8) {
+        print(text)
+    }
+}
+
 // MARK: - AX helpers
 
 /// Host settings pass `COMPUTER_USE_AGENT_CURSOR=0` / `COMPUTER_USE_BROWSER=0` when
@@ -28,27 +36,18 @@ extension String: @retroactive Error {}
 /// `name` is the tunable without its prefix (`BROWSER`); an embedder's
 /// `envPrefix` is read first (see Identity.swift).
 func envFlagDisabled(_ name: String) -> Bool {
-    guard let raw = Identity.current.tunable(name)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased(),
-        !raw.isEmpty
-    else {
-        return false
-    }
-    return raw == "0" || raw == "false" || raw == "off" || raw == "no"
+    envFlag(name, isOneOf: ["0", "false", "off", "no"])
 }
 
 /// The opt-in counterpart of `envFlagDisabled`, for tunables that are off
 /// unless the host asks for them.
 func envFlagEnabled(_ name: String) -> Bool {
-    guard let raw = Identity.current.tunable(name)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased(),
-        !raw.isEmpty
-    else {
-        return false
-    }
-    return raw == "1" || raw == "true" || raw == "on" || raw == "yes"
+    envFlag(name, isOneOf: ["1", "true", "on", "yes"])
+}
+
+private func envFlag(_ name: String, isOneOf words: [String]) -> Bool {
+    guard let raw = Identity.current.tunable(name) else { return false }
+    return words.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }
 
 /// Remote control drives the real pointer, so the agent's overlay cursor would
@@ -99,12 +98,6 @@ func axSize(_ el: AXUIElement, _ attr: String) -> CGSize? {
 func axElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
     guard let v = axCopy(el, attr), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
     return (v as! AXUIElement)
-}
-
-func elementCenter(_ el: AXUIElement) -> CGPoint? {
-    guard let p = axPoint(el, kAXPositionAttribute as String),
-          let s = axSize(el, kAXSizeAttribute as String) else { return nil }
-    return CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
 }
 
 // MARK: - Element registry
@@ -337,13 +330,13 @@ func truncate(_ s: String, _ n: Int) -> String {
 //
 // Ported from trycua/cua's cua-driver, which in turn takes focus-without-raise
 // from yabai. These are private SPIs resolved by dlsym: if any fail to resolve
-// we fall back to the global HID tap, which works but moves the user's cursor.
+// we post plain events to the app instead, or refuse.
 //
 // Summary:
 //   * type_text / press_key      -> postToPid, background-safe
 //   * click by element_id        -> AXPress, background-safe, no cursor movement
 //   * click/drag by coordinates  -> SkyLight background path, cursor stays put
-//   * any of the above, degraded -> global HID tap, takes over the pointer
+//   * any of the above, degraded -> postToPid, or an error when no app is known
 
 /// Deliver an event to one process.
 ///
@@ -447,8 +440,8 @@ func pidOf(_ element: AXUIElement) -> pid_t? {
 // MARK: - SkyLight background input
 
 /// Private SPIs behind background mouse delivery. All optional: when a symbol
-/// stops resolving on a future macOS the caller degrades to the global HID tap
-/// rather than failing.
+/// stops resolving on a future macOS the caller degrades to plain events
+/// posted to the app rather than failing.
 enum SkyLight {
     typealias PostToPidFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Void
     typealias SetIntFieldFn = @convention(c) (UnsafeMutableRawPointer, UInt32, Int64) -> Void
@@ -497,7 +490,6 @@ enum SkyLight {
     /// Make the target window able to accept routed input without raising it or
     /// switching Spaces. Deliberately skips SLPSSetFrontProcessWithOptions —
     /// omitting it keeps Chromium's user-activation gate open.
-    @discardableResult
     static func activateWithoutRaise(pid: pid_t, wid: UInt32) -> Bool {
         guard let post = postEventRecord, let front = getFrontProcess, let forPID = getProcessForPID
         else { return false }
@@ -539,7 +531,7 @@ enum SkyLight {
 
     /// The window that has the user's keyboard: the front process and its
     /// focused window.
-    static func userFocus() -> (psn: [UInt8], pid: pid_t, wid: UInt32)? {
+    static func userFocus() -> (psn: [UInt8], wid: UInt32)? {
         guard let front = getFrontProcess, let pidOfPSN = getProcessPID else { return nil }
         var psn = [UInt8](repeating: 0, count: 8)
         let got = psn.withUnsafeMutableBufferPointer { front(UnsafeMutableRawPointer($0.baseAddress!)) == 0 }
@@ -550,7 +542,7 @@ enum SkyLight {
               let window = axElement(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as String),
               let wid = windowID(window)
         else { return nil }
-        return (psn, pid, wid)
+        return (psn, wid)
     }
 
     /// `activateWithoutRaise` for the length of one action. Routed input needs
@@ -576,7 +568,7 @@ enum SkyLight {
 struct FocusLoan {
     let pid: pid_t
     let wid: UInt32
-    let user: (psn: [UInt8], pid: pid_t, wid: UInt32)?
+    let user: (psn: [UInt8], wid: UInt32)?
     /// The person's keys held while the agent has their focus.
     let hold: UserKeyHold?
 
@@ -729,9 +721,8 @@ func windowTarget(under point: CGPoint) -> WindowTarget? {
         // Skip this process and the separate agent-cursor overlay, which sits
         // above the click point by design and would steal hit-testing.
         if pid == getpid() { continue }
-        let overlayName = Identity.current.agentCursorName
         if let owner = window[kCGWindowOwnerName as String] as? String,
-           owner == overlayName || owner.hasPrefix(overlayName)
+           owner.hasPrefix(Identity.current.agentCursorName)
         {
             continue
         }
@@ -880,7 +871,6 @@ func verifiedClickPoint(_ element: AXUIElement, id: String) -> Result<CGPoint, S
             visible = viewportRect(of: element)
         }
         guard let rect = visible else {
-            if canScroll, !scrolled { continue }
             return .failure("error: not clicked: \(id) is scrolled out of view and could not be brought into view — "
                 + "scroll it into view and call get_app_state again")
         }
@@ -955,10 +945,10 @@ func checkedToggle(_ element: AXUIElement, id: String, before: Int?, at point: C
 var clickGroupCounter: Int64 = 0x4000
 
 /// Background click. Returns false if the SkyLight path is unavailable, so the
-/// caller can fall back to the cursor-moving global tap.
+/// caller can fall back to posting plain events to the app.
 func backgroundClick(_ target: WindowTarget, at point: CGPoint, clickCount: Int, button: ClickButton = .left) -> Bool {
     guard SkyLight.available else { return false }
-    CursorOverlay.shared.press(at: point)
+    AgentCursor.shared.show(at: point)
     guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
     defer { loan.giveBack() }
     usleep(80_000)
@@ -975,7 +965,6 @@ func backgroundClick(_ target: WindowTarget, at point: CGPoint, clickCount: Int,
     }
     usleep(12_000)
     var delivered = false
-    guard clickCount > 0 else { return false }
     for i in 1...clickCount {
         if let down = CGEvent(mouseEventSource: src, mouseType: button.down, mouseCursorPosition: point, mouseButton: button.cg) {
             SkyLight.postMouse(down, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
@@ -997,7 +986,7 @@ func backgroundScroll(_ target: WindowTarget, at point: CGPoint, dx: Int32, dy: 
     guard SkyLight.available, let post = SkyLight.postToPid, let setField = SkyLight.setIntField,
           let setWindowLocation = SkyLight.setWindowLocation
     else { return false }
-    CursorOverlay.shared.show(at: point)
+    AgentCursor.shared.show(at: point)
     guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
     defer { loan.giveBack() }
     usleep(80_000)
@@ -1040,37 +1029,6 @@ func backgroundScroll(_ target: WindowTarget, at point: CGPoint, dx: Int32, dy: 
     return delivered > 0
 }
 
-func backgroundRightClick(_ target: WindowTarget, at point: CGPoint) -> Bool {
-    guard SkyLight.available else { return false }
-    CursorOverlay.shared.press(at: point)
-    guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
-    defer { loan.giveBack() }
-    usleep(80_000)
-    clickGroupCounter += 1
-    let group = clickGroupCounter
-    let src = agentEventSource()
-    // Prime hit-testing the same way left-click and scroll do; a bare
-    // rightMouseDown against a background window often lands outside the control.
-    if let moved = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
-        SkyLight.postMouse(moved, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
-                           screen: point, clickState: 0, button: 0, subtype: 3, groupID: group)
-    }
-    usleep(12_000)
-    var delivered = false
-    if let down = CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: point, mouseButton: .right) {
-        SkyLight.postMouse(down, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
-                           screen: point, clickState: 1, button: 1, subtype: 3, groupID: group)
-        delivered = true
-    }
-    usleep(28_000)
-    if let up = CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: point, mouseButton: .right) {
-        SkyLight.postMouse(up, pid: target.pid, wid: target.wid, windowOrigin: target.origin,
-                           screen: point, clickState: 1, button: 1, subtype: 3, groupID: group)
-        delivered = true
-    }
-    return delivered
-}
-
 func backgroundDrag(_ target: WindowTarget, from start: CGPoint, to end: CGPoint) -> Bool {
     guard SkyLight.available else { return false }
     // SkyLight posts are addressed to one window. A mouseUp aimed at another
@@ -1081,7 +1039,7 @@ func backgroundDrag(_ target: WindowTarget, from start: CGPoint, to end: CGPoint
             return false
         }
     }
-    CursorOverlay.shared.press(at: start)
+    AgentCursor.shared.show(at: start)
     guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
     defer { loan.giveBack() }
     usleep(80_000)
@@ -1108,19 +1066,19 @@ func backgroundDrag(_ target: WindowTarget, from start: CGPoint, to end: CGPoint
         let t = Double(i) / Double(steps)
         let step = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
         send(.leftMouseDragged, step, 1, 0)
-        if i % 4 == 0 { CursorOverlay.shared.glide(at: step) }
+        if i % 4 == 0 { AgentCursor.shared.glide(at: step) }
         usleep(15_000)
     }
     usleep(40_000)
     send(.leftMouseUp, end, 1, 3)
-    CursorOverlay.shared.press(at: end)
+    AgentCursor.shared.show(at: end)
     return delivered
 }
 
 /// Plain per-process click, for when SkyLight window routing is unavailable.
 /// The app hit-tests the event's screen location itself; the cursor stays put.
 func postClick(at point: CGPoint, clickCount: Int = 1, pid: pid_t, button: ClickButton = .left) {
-    CursorOverlay.shared.press(at: point)
+    AgentCursor.shared.show(at: point)
     let src = agentEventSource()
     for i in 1...clickCount {
         let down = CGEvent(mouseEventSource: src, mouseType: button.down, mouseCursorPosition: point, mouseButton: button.cg)
@@ -1169,10 +1127,6 @@ func withKeyboardFocus(pid: pid_t, window: AXUIElement?, keys: Int, _ body: () -
     usleep(40_000)
     body()
     loan.giveBack(afterKeys: keys)
-}
-
-func typeText(_ text: String, pid: pid_t) {
-    synthesizeTypedText(text) { post($0, to: pid) }
 }
 
 /// What an accessibility insert did.
@@ -1460,10 +1414,6 @@ func synthesizeKeyPress(_ key: String, modifiers: [String], deliver: (CGEvent?) 
     return nil
 }
 
-func pressKey(_ key: String, modifiers: [String], pid: pid_t) -> String? {
-    synthesizeKeyPress(key, modifiers: modifiers) { $0?.postToPid(pid) }
-}
-
 // MARK: - Tool implementations
 
 func toolListApps() -> String {
@@ -1740,7 +1690,8 @@ var lastReadUsedOCR = false
 ///
 /// Order matters: an element knows its own owner, an explicit `app` argument is
 /// the caller's intent, and the last inspected app is the sensible default.
-/// Returning nil means global delivery, which moves the real cursor.
+/// nil means no target app is known; callers then refuse unless they find a
+/// window themselves.
 /// An explicit `app` that does not resolve is an error — never fall through.
 /// The user's app rules are checked here, on the process that will get the input
 /// (#126); an element came from a snapshot that passed them.
@@ -1794,7 +1745,7 @@ func toolClick(_ args: [String: Any]) -> String {
         if let origin = axPoint(el, kAXPositionAttribute as String),
             let size = axSize(el, kAXSizeAttribute as String), size.width > 0, size.height > 0
         {
-            AgentCursor.shared.press(
+            AgentCursor.shared.show(
                 at: CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
             )
         }
@@ -1864,7 +1815,7 @@ func toolClick(_ args: [String: Any]) -> String {
             }
         }
         if let target, let refusal = PolicyStore.checkReceiver(target.pid) { return refusal }
-        AgentCursor.shared.press(at: point)
+        AgentCursor.shared.show(at: point)
         if let target, backgroundClick(target, at: point, clickCount: clickCount, button: button) {
             return "clicked at (\(Int(x)), \(Int(y))) in background"
         }
@@ -1888,7 +1839,7 @@ func clickText(_ id: String, _ text: OCRText, clickCount: Int, button: ClickButt
         return "error: the window \(id) was read from is gone — call get_app_state again"
     }
     let center = CGPoint(x: frame.midX, y: frame.midY)
-    AgentCursor.shared.press(at: center)
+    AgentCursor.shared.show(at: center)
     let where_ = "\(id) \"\(truncate(text.text, 60))\" at (\(Int(center.x)), \(Int(center.y)))"
     if backgroundClick(target, at: center, clickCount: clickCount, button: button) {
         return "clicked \(where_) in background"
@@ -1939,11 +1890,7 @@ func toolTypeText(_ args: [String: Any]) -> String {
     case .failure(let message):
         return message
     case .success(let resolved):
-        // No resolved app means post() would fall through to the global HID
-        // tap, which types into whatever window the USER currently has
-        // focused — the one outcome background control exists to avoid.
-        // Coordinate clicks still degrade that way by design; keystrokes
-        // never should, so refuse and tell the caller how to target.
+        // Keystrokes need a known target app, never the user's focused window.
         guard let resolved else {
             return "error: no target app to type into — call get_app_state (or pass `app`) first. Refusing to send keystrokes through the global input tap, which would type into whatever window the user is working in."
         }
@@ -1981,7 +1928,7 @@ func toolTypeText(_ args: [String: Any]) -> String {
     }
     withKeyboardFocus(pid: pid, window: element.flatMap { axElement($0, kAXWindowAttribute as String) },
                       keys: text.count) {
-        typeText(text, pid: pid)
+        synthesizeTypedText(text) { post($0, to: pid) }
     }
     return "typed \(text.count) characters"
 }
@@ -2010,11 +1957,7 @@ func toolPressKey(_ args: [String: Any]) -> String {
     case .failure(let message):
         return message
     case .success(let resolved):
-        // No resolved app means post() would fall through to the global HID
-        // tap, which types into whatever window the USER currently has
-        // focused — the one outcome background control exists to avoid.
-        // Coordinate clicks still degrade that way by design; keystrokes
-        // never should, so refuse and tell the caller how to target.
+        // Keystrokes need a known target app, never the user's focused window.
         guard let resolved else {
             return "error: no target app to type into — call get_app_state (or pass `app`) first. Refusing to send keystrokes through the global input tap, which would type into whatever window the user is working in."
         }
@@ -2039,7 +1982,7 @@ func toolPressKey(_ args: [String: Any]) -> String {
     withKeyboardFocus(pid: pid, window: nil, keys: times) {
         for index in 0..<times {
             if index > 0 { usleep(15_000) }
-            err = pressKey(key, modifiers: mods, pid: pid)
+            err = synthesizeKeyPress(key, modifiers: mods) { $0?.postToPid(pid) }
             if err != nil { break }
         }
     }
@@ -2220,7 +2163,7 @@ func installedApps() -> [InstalledApp] {
 /// The one installed app `query` names: an exact name or bundle id (ignoring
 /// case), then a unique name that starts with it, then a unique name that
 /// contains it. Same rules and wording as the Rust server's launch::choose.
-func chooseInstalledApp(_ query: String, _ apps: [InstalledApp]) -> Result<InstalledApp, StepPlanError> {
+func chooseInstalledApp(_ query: String, _ apps: [InstalledApp]) -> Result<InstalledApp, String> {
     let wanted = query.lowercased()
     if let exact = apps.first(where: { $0.name.lowercased() == wanted || $0.bundleId.lowercased() == wanted }) {
         return .success(exact)
@@ -2233,11 +2176,11 @@ func chooseInstalledApp(_ query: String, _ apps: [InstalledApp]) -> Result<Insta
         let names = Array(Set(found.map { $0.name })).sorted()
         let shown = names.prefix(10).map { "\"\($0)\"" }.joined(separator: ", ")
         let more = names.count > 10 ? " and \(names.count - 10) more" : ""
-        return .failure(StepPlanError(
-            "'\(query)' matches \(names.count) installed apps: \(shown)\(more) — pass the full name of the one you mean"))
+        return .failure(
+            "'\(query)' matches \(names.count) installed apps: \(shown)\(more) — pass the full name of the one you mean")
     }
-    return .failure(StepPlanError(
-        "no installed app is named '\(query)' — pass the name Applications lists, or call list_apps if it is already running"))
+    return .failure(
+        "no installed app is named '\(query)' — pass the name Applications lists, or call list_apps if it is already running")
 }
 
 /// On-screen windows a process has at the normal window level.
@@ -2281,9 +2224,14 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     } else {
         switch chooseInstalledApp(query, installedApps()) {
         case .success(let found): app = found
-        case .failure(let error): return "error: \(error.message)"
+        case .failure(let message): return "error: \(message)"
         }
     }
+    let configuration = NSWorkspace.OpenConfiguration()
+    // In the background: the user keeps the app they are in.
+    configuration.activates = false
+    configuration.addsToRecentItems = false
+    configuration.promptsUserIfNeeded = false
     let target = app.url.standardizedFileURL
     if let running = NSWorkspace.shared.runningApplications.first(where: {
         (!app.bundleId.isEmpty && $0.bundleIdentifier == app.bundleId) || $0.bundleURL?.standardizedFileURL == target
@@ -2292,10 +2240,6 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
         let name = running.localizedName ?? app.name
         if !items.isEmpty {
             if let refusal = PolicyStore.checkApp(running) { return refusal }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            configuration.addsToRecentItems = false
-            configuration.promptsUserIfNeeded = false
             switch openItems(items, with: app.url, configuration) {
             case .failure(let message): return "error: could not open \(itemsPhrase(items)) in \(name): \(message)"
             case .success:
@@ -2310,11 +2254,6 @@ func toolLaunchApp(_ args: [String: Any]) -> String {
     if let refusal = PolicyStore.checkApp(name: app.name, id: app.bundleId.isEmpty ? app.name : app.bundleId) {
         return refusal
     }
-    let configuration = NSWorkspace.OpenConfiguration()
-    // In the background: the user keeps the app they are in.
-    configuration.activates = false
-    configuration.addsToRecentItems = false
-    configuration.promptsUserIfNeeded = false
     configuration.arguments = arguments
     let opened: NSRunningApplication
     if items.isEmpty {
@@ -2502,16 +2441,10 @@ func lastCaptureFailure() -> (reason: String, system: Bool)? {
     return lastCaptureFailureReason
 }
 
-private func finishCapture(_ box: CaptureBox, timedOut: Bool, after seconds: Int) -> CaptureShot? {
-    let shot = timedOut ? nil : box.get()
-    let reason: (reason: String, system: Bool)?
-    if shot != nil {
-        reason = nil
-    } else if timedOut {
-        reason = ("ScreenCaptureKit did not answer within \(seconds) s", true)
-    } else {
-        reason = box.failureReason() ?? ("ScreenCaptureKit returned no image", true)
-    }
+private func finishCapture(_ box: CaptureBox) -> CaptureShot? {
+    let shot = box.get()
+    let reason: (reason: String, system: Bool)? = shot == nil
+        ? box.failureReason() ?? ("ScreenCaptureKit returned no image", true) : nil
     lastCaptureFailureLock.lock()
     lastCaptureFailureReason = reason
     lastCaptureFailureLock.unlock()
@@ -2685,7 +2618,6 @@ func captureWindow(pid: pid_t, maxWidth: Int, encoding: ImageEncoding) -> Captur
                 data: data, mimeType: encoding.mimeType, frame: window.frame,
                 pixelWidth: image.width, pixelHeight: image.height, title: window.title))
         } catch {
-            box.set(nil)
             box.fail(describeCaptureError(error), system: true)
         }
     }
@@ -2698,7 +2630,7 @@ func captureWindow(pid: pid_t, maxWidth: Int, encoding: ImageEncoding) -> Captur
         return fallbackCapture(timedOutAfter: 15, fallback)
     }
     ScreenCaptureHealth.noteAnswered()
-    return finishCapture(box, timedOut: false, after: 15)
+    return finishCapture(box)
 }
 
 /// Capture a whole display. Window capture covers one app; this is for seeing
@@ -2744,7 +2676,6 @@ func captureDisplay(index: Int, maxWidth: Int, encoding: ImageEncoding) -> Captu
                 return
             } catch {
                 box.fail(describeCaptureError(error), system: true)
-                continue
             }
         }
     }
@@ -2755,7 +2686,7 @@ func captureDisplay(index: Int, maxWidth: Int, encoding: ImageEncoding) -> Captu
         return fallbackCapture(timedOutAfter: 20, fallback)
     }
     ScreenCaptureHealth.noteAnswered()
-    return finishCapture(box, timedOut: false, after: 20)
+    return finishCapture(box)
 }
 
 /// Capture one region of the screen at full physical resolution. `rect` is in
@@ -2800,7 +2731,7 @@ func captureRegion(rect: CGRect, maxWidth: Int, encoding: ImageEncoding) -> Capt
                 config.width = max(1, Int(width.rounded()))
                 config.height = max(1, Int(height.rounded()))
                 config.showsCursor = false
-                if #available(macOS 14.0, *) { config.captureResolution = .best }
+                config.captureResolution = .best
                 let image = try await SCScreenshotManager.captureImage(
                     contentFilter: SCContentFilter(display: display, excludingWindows: []),
                     configuration: config)
@@ -2814,7 +2745,6 @@ func captureRegion(rect: CGRect, maxWidth: Int, encoding: ImageEncoding) -> Capt
                 return
             } catch {
                 box.fail(describeCaptureError(error), system: true)
-                continue
             }
         }
     }
@@ -2824,7 +2754,7 @@ func captureRegion(rect: CGRect, maxWidth: Int, encoding: ImageEncoding) -> Capt
         return fallbackCapture(timedOutAfter: 15, fallback)
     }
     ScreenCaptureHealth.noteAnswered()
-    return finishCapture(box, timedOut: false, after: 15)
+    return finishCapture(box)
 }
 
 func toolListDisplays(_ args: [String: Any]) -> String {
@@ -2862,7 +2792,7 @@ func toolListDisplays(_ args: [String: Any]) -> String {
 // MARK: - Additional input synthesis
 
 func postRightClick(at point: CGPoint, pid: pid_t) {
-    CursorOverlay.shared.press(at: point)
+    AgentCursor.shared.show(at: point)
     let src = agentEventSource()
     post(CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: point, mouseButton: .right), to: pid)
     post(CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: point, mouseButton: .right), to: pid)
@@ -2932,7 +2862,7 @@ func toolRightClick(_ args: [String: Any]) -> String {
             target = pid.flatMap { windowTarget(forPid: $0, containing: point) }
         }
     }
-    if let target, backgroundRightClick(target, at: point) {
+    if let target, backgroundClick(target, at: point, clickCount: 1, button: .right) {
         return "right-clicked at (\(Int(point.x)), \(Int(point.y))) in background"
     }
     // The accessibility way to open a context menu, with no pointer at all.
@@ -2955,7 +2885,7 @@ func toolRightClick(_ args: [String: Any]) -> String {
 /// model needs a way to park the pointer and then look again.
 func backgroundHover(_ target: WindowTarget, at point: CGPoint) -> Bool {
     guard SkyLight.available else { return false }
-    CursorOverlay.shared.show(at: point)
+    AgentCursor.shared.show(at: point)
     guard let loan = SkyLight.borrowFocus(pid: target.pid, wid: target.wid) else { return false }
     defer { loan.giveBack() }
     usleep(60_000)
@@ -3004,7 +2934,7 @@ func toolHover(_ args: [String: Any]) -> String {
             "hover at (\(Int(point.x)), \(Int(point.y)))",
             "No app window was found there. Pass `app`, or use an element_id from get_app_state.")
     }
-    CursorOverlay.shared.show(at: point)
+    AgentCursor.shared.show(at: point)
     post(CGEvent(mouseEventSource: agentEventSource(), mouseType: .mouseMoved,
                  mouseCursorPosition: point, mouseButton: .left), to: pid)
     return "hovering at (\(Int(point.x)), \(Int(point.y))) by posting to pid \(pid) — call get_app_state or screenshot to see what appeared"
@@ -3111,11 +3041,11 @@ func toolDrag(_ args: [String: Any]) -> String {
     // `windowTarget(under:)` is frontmost-first, so using it for every drag would
     // reject legitimate background drags under an occluding window.
     if let target, !target.frame.contains(end) {
-        if let dest = windowTarget(under: end), dest.wid != target.wid || dest.pid != target.pid {
-            return "error: cross-window drag is not supported — keep the drag inside one window"
-        }
-        if windowTarget(under: end) == nil {
+        guard let dest = windowTarget(under: end) else {
             return "error: drag destination is outside the source window"
+        }
+        if dest.wid != target.wid || dest.pid != target.pid {
+            return "error: cross-window drag is not supported — keep the drag inside one window"
         }
     }
     if let target, backgroundDrag(target, from: start, to: end) {
@@ -3261,12 +3191,6 @@ enum Chrome {
     private static var cachedAXWindowID: UInt32?
     private static var didLoadState = false
 
-    private static func chromePid() -> pid_t? {
-        NSWorkspace.shared.runningApplications
-            .first(where: { $0.bundleIdentifier == "com.google.Chrome" })?
-            .processIdentifier
-    }
-
     private static func chromeApp(pid: pid_t) -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first {
             $0.processIdentifier == pid && $0.bundleIdentifier == "com.google.Chrome"
@@ -3290,11 +3214,7 @@ enum Chrome {
             // Legacy plain-integer files from older builds are intentionally
             // discarded: a reused window id after Chrome restart is unsafe.
             // Out-of-range chromePid would trap on pid_t conversion.
-            try? FileManager.default.removeItem(at: stateURL)
-            cachedWindowID = nil
-            cachedChromePid = nil
-            cachedChromeLaunch = nil
-            cachedAXWindowID = nil
+            clearAgentWindowState()
             return
         }
         cachedWindowID = windowId
@@ -3324,39 +3244,9 @@ enum Chrome {
     }
 
     static var agentWindowID: Int? {
-        get {
-            withStateLock {
-                loadState()
-                return cachedWindowID
-            }
-        }
-        set {
-            withStateLock {
-                didLoadState = true
-                cachedWindowID = newValue
-                if let id = newValue {
-                    // Prefer the Chrome process that owns this window, not the first
-                    // com.google.Chrome in the process list (multi-instance safe).
-                    if let match = resolveAXWindow(scriptingID: id) {
-                        cachedChromePid = match.pid
-                        cachedAXWindowID = match.cgWindowID
-                        if let app = chromeApp(pid: match.pid) {
-                            cachedChromeLaunch = launchInterval(for: app)
-                        } else {
-                            cachedChromeLaunch = nil
-                        }
-                    } else {
-                        cachedChromePid = nil
-                        cachedChromeLaunch = nil
-                        cachedAXWindowID = nil
-                    }
-                } else {
-                    cachedChromePid = nil
-                    cachedChromeLaunch = nil
-                    cachedAXWindowID = nil
-                }
-                persistState()
-            }
+        withStateLock {
+            loadState()
+            return cachedWindowID
         }
     }
 
@@ -3392,7 +3282,6 @@ enum Chrome {
             cachedChromePid = match.pid
             cachedAXWindowID = match.cgWindowID
             cachedChromeLaunch = launchInterval(for: app)
-            return id
         }
         // AX can miss briefly while AppleScript still sees the window — keep it
         // so Computer Use does not drop ownership and spawn orphans on retry.
@@ -3506,16 +3395,11 @@ enum Chrome {
                 guard let id = Int(s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)) else {
                     return .failure("unexpected window id: \(s)")
                 }
-                didLoadState = true
                 cachedWindowID = id
                 if let match = pairCreatedWindow(scriptingID: id, beforeIDs: beforeIDs) {
                     cachedChromePid = match.pid
                     cachedAXWindowID = match.cgWindowID
-                    if let app = chromeApp(pid: match.pid) {
-                        cachedChromeLaunch = launchInterval(for: app)
-                    } else {
-                        cachedChromeLaunch = nil
-                    }
+                    cachedChromeLaunch = chromeApp(pid: match.pid).flatMap { launchInterval(for: $0) }
                 } else {
                     // Close the orphan so the next retry does not create another window.
                     _ = run("tell application \"Google Chrome\" to close window id \(id)")
@@ -3528,12 +3412,6 @@ enum Chrome {
                 return .success(id)
             }
         }
-    }
-
-    /// Screen frame of the agent window, used to pair it with its AX window.
-    static func agentWindowFrame() -> CGRect? {
-        guard let id = liveAgentWindowID() else { return nil }
-        return boundsOf(id)
     }
 
     static func boundsOf(_ id: Int) -> CGRect? {
@@ -3561,7 +3439,7 @@ enum Chrome {
         {
             return (match.element, match.pid)
         }
-        guard let id = liveAgentWindowID() ?? cachedWindowID else { return nil }
+        guard let id = liveAgentWindowID() else { return nil }
         guard let match = resolveAXWindow(scriptingID: id, pid: cachedChromePid) else { return nil }
         cachedAXWindowID = match.cgWindowID
         cachedChromePid = match.pid
@@ -3605,10 +3483,7 @@ enum Chrome {
         for _ in 0..<12 {
             let windows = chromeAXWindows()
             let newcomers = windows.filter { !beforeIDs.contains($0.cgWindowID) }
-            if newcomers.count == 1 {
-                let n = newcomers[0]
-                return (n.element, n.pid, n.cgWindowID)
-            }
+            if newcomers.count == 1 { return newcomers[0] }
             if newcomers.count > 1, let frame = boundsOf(scriptingID) {
                 var best: (AXUIElement, pid_t, UInt32, CGFloat)?
                 for n in newcomers {
@@ -4347,7 +4222,7 @@ func toolBrowserClick(_ args: [String: Any]) -> String {
         }
         // A checkbox, radio or switch says what it is now, and whether that changed.
         if let state = payload["state"] as? String, !state.isEmpty { line += " — it is now \(state)" }
-        if let note = payload["note"] as? String { line += " — \(note)" }
+        line += noteSuffix(payload)
         if let cursor = payload["cursor"] as? [String: Any] {
             if cursor["ok"] as? Bool == true {
                 let glow = cursor["hasGlow"] as? Bool == true ? "glow" : "no-glow"
@@ -4452,8 +4327,7 @@ func describeFill(_ payload: [String: Any], tabId: Int, count: Int) -> String {
         if let value = payload["value"] as? String { line += ": \"\(value)\"" }
         line += " (the page changed or limited what was entered)"
     }
-    if let note = payload["note"] as? String { line += " — \(note)" }
-    return line
+    return line + noteSuffix(payload)
 }
 
 /// Most files one browser_upload_file call attaches; the extension holds the same limit.
@@ -4575,8 +4449,7 @@ func describePress(_ payload: [String: Any], tabId: Int, key: String) -> String 
     }
     // Backspace says when it could not check or had to edit itself, and a
     // shortcut says when it was sent as this platform's version of it.
-    if let note = payload["note"] as? String { line += " — \(note)" }
-    return line
+    return line + noteSuffix(payload)
 }
 
 func toolBrowserCloseAllTabs(_ args: [String: Any]) -> String {
@@ -4832,8 +4705,6 @@ func describeOpenTabs(_ payload: [String: Any]) -> String {
 }
 
 // MARK: - Tool schemas
-
-func obj(_ d: [String: Any]) -> [String: Any] { d }
 
 let toolDefs: [[String: Any]] = [
     [
@@ -7347,7 +7218,7 @@ func dispatch(_ name: String, _ args: [String: Any]) -> String {
     let wantsState = statefulActions.contains(name) && args["return_state"] as? Bool == true
     // Note which sources were posting before the action, so the wait after it
     // sees the app react and then go quiet, past any background ticking.
-    var settle: (() -> Settled)?
+    var settle: (() -> Void)?
     if wantsState, let raw = lastAppStateArgs?["app"] as? String, let pid = pid_t(raw) {
         let monitor = AXEventMonitor.shared
         if monitor.watch(pid) {
@@ -7367,7 +7238,7 @@ func dispatch(_ name: String, _ args: [String: Any]) -> String {
     guard var again = lastAppStateArgs else {
         return out + "\n\n(return_state: no app has been read yet — call get_app_state first)"
     }
-    if let settle { _ = settle() } else { usleep(returnStateSettle) }
+    if let settle { settle() } else { usleep(returnStateSettle) }
     if let query = args["state_query"] as? String { again["query"] = query }
     let state = toolGetAppState(again)
     if state.hasPrefix("error:") { return out + "\n\n(return_state: could not read the app again: \(state))" }
@@ -7487,25 +7358,6 @@ func dispatchTool(_ name: String, _ args: [String: Any]) -> String {
     }
 }
 
-// MARK: - Agent cursor overlay
-//
-// The drawing lives in the MunimAgentCursor.app child (see AgentCursor.swift).
-// This facade keeps the older call sites (`CursorOverlay.shared.press`) pointed
-// at the bundle that actually puts a window up.
-
-final class CursorOverlay {
-    static let shared = CursorOverlay()
-
-    /// Move the agent cursor to a Quartz screen point.
-    func show(at point: CGPoint) { AgentCursor.shared.show(at: point) }
-
-    /// Move the agent pointer.
-    func press(at point: CGPoint) { AgentCursor.shared.press(at: point) }
-
-    /// Non-blocking hop for mid-drag visuals.
-    func glide(at point: CGPoint) { AgentCursor.shared.glide(at: point) }
-}
-
 /// The most steps one `run_steps` call may hold.
 let maxSteps = 20
 
@@ -7514,30 +7366,30 @@ let maxSteps = 20
 /// arguments it will get: `return_state` belongs to the batch, so it is taken
 /// off every step and handed to the last one. Same rules and wording as the
 /// Rust server's `plan_steps`.
-func planSteps(_ args: [String: Any]) -> Result<[(String, [String: Any])], StepPlanError> {
+func planSteps(_ args: [String: Any]) -> Result<[(String, [String: Any])], String> {
     guard let steps = args["steps"] as? [Any] else {
-        return .failure(StepPlanError("steps must be a list of {\"tool\": name, \"args\": {...}}"))
+        return .failure("steps must be a list of {\"tool\": name, \"args\": {...}}")
     }
-    if steps.isEmpty { return .failure(StepPlanError("steps is empty — give at least one step")) }
+    if steps.isEmpty { return .failure("steps is empty — give at least one step") }
     if steps.count > maxSteps {
-        return .failure(StepPlanError("\(steps.count) steps is more than the \(maxSteps) one call may run — split them"))
+        return .failure("\(steps.count) steps is more than the \(maxSteps) one call may run — split them")
     }
     let known = Set(advertisedToolDefs().compactMap { $0["name"] as? String })
     var plan: [(String, [String: Any])] = []
     for (index, raw) in steps.enumerated() {
         let number = index + 1
         guard let step = raw as? [String: Any], let tool = step["tool"] as? String else {
-            return .failure(StepPlanError("step \(number) has no tool — each step is {\"tool\": name, \"args\": {...}}"))
+            return .failure("step \(number) has no tool — each step is {\"tool\": name, \"args\": {...}}")
         }
-        if tool == "run_steps" { return .failure(StepPlanError("step \(number): run_steps cannot contain run_steps")) }
+        if tool == "run_steps" { return .failure("step \(number): run_steps cannot contain run_steps") }
         if scriptForbiddenTools.contains(tool) {
-            return .failure(StepPlanError("step \(number): \(tool) cannot run inside run_steps"))
+            return .failure("step \(number): \(tool) cannot run inside run_steps")
         }
-        guard known.contains(tool) else { return .failure(StepPlanError("step \(number): unknown tool '\(tool)'")) }
+        guard known.contains(tool) else { return .failure("step \(number): unknown tool '\(tool)'") }
         var stepArgs: [String: Any] = [:]
         if let raw = step["args"], !(raw is NSNull) {
             guard let map = raw as? [String: Any] else {
-                return .failure(StepPlanError("step \(number) (\(tool)): args must be an object"))
+                return .failure("step \(number) (\(tool)): args must be an object")
             }
             stepArgs = map
         }
@@ -7551,11 +7403,6 @@ func planSteps(_ args: [String: Any]) -> Result<[(String, [String: Any])], StepP
         plan.append(last)
     }
     return .success(plan)
-}
-
-struct StepPlanError: Error {
-    let message: String
-    init(_ message: String) { self.message = message }
 }
 
 /// A tools/call from the client: the batch and recording tools run here, the
@@ -7578,7 +7425,7 @@ func runSteps(_ args: [String: Any]) -> [String: Any] {
     let plan: [(String, [String: Any])]
     switch planSteps(args) {
     case .success(let steps): plan = steps
-    case .failure(let error): return textResult("error: \(error.message); nothing was run", isError: true)
+    case .failure(let message): return textResult("error: \(message); nothing was run", isError: true)
     }
     var content: [[String: Any]] = []
     var failed: (number: Int, tool: String)?
@@ -7619,10 +7466,6 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     // Handled ahead of the Accessibility check: screen capture is gated by
     // Screen Recording, a separate permission, so screenshots should still
     // work if only that one is granted.
-    if name == "wait" {
-        let out = toolWait(args)
-        return textResult(out, isError: out.hasPrefix("error:"))
-    }
     if name == "zoom" {
         guard let x0 = args["x0"] as? Double, let y0 = args["y0"] as? Double,
               let x1 = args["x1"] as? Double, let y1 = args["y1"] as? Double,
@@ -7694,10 +7537,10 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         return browserScreenshotResult(args)
     }
 
-    // list_displays / browser_* do not need Accessibility — Screen
+    // list_displays / browser_* / wait do not need Accessibility — Screen
     // Recording / Chrome bridge only. Keep them ahead of the AX gate so
     // the Screen Recording-only flow can still recover (Bot finding).
-    if name == "list_displays" || name == "launch_app" || name.hasPrefix("browser_") || name.hasPrefix("clipboard_")
+    if name == "wait" || name == "list_displays" || name == "launch_app" || name.hasPrefix("browser_") || name.hasPrefix("clipboard_")
         || name == "speak" || name == "listen" {
         let out = dispatch(name, args)
         return textResult(out, isError: out.hasPrefix("error:"))
@@ -7750,13 +7593,7 @@ if cliMode == "install-native-host" { NativeHostInstaller.run(Array(cliArguments
 // listen's first permission request, in a child (see `requestListenPermissions`).
 if cliMode == "authorize-listen" { ListenPermissions.authorizeAndExit() }
 if cliMode == "identity" {
-    if let data = try? JSONSerialization.data(
-        withJSONObject: Identity.current.describe(),
-        options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
-        let text = String(data: data, encoding: .utf8)
-    {
-        print(text)
-    }
+    printJSON(Identity.current.describe(), [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     exit(0)
 }
 // Find or build the agent pointer's overlay app and print where it is and
@@ -7764,13 +7601,7 @@ if cliMode == "identity" {
 if cliMode == "agent-cursor-app" {
     guard let app = OverlayBundle.ensureApp() else { exit(1) }
     let sealed = OverlayBundle.isSealed(app)
-    if let data = try? JSONSerialization.data(
-        withJSONObject: ["path": app.path, "sealed": sealed],
-        options: [.sortedKeys, .withoutEscapingSlashes]),
-        let text = String(data: data, encoding: .utf8)
-    {
-        print(text)
-    }
+    printJSON(["path": app.path, "sealed": sealed], [.sortedKeys, .withoutEscapingSlashes])
     exit(sealed ? 0 : 1)
 }
 // Computer History background recorder (Skysight-style interaction events).
@@ -7779,7 +7610,7 @@ if cliArguments.contains("computer-history") {
     if let flag = args.firstIndex(of: "--root"), args.index(after: flag) < args.endIndex {
         ComputerHistoryDaemon.run(root: args[args.index(after: flag)])
     }
-    if let root = Identity.current.historyDirectory { ComputerHistoryDaemon.run(root: root) }
+    if let root = Identity.current.historyDir { ComputerHistoryDaemon.run(root: root) }
     fputs("munim-computer-use: computer-history requires --root <dir> (or a historyDir in the profile)\n", stderr)
     exit(2)
 }
@@ -7800,14 +7631,10 @@ if cliArguments.contains("request-permissions") {
     // actually attempted a capture, so attempt one.
     let screen = CGPreflightScreenCaptureAccess()
     if !screen { _ = CGRequestScreenCaptureAccess() }
-    let payload: [String: Any] = [
+    printJSON([
         "accessibility": prompted,
         "screenRecording": CGPreflightScreenCaptureAccess(),
-    ]
-    if let data = try? JSONSerialization.data(withJSONObject: payload),
-       let text = String(data: data, encoding: .utf8) {
-        print(text)
-    }
+    ])
     exit(prompted ? 0 : 1)
 }
 
