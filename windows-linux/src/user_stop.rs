@@ -109,6 +109,7 @@ impl StopState {
     }
 
     /// No call running, and none for `time`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn quiet_for(&self, time: Duration, now: Instant) -> bool {
         self.calls_running == 0 && self.last_call.is_some_and(|last| now.duration_since(last) >= time)
     }
@@ -149,6 +150,7 @@ pub fn voice_stop(stop: bool) {
     with_state(|state| state.by_voice = stop);
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn quiet_for(time: Duration) -> bool {
     with_state(|state| state.quiet_for(time, Instant::now()))
 }

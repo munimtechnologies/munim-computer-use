@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::user_stop;
 
 /// The microphone closes after this long without a tool call.
+#[cfg_attr(not(windows), allow(dead_code))]
 const IDLE_OFF: Duration = Duration::from_secs(300);
 /// Below this the recogniser was guessing (SAPI's own "low" band ends near it).
 const UNSURE: f64 = 0.5;
