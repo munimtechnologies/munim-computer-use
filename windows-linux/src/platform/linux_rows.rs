@@ -451,7 +451,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(around(&mut looker(look), 34, 0, 300, 2), Some((30..39).collect()));
-        assert_eq!(seek(&mut looker(look), 0, 300), None, "a header has no place to search by");
+        assert_eq!(seek(&mut looker(look), 0, 300), Some(31), "the cell after the header");
     }
 
     #[test]
