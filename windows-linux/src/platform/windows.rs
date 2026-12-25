@@ -2912,7 +2912,7 @@ pub(crate) mod raw {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, scale_point, text_inputs, truncate};
+    use super::{KeyPlan, Stroke, is_app_control, key_plan, on_display, point_in_rect, scale_point, text_inputs};
     use windows::Win32::Foundation::{POINT, RECT};
 
     // #32: the Docs input parked far above its window is not a click target.
@@ -3056,13 +3056,5 @@ mod tests {
         assert!(!is_app_control("Text", "Now playing", true));
         assert!(!is_app_control("Group", "Sidebar", true));
         assert!(!is_app_control("Pane", "Main", true));
-    }
-
-    #[test]
-    fn truncation_collapses_newlines_and_marks_elision() {
-        assert_eq!(truncate("one\ntwo", 40), "one two");
-        let long = truncate(&"x".repeat(200), 10);
-        assert_eq!(long.chars().count(), 11, "10 chars plus the ellipsis");
-        assert!(long.ends_with('…'));
     }
 }

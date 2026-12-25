@@ -188,18 +188,12 @@ struct SettleTiming {
     var lookEvery: TimeInterval = 0.1
 }
 
-struct Settled: Equatable {
-    var reacted: Bool
-    var timedOut: Bool
-    var elapsed: TimeInterval
-}
-
 /// Poll `probe` until the app reacted and went quiet, or did not react in time.
 /// `look`, for apps that change only their pixels, reports whether the window
 /// image changed since it was last asked; a change counts like a notification.
 func waitForQuiet<P: Equatable>(
     before: P, timing: SettleTiming = SettleTiming(), probe: () -> P, look: (() -> Bool)? = nil
-) -> Settled {
+) {
     let started = Date()
     var previous = before
     var changed = false
@@ -223,15 +217,9 @@ func waitForQuiet<P: Equatable>(
         }
         previous = current
         let elapsed = now.timeIntervalSince(started)
-        if changed, now.timeIntervalSince(quietSince) >= timing.quiet {
-            return Settled(reacted: true, timedOut: false, elapsed: elapsed)
-        }
-        if !changed, elapsed >= timing.reaction {
-            return Settled(reacted: false, timedOut: false, elapsed: elapsed)
-        }
-        if elapsed >= timing.timeout {
-            return Settled(reacted: changed, timedOut: true, elapsed: elapsed)
-        }
+        if changed, now.timeIntervalSince(quietSince) >= timing.quiet { return }
+        if !changed, elapsed >= timing.reaction { return }
+        if elapsed >= timing.timeout { return }
     }
 }
 

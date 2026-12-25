@@ -217,37 +217,33 @@ vm.runInContext(source, extensionContext, {
 // ── driving it ──────────────────────────────────────────────────────────────
 
 let nextRequestId = 0;
-async function call(command, params = {}) {
+/** Send a command down one host's port now; the returned function waits for the reply on that port. */
+function post(host, command, params) {
   const id = ++nextRequestId;
-  // The extension's native-port listener is fire-and-forget, so poll for the reply.
-  nativeListener({ id, command, params: { clientId: "agentA", ...params } });
-  let reply;
-  for (let tick = 0; tick < 500 && !reply; tick++) {
-    await new Promise((resume) => setImmediate(resume));
-    reply = sent.find((message) => message.id === id);
-  }
-  if (!reply) throw new Error(`no reply to ${command}`);
+  const nativePort = portFor(host);
+  nativePort.onMessageListener({ id, command, params });
+  return async () => {
+    // The extension's native-port listener is fire-and-forget, so poll for the reply.
+    for (let tick = 0; tick < 500; tick++) {
+      await new Promise((resume) => setImmediate(resume));
+      const reply = nativePort.sent.find((message) => message.id === id);
+      if (reply) return reply;
+    }
+    throw new Error(`no reply to ${command} on ${host}`);
+  };
+}
+
+async function call(command, params = {}) {
+  const reply = await post(MT_HOST, command, { clientId: "agentA", ...params })();
   if (!reply.ok) throw new Error(reply.error);
   return reply.result;
 }
 
 /** Fire several commands in one tick, the way concurrent MCP calls arrive. */
 async function callAll(requests) {
-  const ids = requests.map(([command, params]) => {
-    const id = ++nextRequestId;
-    nativeListener({ id, command, params: { clientId: "agentA", ...params } });
-    return id;
-  });
+  const waits = requests.map(([command, params]) => post(MT_HOST, command, { clientId: "agentA", ...params }));
   const replies = [];
-  for (const id of ids) {
-    let reply;
-    for (let tick = 0; tick < 500 && !reply; tick++) {
-      await new Promise((resume) => setImmediate(resume));
-      reply = sent.find((message) => message.id === id);
-    }
-    if (!reply) throw new Error(`no reply to request ${id}`);
-    replies.push(reply);
-  }
+  for (const wait of waits) replies.push(await wait());
   return replies;
 }
 
@@ -284,8 +280,9 @@ test("the group reads as the product and is told apart by a stable colour", asyn
   const otherGroup = groups.get(tabs.get(other.tabId).groupId);
   assert.equal(otherGroup.title, "MT Code");
   // Colour is hashed from the client id, so the same id always gets it back.
-  assert.equal(typeof group.color, "string");
-  assert.equal(typeof otherGroup.color, "string");
+  const colourFor = (id) => vm.runInContext(`groupColorFor(${JSON.stringify(id)})`, extensionContext);
+  assert.equal(group.color, colourFor("agentA"));
+  assert.equal(otherGroup.color, colourFor("agentC"));
   await call("close_tab", { tabId: again.tabId });
   await call("close_all_tabs", { clientId: "agentC" });
 });
@@ -586,26 +583,12 @@ test("losing the native host keeps every task's tabs and reconnects", async () =
 
 /** Send a command down one host's port and wait for the reply on that port. */
 async function callVia(host, command, params) {
-  const id = ++nextRequestId;
-  const nativePort = portFor(host);
-  nativePort.onMessageListener({ id, command, params });
-  let reply;
-  for (let tick = 0; tick < 500 && !reply; tick++) {
-    await new Promise((resume) => setImmediate(resume));
-    reply = nativePort.sent.find((message) => message.id === id);
-  }
-  if (!reply) throw new Error(`no reply to ${command} on ${host}`);
-  return reply;
+  return post(host, command, params)();
 }
 
-test("every configured host is connected, not just the first that answers", async () => {
-  // MT Code's bundled server and a standalone server are separate bridges;
-  // connecting to one only left the other without a browser.
-  assert.ok(portFor(MT_HOST));
-  assert.ok(portFor(STANDALONE_HOST));
-});
-
-test("each bridge is answered on its own port and keeps its own tabs", async () => {
+// MT Code's bundled server and a standalone server are separate bridges;
+// connecting to one only left the other without a browser.
+test("every configured host is connected, answered on its own port and keeps its own tabs", async () => {
   const mine = await callVia(STANDALONE_HOST, "open_tab", { url: "https://standalone.example", clientId: "standalone-proc" });
   assert.ok(mine.ok);
   assert.ok(!portFor(MT_HOST).sent.some((message) => message.id === mine.id), "reply stayed on its port");
@@ -702,7 +685,6 @@ test("read returns the page text in chunks and says where to continue", async ()
   assert.equal(first.total, text.length);
   const rest = await call("read", { tabId: pageTab, offset: 50, maxChars: 100000 });
   assert.equal(first.text + rest.text, text);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("read with a query keeps matching lines, their neighbours and their heading", async () => {
@@ -713,7 +695,6 @@ test("read with a query keeps matching lines, their neighbours and their heading
   assert.match(found.text, /# Pricing/);
   assert.match(found.text, /Pro costs \$20/);
   assert.doesNotMatch(found.text, /unrelated/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("return_state attaches a fresh snapshot to an action", async () => {
@@ -730,7 +711,6 @@ test("return_state attaches a fresh snapshot to an action", async () => {
   const withState = await callAndWait("click", { tabId: pageTab, index: 3, returnState: true });
   assert.equal(withState.snapshot.title, "After");
   assert.equal(withState.readiness.status, "not_requested", "tab.complete must not claim SPA readiness");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("every stateful action forwards an explicit wait and preserves its successful result", async () => {
@@ -751,7 +731,6 @@ test("every stateful action forwards an explicit wait and preserves its successf
     assert.equal(result.snapshot.title, "Ready", command);
     assert.equal(observations, 2, command);
   }
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("snapshot waits without another action, including an immediate timeout", async () => {
@@ -766,7 +745,6 @@ test("snapshot waits without another action, including an immediate timeout", as
   assert.equal(result.readiness.status, "timeout");
   assert.equal(result.title, "Current");
   assert.equal(actions, 0);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("invalid wait contracts are rejected before any stateful action", async () => {
@@ -793,7 +771,6 @@ test("invalid wait contracts are rejected before any stateful action", async () 
   }
   assert.equal(sideEffects, 0);
   assert.equal(tabs.get(pageTab).url, before);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a readiness evaluation error is not reported as a failed click", async () => {
@@ -813,7 +790,6 @@ test("a readiness evaluation error is not reported as a failed click", async () 
   assert.equal(result.readiness.status, "error");
   assert.equal(result.readiness.error, "invalid CSS selector");
   assert.equal(clicks, 1);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a readiness transport failure preserves the successful action and current snapshot", async () => {
@@ -834,7 +810,6 @@ test("a readiness transport failure preserves the successful action and current 
   assert.equal(result.readiness.error, "readiness transport unavailable");
   assert.equal(result.snapshot.title, "Current");
   assert.equal(clicks, 1);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("an explicit wait rechecks site rules before each selector observation", async () => {
@@ -855,7 +830,6 @@ test("an explicit wait rechecks site rules before each selector observation", as
   assert.match(error, /blocked by the user's Computer Use policy/);
   assert.equal(observations, 1, "a selector was evaluated after the redirect was blocked");
   tab.url = before;
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("navigation loading is bounded and is not confused with an explicit condition", async () => {
@@ -881,7 +855,6 @@ test("a click index that is not a plain number never reaches the page as script"
     assert.match(error, /index must be an element index/);
   }
   assert.ok(!evaluated.some((expression) => expression.includes("leaked")), "the payload was evaluated");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 /**
@@ -928,7 +901,6 @@ test("a click in a shown tab is a real press once the hover reached the element"
   assert.equal(result.route, "input");
   assert.equal(result.target, '[4] div "More"');
   assert.ok(log.hoverAwaited, "the hover check waits for a move Chrome delivers with the next frame");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a click in a background tab plays the press as page events", async () => {
@@ -938,7 +910,6 @@ test("a click in a background tab plays the press as page events", async () => {
   assert.equal(log.pageEvents, 1);
   assert.equal(result.route, "page-events");
   assert.equal(result.why, "the tab is in the background");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a hover that lands elsewhere never presses there, nor plays page events", async () => {
@@ -947,7 +918,6 @@ test("a hover that lands elsewhere never presses there, nor plays page events", 
   assert.deepEqual(log.input, ["mouseMoved", "mouseMoved", "mouseMoved"], "one nudge, then no press");
   assert.equal(log.hoverChecks, 2);
   assert.equal(log.pageEvents, 0);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // Chrome 159 on Linux dropped the first move into a cross-site frame in a
@@ -959,7 +929,6 @@ test("a first move Chrome does not deliver is nudged once, then pressed for real
   assert.equal(log.hoverChecks, 2);
   assert.equal(log.pageEvents, 0);
   assert.equal(result.route, "input");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // Play Console: a checkbox below the fold was "covered", the press went out as
@@ -973,7 +942,6 @@ test("a covered element is never pressed: no real input, no page events, an erro
   assert.match(error, /Nothing was pressed/);
   assert.deepEqual(log.input, []);
   assert.equal(log.pageEvents, 0);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a checkbox click says what the box is now, and when it did not change", async () => {
@@ -991,7 +959,6 @@ test("a checkbox click says what the box is now, and when it did not change", as
     assert.equal(result.target, '[4] input "Release manager"');
     assert.equal(log.pageEvents, 0);
   }
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("an undelivered press falls back once, a press that navigated does not", async () => {
@@ -1003,7 +970,6 @@ test("an undelivered press falls back once, a press that navigated does not", as
   result = await callAndWait("click", { tabId: pageTab, index: 4 });
   assert.equal(log.pageEvents, 0, "a link was followed and then clicked again");
   assert.equal(result.route, "input");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("page events carry a real press's button state and pointer type", () => {
@@ -1040,7 +1006,6 @@ test("return_state does not read a blocked site the action landed on", async () 
   assert.match(error, /blocked by the user's Computer Use policy/);
   assert.equal(snapshots, 0, "the blocked page was read");
   tab.url = before;
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a trailing dot does not take a host out from under its rule", async () => {
@@ -1066,7 +1031,6 @@ test("a debugger session Chrome ended is attached again on the next command", as
   debuggerDetachListener({ tabId: pageTab }, "canceled_by_user");
   await call("snapshot", { tabId: pageTab });
   assert.equal(attaches.filter((id) => id === pageTab).length, before + 1, "re-attached after Chrome detached");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("snapshot forwards bounded pagination and refuses malformed options before evaluation", async () => {
@@ -1092,7 +1056,6 @@ test("snapshot forwards bounded pagination and refuses malformed options before 
   // A client that sends null for an unset optional argument gets the default.
   await call("snapshot", { tabId: pageTab, offset: null, limit: null, waitForSelector: null, waitTimeoutMs: null });
   assert.ok(expressions.at(-1).endsWith('({"offset":0,"limit":250,"base":0})'));
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a snapshot clears indices an earlier snapshot left on now-hidden elements", () => {
@@ -1220,7 +1183,6 @@ test("credentials go from the prompt into the page and never back to the agent",
   assert.ok(filledExpression.includes(secret), "the value reached the page");
   assert.ok(!JSON.stringify(result).includes(secret), "the value did not come back");
   assert.ok(!JSON.stringify(sent).includes(secret), "nothing sent to the host carries it");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("closing the sign-in window cancels without filling", async () => {
@@ -1235,7 +1197,6 @@ test("closing the sign-in window cancels without filling", async () => {
   });
   assert.equal(result.cancelled, true);
   assert.equal(result.filled, undefined);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // #103: a call behind the task's open credential prompt says so at once,
@@ -1258,7 +1219,6 @@ test("a call behind an open credential prompt fails fast and says the user has t
   assert.equal(result.cancelled, true);
   // Once the prompt is answered, the task takes calls again.
   assert.ok(Array.isArray((await callAndWait("list_tabs", {})).tabs));
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // The user typed the code into the page itself instead of the prompt: the
@@ -1288,7 +1248,6 @@ test("a sign-in prompt closes itself when the user fills the page's own field", 
   assert.ok(closedWindows.includes(openedWindows[before].id), "the prompt window was closed");
   // The task takes calls again at once.
   assert.ok(Array.isArray((await callAndWait("list_tabs", {})).tabs));
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a sign-in prompt closes itself when the page moves on, but not for a prefilled field", async () => {
@@ -1318,7 +1277,6 @@ test("a sign-in prompt closes itself when the page moves on, but not for a prefi
   });
   tab.url = startUrl;
   assert.equal(result.moot, "navigated");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // Hosts with their own private secret prompt (MT Code's in-thread card) pass
@@ -1344,7 +1302,6 @@ test("credentials the host already collected fill the page without a prompt", as
   assert.deepEqual([...result.filled], [2]);
   assert.ok(filledExpression.includes(secret));
   assert.ok(!JSON.stringify(result).includes(secret), "the value did not come back");
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("credentials refuse host values on only some fields", async () => {
@@ -1357,7 +1314,6 @@ test("credentials refuse host values on only some fields", async () => {
       : { result: { value: {} } };
   const error = await refuses("request_credentials", { tabId: pageTab, fields: [{ index: 1, value: "a@b" }, { index: 2 }] });
   assert.match(error, /every field or on none/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("credentials refuse an index that is not a text field", async () => {
@@ -1367,7 +1323,6 @@ test("credentials refuse an index that is not a text field", async () => {
       : { result: { value: {} } };
   const error = await refuses("request_credentials", { tabId: pageTab, fields: [{ index: 4 }] });
   assert.match(error, /not a text field/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 // ── tabs the agent's own actions open ──────────────────────────────────────
@@ -1412,11 +1367,6 @@ test("a child of another task's tab is not claimed by this one", async () => {
 
 // ── Tab key ────────────────────────────────────────────────────────────────
 
-let formTab;
-test("a fresh agent tab for the Tab key tests", async () => {
-  formTab = (await call("open_tab", { url: "https://console.example/branding" })).tabId;
-});
-
 test("Tab in a background tab moves focus itself and says where it went", async () => {
   const keys = [];
   pageEval = (method, params) => {
@@ -1426,10 +1376,9 @@ test("Tab in a background tab moves focus itself and says where it went", async 
     }
     return { result: { value: {} } };
   };
-  const result = await callAndWait("press", { tabId: formTab, key: "Tab" });
+  const result = await callAndWait("press", { tabId: pageTab, key: "Tab" });
   assert.deepEqual([...keys], ["rawKeyDown", "keyUp"], "the page still sees the keystroke");
   assert.equal(result.focused, '[7] input "Privacy policy link"');
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a Tab that moves nothing is an error, not a success", async () => {
@@ -1437,9 +1386,8 @@ test("a Tab that moves nothing is an error, not a success", async () => {
     (params.expression ?? "").includes("__cuTabProbe;")
       ? { result: { value: { moved: false, reason: "focus is already on the last element of the page" } } }
       : { result: { value: {} } };
-  const error = await refuses("press", { tabId: formTab, key: "Tab" });
+  const error = await refuses("press", { tabId: pageTab, key: "Tab" });
   assert.match(error, /Tab did not move focus \(focus is already on the last element/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a Tab the page handled itself is a success", async () => {
@@ -1447,9 +1395,8 @@ test("a Tab the page handled itself is a success", async () => {
     (params.expression ?? "").includes("__cuTabProbe;")
       ? { result: { value: { moved: false, handled: true, focused: "textarea" } } }
       : { result: { value: {} } };
-  const result = await callAndWait("press", { tabId: formTab, key: "Tab" });
+  const result = await callAndWait("press", { tabId: pageTab, key: "Tab" });
   assert.equal(result.handledByPage, true);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("Backspace that edited the field is a plain success", async () => {
@@ -1457,10 +1404,9 @@ test("Backspace that edited the field is a plain success", async () => {
     (params.expression ?? "").includes("__cuEditProbe;")
       ? { result: { value: { checked: true, edited: true } } }
       : { result: { value: {} } };
-  const result = await callAndWait("press", { tabId: formTab, key: "Backspace" });
+  const result = await callAndWait("press", { tabId: pageTab, key: "Backspace" });
   assert.equal(result.pressed, "Backspace");
   assert.equal(result.note, undefined);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a Backspace the background tab ignored is deleted by the extension, and says so", async () => {
@@ -1468,9 +1414,8 @@ test("a Backspace the background tab ignored is deleted by the extension, and sa
     (params.expression ?? "").includes("__cuEditProbe;")
       ? { result: { value: { checked: true, edited: true, fallback: true } } }
       : { result: { value: {} } };
-  const result = await callAndWait("press", { tabId: formTab, key: "Backspace" });
+  const result = await callAndWait("press", { tabId: pageTab, key: "Backspace" });
   assert.match(result.note, /deleted the character itself/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a Backspace that changed nothing is an error, not a success (#54)", async () => {
@@ -1478,30 +1423,19 @@ test("a Backspace that changed nothing is an error, not a success (#54)", async 
     (params.expression ?? "").includes("__cuEditProbe;")
       ? { result: { value: { checked: true, edited: false } } }
       : { result: { value: {} } };
-  await assert.rejects(callAndWait("press", { tabId: formTab, key: "Backspace" }), /did not change/);
+  await assert.rejects(callAndWait("press", { tabId: pageTab, key: "Backspace" }), /did not change/);
   pageEval = (method, params) =>
     (params.expression ?? "").includes("__cuEditProbe;")
       ? { result: { value: { checked: true, edited: false, handled: true } } }
       : { result: { value: {} } };
-  assert.equal((await callAndWait("press", { tabId: formTab, key: "Backspace" })).handledByPage, true);
-  pageEval = () => ({ result: { value: {} } });
+  assert.equal((await callAndWait("press", { tabId: pageTab, key: "Backspace" })).handledByPage, true);
 });
 
 // #52: a DevTools command that never answers must not hold the task's queue.
 test("a stalled page call times out, frees the task and never presses late", async () => {
   const owned = await call("open_tab", { url: "https://shop.example/note", sessionId: "stall" });
-  const realSet = extensionContext.setTimeout;
-  const realClear = extensionContext.clearTimeout;
-  const deadlines = new Set();
   let late;
   let inputs = 0;
-  extensionContext.setTimeout = (fn, ms, ...rest) => {
-    if (ms !== 6000) return realSet(fn, ms, ...rest);
-    const timer = { fn };
-    deadlines.add(timer);
-    return timer;
-  };
-  extensionContext.clearTimeout = (timer) => { if (!deadlines.delete(timer)) realClear(timer); };
   pageEval = (method, params) => {
     if (method.startsWith("Input.")) inputs++;
     const expression = params.expression || "";
@@ -1513,20 +1447,17 @@ test("a stalled page call times out, frees the task and never presses late", asy
     return { result: { value: {} } };
   };
   try {
-    const failure = refuses("click", { tabId: owned.tabId, index: 1, sessionId: "stall" });
-    for (let n = 0; n < 50 && !late; n++) await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(late, "the click's target lookup is in flight");
-    for (const timer of [...deadlines]) timer.fn();
-    assert.match(await failure, /Runtime\.evaluate timed out.*not retried/s);
-    // The same task answers again straight away.
-    assert.equal((await call("snapshot", { tabId: owned.tabId, sessionId: "stall" })).title, "Recovered");
-    late({ result: { value: { ok: true, x: 1, y: 1, reachable: true } } });
-    for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(inputs, 0, "a lookup that answers late must not go on to press");
+    await withHeldDeadlines(async (fire) => {
+      const failure = refuses("click", { tabId: owned.tabId, index: 1, sessionId: "stall" });
+      await fire(() => late);
+      assert.match(await failure, /Runtime\.evaluate timed out.*not retried/s);
+      // The same task answers again straight away.
+      assert.equal((await call("snapshot", { tabId: owned.tabId, sessionId: "stall" })).title, "Recovered");
+      late({ result: { value: { ok: true, x: 1, y: 1, reachable: true } } });
+      for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(inputs, 0, "a lookup that answers late must not go on to press");
+    });
   } finally {
-    extensionContext.setTimeout = realSet;
-    extensionContext.clearTimeout = realClear;
-    pageEval = () => ({ result: { value: {} } });
     await call("close_all_tabs", { sessionId: "stall" });
   }
 });
@@ -1590,7 +1521,7 @@ test("open_tab with no browser window open opens one, unfocused, and says so", a
     assert.match(opened.note, /had no browser window open .*profile chooser.*a new window was opened/);
     assert.notEqual(tabs.get(opened.tabId).groupId, -1, "grouped like any agent tab");
     const listed = await call("list_tabs", { sessionId: "nowindow" });
-    assert.ok(listed.tabs.some((tab) => tab.tabId === opened.tabId || tab.id === opened.tabId), "it is the task's tab");
+    assert.ok(listed.tabs.some((tab) => tab.tabId === opened.tabId), "it is the task's tab");
   } finally {
     noNormalWindow = false;
     await call("close_all_tabs", { sessionId: "nowindow" });
@@ -1610,7 +1541,7 @@ test("a tab Chrome will not group still opens, is reported, and is the task's (#
     assert.equal(opened.grouped, false);
     assert.match(opened.note, /the tab is open, but Chrome would not add it to the agent's tab group \(Grouping is not supported/);
     const listed = await call("list_tabs", { sessionId: "nogroup" });
-    assert.ok(listed.tabs.some((tab) => tab.tabId === opened.tabId || tab.id === opened.tabId), "it is the task's tab");
+    assert.ok(listed.tabs.some((tab) => tab.tabId === opened.tabId), "it is the task's tab");
     groupFailure = null;
     await call("close_all_tabs", { sessionId: "nogroup" });
     assert.ok(!tabs.has(opened.tabId), "cleanup closes it");
@@ -1652,7 +1583,7 @@ function playHiddenPage({ drawsAfter = 2, listed = [{ i: 0, tag: "button", label
     const shown = emulations >= drawsAfter;
     const expression = params.expression ?? "";
     if (params.awaitPromise) return { result: { value: shown } };
-    if (expression.includes("visibleSelectorInPage")) return { result: { value: { met: shown, frames: 0, shown } } };
+    if (expression.includes("visibleSelectorInPage")) return { result: { value: { met: shown, shown } } };
     if (expression.includes("queryAll(document, sel")) {
       return { result: { value: { title: "Call", url: "https://fathom.example/calls/1", elements: shown ? listed : [], total: shown ? listed.length : 0, shown } } };
     }
@@ -1710,7 +1641,6 @@ test("an empty read of a drawn page says how much text is hidden by CSS", async 
       : { result: { value: {} } };
   const read = await call("read", { tabId: pageTab });
   assert.match(read.note, /about 1200 characters of text, but none of it is shown/);
-  pageEval = () => ({ result: { value: {} } });
 });
 
 test("a selector wait on an undrawn page asks once for it to be drawn, then sees the selector", async () => {
@@ -1844,19 +1774,19 @@ test("fill selects the field, inserts the text through Chrome and checks it took
 
 test("fill reports a direct set when Chrome's input never reached the field", async () => {
   const tab = (await call("open_tab", { url: "https://console.example/listing", sessionId: "fill2" })).tabId;
-  const checks = [];
+  let checks = 0;
   pageEval = (method, params) => {
     const expression = params.expression ?? "";
     if (expression.includes("__cuFillBefore = value()")) return { result: { value: { ok: true, tag: "input", label: "Title" } } };
     if (expression.includes("const expected =")) {
-      checks.push(/if \(true &&/.test(expression));
+      checks++;
       return { result: { value: { ok: true, matches: true, fallback: true, length: 3 } } };
     }
     return { result: { value: {} } };
   };
   try {
     const result = await callAndWait("fill", { tabId: tab, index: 2, text: "new", sessionId: "fill2" });
-    assert.deepEqual([...checks], [true], "one check, allowed to set the value");
+    assert.equal(checks, 1, "one check, which sets the value itself");
     assert.equal(result.matches, true);
     assert.match(result.note, /set its value directly/);
   } finally {
@@ -2650,7 +2580,7 @@ test("wait_for_selector is met by a match inside a frame", async () => {
   pageEval = (method, params, tabId, session) => {
     const expression = params.expression ?? "";
     if (expression.includes("invalid CSS selector")) {
-      return { result: { value: session === "S-CHAT" ? { met: true } : { met: false, frames: 1, shown: true } } };
+      return { result: { value: session === "S-CHAT" ? { met: true } : { met: false, shown: true } } };
     }
     if (expression === "document.title") return { result: { value: "Support Conversations Widget" } };
     return played(method, params, tabId, session);
@@ -2791,16 +2721,6 @@ test("screenshot captures a background tab at the size asked for, without showin
 // the screencast that held the tab.
 test("a screenshot that times out names the cause and ends its screencast", async () => {
   const tab = (await call("open_tab", { url: "https://shop.example/about", sessionId: "shot2" })).tabId;
-  const realSet = extensionContext.setTimeout;
-  const realClear = extensionContext.clearTimeout;
-  const deadlines = new Set();
-  extensionContext.setTimeout = (fn, ms, ...rest) => {
-    if (ms !== 6000) return realSet(fn, ms, ...rest);
-    const timer = { fn };
-    deadlines.add(timer);
-    return timer;
-  };
-  extensionContext.clearTimeout = (timer) => { if (!deadlines.delete(timer)) realClear(timer); };
   const sent = [];
   let stalled = false;
   pageEval = (method, params) => {
@@ -2815,19 +2735,16 @@ test("a screenshot that times out names the cause and ends its screencast", asyn
     return { result: { value: {} } };
   };
   try {
-    const failure = refuses("screenshot", { tabId: tab, sessionId: "shot2" });
-    for (let n = 0; n < 50 && !stalled; n++) await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(stalled, "the capture is in flight");
-    for (const timer of [...deadlines]) timer.fn();
-    const message = await failure;
-    assert.match(message, /did not hand back a frame of this tab within 6 s/);
-    assert.match(message, /browser_snapshot and browser_read need no frame/);
-    assert.doesNotMatch(message, /Whether the action took effect is unknown/, "a capture changes nothing");
-    assert.equal(sent.at(-1), "Page.stopScreencast");
+    await withHeldDeadlines(async (fire) => {
+      const failure = refuses("screenshot", { tabId: tab, sessionId: "shot2" });
+      await fire(() => stalled);
+      const message = await failure;
+      assert.match(message, /did not hand back a frame of this tab within 6 s/);
+      assert.match(message, /browser_snapshot and browser_read need no frame/);
+      assert.doesNotMatch(message, /Whether the action took effect is unknown/, "a capture changes nothing");
+      assert.equal(sent.at(-1), "Page.stopScreencast");
+    });
   } finally {
-    extensionContext.setTimeout = realSet;
-    extensionContext.clearTimeout = realClear;
-    pageEval = () => ({ result: { value: {} } });
     await call("close_all_tabs", { sessionId: "shot2" });
   }
 });
@@ -2992,6 +2909,9 @@ for (const [name, body] of checks) {
   } catch (error) {
     failed += 1;
     console.log(`FAIL ${name}\n     ${error.message}`);
+  } finally {
+    // Whatever page the test played, the next one starts from the default.
+    pageEval = () => ({ result: { value: {} } });
   }
 }
 console.log(failed ? `\n${failed} failed` : `\n${checks.length} passed`);

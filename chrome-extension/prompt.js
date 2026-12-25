@@ -58,8 +58,8 @@ chrome.runtime.sendMessage({ type: "cu-prompt-init", id }).then((spec) => {
       const label = document.createElement("label");
       const input = document.createElement("input");
       input.id = `f${field.index}`;
-      input.type = INPUT_TYPES[field.kind] ?? "text";
-      input.autocomplete = AUTOCOMPLETE[field.kind] ?? "off";
+      input.type = INPUT_TYPES[field.kind];
+      input.autocomplete = AUTOCOMPLETE[field.kind];
       if (field.kind === "code") input.inputMode = "numeric";
       input.dataset.index = String(field.index);
       label.htmlFor = input.id;

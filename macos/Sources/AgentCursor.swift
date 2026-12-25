@@ -20,7 +20,6 @@ import Security
 // commands ride a Unix socket:
 //
 //     {"x": 400, "y": 260}              move (screen coordinates, top-left origin)
-//     {"x": 400, "y": 260, "press": true}  move (no click ring)
 //     {"hide": true}                    fade out until the next move
 //
 // Fade is driven by Computer Use tool activity (see noteDesktopTool*),
@@ -75,13 +74,7 @@ final class AgentCursor {
     /// that click afterward land in sync with the visible pointer.
     func show(at point: CGPoint) {
         guard agentCursorEnabled else { return }
-        moveAndWait(to: point, press: false)
-    }
-
-    /// Move the agent pointer to a screen point, waiting for the animation.
-    func press(at point: CGPoint) {
-        guard agentCursorEnabled else { return }
-        moveAndWait(to: point, press: true)
+        move(to: point)
     }
 
     /// Point at a spot for the user (point_at): move there with an optional
@@ -94,7 +87,7 @@ final class AgentCursor {
         pendingLabel = label ?? ""
         holdUntil = Date().addingTimeInterval(seconds)
         lock.unlock()
-        moveAndWait(to: point, press: false)
+        move(to: point)
         lock.lock()
         defer { lock.unlock() }
         return connection != nil || listenerFD >= 0
@@ -103,7 +96,7 @@ final class AgentCursor {
     /// Non-blocking hop for mid-drag visuals (must not sleep while a button is down).
     func glide(at point: CGPoint) {
         guard agentCursorEnabled else { return }
-        moveNoWait(to: point)
+        move(to: point, blocking: false)
     }
 
     func hide() {
@@ -173,44 +166,25 @@ final class AgentCursor {
         return 8.0
     }
 
-    private func moveAndWait(to point: CGPoint, press: Bool) {
+    private func move(to point: CGPoint, blocking: Bool = true) {
         guard Self.isRepresentableScreenPoint(point) else { return }
-        let wait: useconds_t
-        var needsStartupSlack = false
         lock.lock()
-        wait = travelWaitMicros(to: point)
+        var wait = travelWaitMicros(to: point)
         let flight = PointerSpeed.current.flightSeconds(
             distance: lastPoint.map { Double(hypot(point.x - $0.x, point.y - $0.y)) })
         ensureRunning()
-        needsStartupSlack = connection == nil && PointerSpeed.current != .fastest
+        if connection == nil && PointerSpeed.current != .fastest { wait += 220_000 }
         // If the overlay could not start, drop the event instead of queuing
         // forever and growing `pending` for the lifetime of the MCP server.
         if connection != nil || listenerFD >= 0 {
             var message: [String: Any] = ["x": Int(point.x), "y": Int(point.y), "ms": Int(flight * 1000)]
-            if press { message["press"] = true }
             if let label = pendingLabel { message["label"] = label }
             pendingLabel = nil
             sendLocked(message)
             lastPoint = point
         }
         lock.unlock()
-
-        var total = wait
-        if needsStartupSlack { total += 220_000 }
-        if total > 0 { usleep(total) }
-    }
-
-    private func moveNoWait(to point: CGPoint) {
-        guard Self.isRepresentableScreenPoint(point) else { return }
-        lock.lock()
-        let flight = PointerSpeed.current.flightSeconds(
-            distance: lastPoint.map { Double(hypot(point.x - $0.x, point.y - $0.y)) })
-        ensureRunning()
-        if connection != nil || listenerFD >= 0 {
-            sendLocked(["x": Int(point.x), "y": Int(point.y), "ms": Int(flight * 1000)])
-            lastPoint = point
-        }
-        lock.unlock()
+        if blocking, wait > 0 { usleep(wait) }
     }
 
     /// Overlay messages use `Int` coordinates — reject non-finite / out-of-range
@@ -299,7 +273,7 @@ final class AgentCursor {
             }
         }
 
-        // If nothing connects, tear down the listener so later show/press retries
+        // If nothing connects, tear down the listener so later moves retry
         // startup instead of queuing forever into a dead socket.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) { [weak self] in
             guard let self else { return }
@@ -352,21 +326,7 @@ final class AgentCursor {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
 
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = path.utf8CString
-        guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-            close(fd)
-            return false
-        }
-        withUnsafeMutablePointer(to: &address.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
-                for (index, byte) in pathBytes.enumerated() {
-                    dest[index] = byte
-                }
-            }
-        }
-
+        var address = bridgeAddress(path)
         let bindResult = withUnsafePointer(to: &address) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -432,9 +392,6 @@ final class AgentCursor {
             listenerSource = nil
             listenerFD = -1
             source.cancel()
-        } else if listenerFD >= 0 {
-            close(listenerFD)
-            listenerFD = -1
         }
         if let socketPath {
             unlink(socketPath)
@@ -695,7 +652,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
     /// target so reorientation happens on approach — not after landing.
     private var current: CGPoint?
     private var target: CGPoint = .zero
-    private var velocity: CGVector = .zero
     private var pathFrom: CGPoint = .zero
     private var pathC1: CGPoint = .zero
     private var pathC2: CGPoint = .zero
@@ -750,22 +706,7 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
             return
         }
 
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = socketPath.utf8CString
-        guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-            close(fd)
-            NSApplication.shared.terminate(nil)
-            return
-        }
-        withUnsafeMutablePointer(to: &address.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
-                for (index, byte) in pathBytes.enumerated() {
-                    dest[index] = byte
-                }
-            }
-        }
-
+        var address = bridgeAddress(socketPath)
         // The parent listens before openApplication returns; retry briefly in
         // case Launch Services schedules us first.
         var connected = false
@@ -819,7 +760,7 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         // Servers before 0.18 sent no duration; fly at the old pace for them.
         requestedDuration = (message["ms"] as? Int).map { min(1, max(0, Double($0) / 1000)) }
         caption = (message["label"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        begin(CGPoint(x: x, y: y), popping: message["press"] as? Bool == true)
+        begin(CGPoint(x: x, y: y))
     }
 
     /// Flight time the server asked for (see PointerSpeed), or nil.
@@ -891,7 +832,7 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         captionPanel.setFrameTopLeftPoint(NSPoint(x: point.x + 18, y: flippedY - 30))
     }
 
-    private func begin(_ point: CGPoint, popping _: Bool) {
+    private func begin(_ point: CGPoint) {
         let panel = ensurePanel()
         target = point
 
@@ -899,7 +840,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         if fresh {
             fadeGeneration &+= 1
             current = point
-            velocity = .zero
             pathActive = false
             view?.tilt = 0
             place(point)
@@ -924,7 +864,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         let dist = hypot(dx, dy)
         if dist < 3 {
             current = point
-            velocity = .zero
             pathActive = false
             view?.tilt = 0
             place(point)
@@ -963,7 +902,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         pathDuration = requestedDuration ?? min(0.45, max(0.12, 0.10 + Double(dist) / 1800.0))
         pathElapsed = 0
         pathActive = true
-        velocity = .zero
         lastTickAt = nil
         startAnimating()
     }
@@ -989,20 +927,14 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
         let dt = min(1.0 / 30.0, max(1.0 / 120.0, lastTickAt.map { now - $0 } ?? (1.0 / 60.0)))
         lastTickAt = now
 
-        if pathActive, var cur = current {
+        if pathActive, current != nil {
             pathElapsed += dt
             let u = min(1.0, pathElapsed / max(0.001, pathDuration))
             // Ease-in-out along the flight path.
             let t = u * u * (3 - 2 * u)
             let pos = Self.cubicBezier(pathFrom, pathC1, pathC2, pathTo, CGFloat(t))
             let tan = Self.cubicBezierTangent(pathFrom, pathC1, pathC2, pathTo, CGFloat(t))
-            velocity = CGVector(
-                dx: (pos.x - cur.x) / CGFloat(dt),
-                dy: (pos.y - cur.y) / CGFloat(dt)
-            )
-            cur = pos
-            current = cur
-            view.velocity = velocity
+            current = pos
 
             // Tip tracks path tangent continuously — the turn into upright is
             // the last part of the curve, not a settle spin after arrival.
@@ -1019,8 +951,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
 
             if u >= 1 {
                 current = pathTo
-                velocity = .zero
-                view.velocity = .zero
                 view.tilt = 0
                 pathActive = false
             }
@@ -1105,8 +1035,6 @@ private final class OverlayController: NSObject, NSApplicationDelegate {
 /// idle breathe. No click ring.
 private final class BubbleView: NSView {
     var phase: CGFloat = 0
-    /// Unused for drawing now (no squash); kept so motion code can still assign it.
-    var velocity: CGVector = .zero
     /// Path heading in radians (2D spin only); upright (0) when landed.
     var tilt: CGFloat = 0
 

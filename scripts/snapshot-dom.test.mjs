@@ -486,8 +486,7 @@ try {
     assert.deepEqual(framed.elements.map((el) => el.label), ["Page"]);
     const missing = await ready("#nowhere");
     assert.equal(missing.met, false);
-    assert.equal(missing.frames, 1);
-    console.log("PASS snapshot and readiness report the visible frames they could not search");
+    console.log("PASS a snapshot reports the visible frames it could not search");
   }
 
   if (suite === "all" || suite === "background") {
@@ -627,7 +626,7 @@ try {
       const prepared = await evaluate(fill.prepare(index));
       assert.equal(prepared.ok, true, JSON.stringify(prepared));
       await command("Input.insertText", { text });
-      return evaluate(fill.check(index, text, true));
+      return evaluate(fill.check(index, text));
     };
     const inlineTitle = (onInput) => set(`<h1><span id="title" contenteditable="true" aria-label="Recording title">Old title</span></h1>`)
       .then(() => evaluate(`document.getElementById('title').addEventListener('input', ${onInput}); true`));
@@ -650,10 +649,9 @@ try {
     // A span that was never editable still fails, and nothing is written into it.
     await set('<span id="plain" tabindex="0" role="textbox" aria-label="Plain">Keep</span>');
     const plainIndex = (await snapshot()).elements.find((el) => el.label === "Plain")?.i;
-    if (Number.isInteger(plainIndex)) {
-      assert.equal((await evaluate(fill.prepare(plainIndex))).ok, false);
-      assert.equal(await evaluate("document.getElementById('plain').innerText"), "Keep");
-    }
+    assert.ok(Number.isInteger(plainIndex), 'no element "Plain" in the snapshot');
+    assert.equal((await evaluate(fill.prepare(plainIndex))).ok, false);
+    assert.equal(await evaluate("document.getElementById('plain').innerText"), "Keep");
     console.log("PASS fill still refuses an element that is not a text field");
     await command("Emulation.setFocusEmulationEnabled", { enabled: false });
   }

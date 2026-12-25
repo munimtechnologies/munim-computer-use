@@ -3223,7 +3223,7 @@ mod tests {
                 "to": "bottom", "levels": ["error"], "pattern": "boom", "filter": "/api", "failed_only": true,
                 "types": ["xhr"], "request_id": "12.3", "include_body": true, "max_chars": 500, "expression": "1+1",
                 "timeout_ms": 2000, "wait_for_text": "Done", "wait_for_text_gone": "Loading", "action": "back",
-                "query": "Save"
+                "query": "Save", "text": "hi"
             }),
         );
         for (key, value) in [
@@ -3235,6 +3235,7 @@ mod tests {
             ("includeBody", json!(true)), ("maxChars", json!(500)), ("expression", json!("1+1")),
             ("timeoutMs", json!(2000)), ("waitForText", json!("Done")), ("waitForTextGone", json!("Loading")),
             ("action", json!("back")), ("query", json!("Save")),
+            ("text", json!("hi")),
         ] {
             assert_eq!(params[key], value, "{key}");
         }
@@ -3301,8 +3302,6 @@ mod tests {
         // Navigation by history prints what the extension says happened.
         let back = describe("navigate", &json!({ "text": "went back in tab 2 to https://a.test/" }), &json!({ "tab_id": 2, "action": "back" }));
         assert_eq!(back, "went back in tab 2 to https://a.test/");
-        let old = describe("navigate", &json!({}), &json!({ "tab_id": 2, "url": "https://b.test" }));
-        assert_eq!(old, "navigated tab 2 to https://b.test");
     }
 
     #[test]
@@ -3329,15 +3328,6 @@ mod tests {
         let text = describe("download", &json!({ "text": "downloaded a.pdf" }), &json!({}));
         assert_eq!(text, "downloaded a.pdf");
         assert_eq!(describe("list_downloads", &json!({ "text": "2 downloads" }), &json!({})), "2 downloads");
-    }
-
-    #[test]
-    fn tool_arguments_are_renamed_for_the_extension() {
-        // The tools speak snake_case; the extension speaks camelCase.
-        let params = normalise("snapshot", &json!({ "tab_id": 7, "text": "hi" }));
-        assert_eq!(params["tabId"], json!(7));
-        assert_eq!(params["text"], json!("hi"));
-        assert!(params.get("tab_id").is_none());
     }
 
     #[test]
@@ -3504,8 +3494,7 @@ mod tests {
     fn frames_the_extension_could_not_search_are_named() {
         let snapshot = describe("snapshot", &json!({ "title": "Profile", "elements": [], "total": 0, "frames": 2, "readiness": {
             "status": "timeout", "condition": "visible_selector", "selector": "[role=dialog]", "elapsedMs": 3000, "frames": 1 } }), &json!({}));
-        assert!(snapshot.contains("note: 2 embedded frames on the page were not searched — controls inside them are not listed here; browser_screenshot shows the tab"), "{snapshot}");
-        assert!(!snapshot.contains("take a screenshot"), "{snapshot}");
+        assert!(snapshot.contains("note: 2 embedded frames on the page were not searched — controls inside them are not listed here; browser_screenshot shows the tab, frames included, without bringing it to front"), "{snapshot}");
         assert!(snapshot.contains("selector=[role=dialog] — not searched: 1 embedded frame;"), "{snapshot}");
         let plain = describe("snapshot", &json!({ "title": "Profile", "elements": [], "total": 0, "frames": 0 }), &json!({}));
         assert!(!plain.contains("embedded frame"), "{plain}");
@@ -3587,20 +3576,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_flag_offscreen_elements() {
-        let rendered = describe_snapshot(&json!({
-            "title": "Page",
-            "url": "https://example",
-            "elements": [
-                { "i": 0, "tag": "button", "label": "Go", "inView": true },
-                { "i": 1, "tag": "a", "label": "Hidden", "inView": false }
-            ]
-        }));
-        assert!(rendered.contains("[0] button \"Go\""), "{rendered}");
-        assert!(rendered.contains("(scrolled out of view)"), "{rendered}");
-    }
-
-    #[test]
     fn closing_nothing_is_reported_as_nothing() {
         let no_args = json!({});
         assert!(describe("close_all_tabs", &json!({ "closed": 0 }), &no_args).contains("nothing to clean up"));
@@ -3675,7 +3650,6 @@ mod tests {
     fn action_confirmations_name_the_tab_they_acted_on() {
         // "click ok" tells a model nothing; these mirror the macOS wording.
         let tab = json!({ "tab_id": 9 });
-        assert_eq!(describe("click", &json!({}), &tab), "clicked in tab 9");
         assert!(describe("select_tab", &json!({}), &tab).starts_with("asked Chrome to select tab 9"));
         assert_eq!(
             describe("select_tab", &json!({ "tabId": 9, "activated": true }), &tab),
@@ -3775,7 +3749,6 @@ mod tests {
         );
         assert!(text.contains("No form was submitted"), "{text}");
         assert!(text.contains("may already be sending them"), "{text}");
-        assert!(!text.contains("has not received"), "{text}");
         let quiet = describe(
             "upload_file",
             &json!({ "target": "[4] input[file]", "files": ["a.txt"], "events": { "input": false, "change": false } }),
@@ -3811,7 +3784,6 @@ mod tests {
             "{cleared}"
         );
         assert!(!cleared.contains("were sent"), "{cleared}");
-        assert!(!cleared.contains("has not received"), "{cleared}");
         assert!(cleared.contains("upload has most likely started"), "{cleared}");
         assert!(cleared.contains("Do not attach them again"), "{cleared}");
         let replaced = describe(

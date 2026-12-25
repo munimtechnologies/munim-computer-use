@@ -424,18 +424,4 @@ mod tests {
         assert_eq!(super::live_line(12, true), r#"live: {"seq":12,"changed":true}"#);
         assert_eq!(super::live_line(0, false), r#"live: {"seq":0,"changed":false}"#);
     }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn other_platforms_fall_back_to_an_ordinary_screenshot() {
-        let request = super::LiveRequest {
-            display: 0,
-            max_width: 1400,
-            format: crate::capture::CaptureFormat::Png,
-            after: None,
-            wait_ms: 0,
-            pointer: false,
-        };
-        assert!(matches!(super::frame(&request), Err(super::LiveError::Unsupported)));
-    }
 }

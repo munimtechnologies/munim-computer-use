@@ -111,10 +111,8 @@ const SLOT = { munim: 0, "Cua Driver": 1, "Windows-MCP": 2, "MacOS-MCP": 2, zavo
 // A log axis over whichever of `steps` the data needs.
 function logAxis(values, steps) {
   const lo = Math.min(...values), hi = Math.max(...values);
-  const below = steps.filter((s) => s <= lo);
-  const above = steps.filter((s) => s >= hi);
-  const min = below.length ? below[below.length - 1] : steps[0];
-  const max = above.length ? above[0] : steps[steps.length - 1];
+  const min = steps.findLast((s) => s <= lo) ?? steps[0];
+  const max = steps.find((s) => s >= hi) ?? steps[steps.length - 1];
   return { min, max, ticks: steps.filter((s) => s >= min && s <= max) };
 }
 
@@ -166,7 +164,7 @@ function scaleChart(t, mode, run) {
         body += `<circle cx="${x(size)}" cy="${p.y(s[p.key][j], y0)}" r="4" fill="${colour(s)}" stroke="${t.surface}" stroke-width="2"/>`;
       });
     }
-    // End labels; lines that end within a label's height share one label.
+    // End labels, grouped where lines end within a label's height of each other.
     const ends = runs.map((s, i) => ({ i, y: p.y(s[p.key][SIZES.length - 1], y0), value: s[p.key][SIZES.length - 1] }))
       .sort((a, b) => a.y - b.y);
     const groups = [];

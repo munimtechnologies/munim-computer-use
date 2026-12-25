@@ -176,9 +176,6 @@ private final class DaemonState {
 
     let isBrowser = Self.isBrowser(app)
     let siteNeedles = websites.map { $0.lowercased() }
-    if websiteFilterMode == "includeOnly" && siteNeedles.isEmpty {
-      return false
-    }
     let includeOnly = websiteFilterMode == "includeOnly"
 
     // Private-mode markers may live in the title even when AXURL is an ordinary https URL.
@@ -221,8 +218,8 @@ private final class DaemonState {
   private func browserContext(for app: NSRunningApplication) -> BrowserContext {
     var context = BrowserContext()
     let ax = AXUIElementCreateApplication(app.processIdentifier)
-    if let focused = chAxElement(ax, kAXFocusedUIElementAttribute as String) {
-      var focusedWindow = chAxElement(focused, kAXWindowAttribute as String)
+    if let focused = axElement(ax, kAXFocusedUIElementAttribute as String) {
+      var focusedWindow = axElement(focused, kAXWindowAttribute as String)
       // Prefer document/window URL over the focused element's AXURL — links
       // expose their target as AXURL and would bypass website privacy filters.
       if let doc = chAxString(focused, "AXDocument"), !doc.isEmpty {
@@ -237,7 +234,7 @@ private final class DaemonState {
       // Window title carries private-browsing chrome; always prefer it over the
       // focused element title (often a link label, not the tab chrome).
       if focusedWindow == nil {
-        focusedWindow = chAxElement(focused, kAXWindowAttribute as String)
+        focusedWindow = axElement(focused, kAXWindowAttribute as String)
       }
       if let window = focusedWindow,
          let title = chAxString(window, kAXTitleAttribute as String),
@@ -313,7 +310,6 @@ private final class DaemonState {
   private static func isPrivateBrowsing(text: String) -> Bool {
     text.contains("chrome://private")
       || text.contains("chrome-search://local-ntp")
-      || text.hasPrefix("about:privatebrowsing")
       || text.contains("about:privatebrowsing")
       || text.contains("private browsing")
       || text.contains("edge://private")
@@ -329,41 +325,39 @@ private final class DaemonState {
     guard !rawNeedle.isEmpty else { return false }
     let isPathNeedle = rawNeedle.contains("/")
     let needle = rawNeedle.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    if needle.isEmpty && !isPathNeedle { return false }
     // Strip query/fragment so nested URLs in ?next= cannot spoof includeOnly matches.
     let page = Self.stripQueryAndFragment(url).lowercased()
     if isPathNeedle {
-      return pathNeedleMatches(page: page, rawNeedle: rawNeedle)
+      return pathNeedleMatches(page: page, needle: rawNeedle)
     }
-    guard let host = urlHosts(page).first else {
+    guard let host = urlHost(page) else {
       return page == needle || page.hasSuffix(".\(needle)")
     }
     return host == needle || host.hasSuffix(".\(needle)")
   }
 
-  private static func pathNeedleMatches(page: String, rawNeedle: String) -> Bool {
-    let needle = rawNeedle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  private static func pathNeedleMatches(page: String, needle: String) -> Bool {
     if needle.contains("://") {
       let filterPage = stripQueryAndFragment(needle).lowercased()
-      guard let wantHost = urlHosts(filterPage).first, let haveHost = urlHosts(page).first else {
+      guard let wantHost = urlHost(filterPage), let haveHost = urlHost(page) else {
         return false
       }
       guard haveHost == wantHost || haveHost.hasSuffix(".\(wantHost)") else { return false }
       let wantPath = normalizePath(pagePath(filterPage))
       if wantPath == "/" { return true }
-      return pathPrefixMatch(normalizePath(pagePath(page)), wantPath)
+      return pathPrefixMatch(pagePath(page), wantPath)
     }
     if needle.hasPrefix("/") {
-      return pathPrefixMatch(normalizePath(pagePath(page)), normalizePath(needle))
+      return pathPrefixMatch(pagePath(page), needle)
     }
     if let slash = needle.firstIndex(of: "/") {
       let hostPart = String(needle[..<slash])
       let pathPart = String(needle[needle.index(after: slash)...])
         .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      guard !hostPart.isEmpty, let host = urlHosts(page).first else { return false }
+      guard let host = urlHost(page) else { return false }
       guard host == hostPart || host.hasSuffix(".\(hostPart)") else { return false }
       if pathPart.isEmpty { return true }
-      return pathPrefixMatch(normalizePath(pagePath(page)), "/\(pathPart)")
+      return pathPrefixMatch(pagePath(page), pathPart)
     }
     return false
   }
@@ -400,8 +394,8 @@ private final class DaemonState {
     return String(raw[..<end])
   }
 
-  private static func urlHosts(_ raw: String) -> [String] {
-    var hosts: [String] = []
+  /// The first host named in `raw`.
+  private static func urlHost(_ raw: String) -> String? {
     var rest = raw
     while let range = rest.range(of: "://") {
       let after = rest[range.upperBound...]
@@ -411,19 +405,11 @@ private final class DaemonState {
       let host = (hostPart.split(separator: ":").first.map(String.init) ?? hostPart)
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased()
-      if !host.isEmpty {
-        hosts.append(host)
-      }
+      if !host.isEmpty { return host }
       rest = String(after[end...])
     }
-    if hosts.isEmpty, let parsed = URL(string: raw), let host = parsed.host?.lowercased(), !host.isEmpty {
-      hosts.append(host)
-    }
-    return hosts
-  }
-
-  private static func urlHost(_ raw: String) -> String? {
-    urlHosts(raw).first
+    if let host = URL(string: raw)?.host?.lowercased(), !host.isEmpty { return host }
+    return nil
   }
 
   @discardableResult
@@ -490,13 +476,7 @@ private final class DaemonState {
     if let name = app.localizedName { appPayload["name"] = name }
     if let path = app.bundleURL?.path { appPayload["path"] = path }
 
-    let ax = AXUIElementCreateApplication(app.processIdentifier)
-    var windowTitle = pageContext.windowTitle
-    if windowTitle == nil,
-       let focusedWindow = chAxElement(ax, kAXFocusedWindowAttribute as String)
-    {
-      windowTitle = chAxString(focusedWindow, kAXTitleAttribute as String)
-    }
+    let windowTitle = pageContext.windowTitle ?? focusedWindowTitle(AXUIElementCreateApplication(app.processIdentifier))
 
     var record: [String: Any] = [
       "id": UUID().uuidString,
@@ -528,17 +508,12 @@ private final class DaemonState {
     }
 
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    let focused = chAxElement(axApp, kAXFocusedUIElementAttribute as String)
+    let focused = axElement(axApp, kAXFocusedUIElementAttribute as String)
     let role = focused.flatMap { chAxString($0, kAXRoleAttribute as String) }
     let desc = focused.flatMap { chAxString($0, kAXDescriptionAttribute as String) }
       ?? focused.flatMap { chAxString($0, kAXTitleAttribute as String) }
     let value = focused.flatMap { chAxString($0, kAXValueAttribute as String) }
-    var windowTitle = pageContext.windowTitle
-    if windowTitle == nil,
-       let focusedWindow = chAxElement(axApp, kAXFocusedWindowAttribute as String)
-    {
-      windowTitle = chAxString(focusedWindow, kAXTitleAttribute as String)
-    }
+    let windowTitle = pageContext.windowTitle ?? focusedWindowTitle(axApp)
 
     let focusKey = "\(app.processIdentifier)|\(windowTitle ?? "")|\(role ?? "")|\(desc ?? "")|\(value?.count ?? 0)|\((value ?? "").prefix(200))"
     guard focusKey != lastFocusKey else { return }
@@ -565,17 +540,11 @@ private final class DaemonState {
   }
 }
 
-// Prefixed helpers avoid colliding with main.swift's internal AX utilities.
-private func chAxCopy(_ el: AXUIElement, _ attr: String) -> AnyObject? {
-  var value: AnyObject?
-  return AXUIElementCopyAttributeValue(el, attr as CFString, &value) == .success ? value : nil
+private func focusedWindowTitle(_ app: AXUIElement) -> String? {
+  axElement(app, kAXFocusedWindowAttribute as String).flatMap { chAxString($0, kAXTitleAttribute as String) }
 }
 
+// Unlike axString, keeps empty strings and ignores numbers.
 private func chAxString(_ el: AXUIElement, _ attr: String) -> String? {
-  chAxCopy(el, attr) as? String
-}
-
-private func chAxElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
-  guard let v = chAxCopy(el, attr), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-  return (v as! AXUIElement)
+  axCopy(el, attr) as? String
 }

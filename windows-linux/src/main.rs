@@ -1494,7 +1494,7 @@ fn run_desktop_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::{element_id, point_from, text_result};
+    use super::{element_id, point_from};
     use crate::platform::Point;
     use serde_json::json;
 
@@ -1919,12 +1919,5 @@ mod tests {
 
         let nothing = super::run_steps(&json!({ "steps": [{ "tool": "nope" }] }), Some(&mut desktop), &mut browser);
         assert_eq!(text_of(&nothing), "error: step 1: unknown tool 'nope'; nothing was run");
-    }
-
-    #[test]
-    fn tool_errors_are_reported_in_band() {
-        let result = text_result("error: nope", true);
-        assert_eq!(result["isError"], json!(true));
-        assert_eq!(result["content"][0]["type"], json!("text"));
     }
 }

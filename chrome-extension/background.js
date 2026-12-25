@@ -124,32 +124,6 @@ async function restoreOwnedState() {
     clients.clear();
     tabOwner.clear();
 
-    // Legacy single-owner shape: { tabs, groupId }.
-    if (Array.isArray(state.tabs)) {
-      const legacy = clientState("legacy");
-      for (const tabId of state.tabs) {
-        if (typeof tabId !== "number") continue;
-        try {
-          await chrome.tabs.get(tabId);
-          legacy.tabs.add(tabId);
-          tabOwner.set(tabId, "legacy");
-        } catch {
-          // Tab closed while the service worker was asleep.
-        }
-      }
-      // The legacy shape predates adoption, so every restored tab is agent-created.
-      legacy.groupId = typeof state.groupId === "number" ? state.groupId : null;
-      if (legacy.groupId !== null) {
-        try {
-          await chrome.tabGroups.get(legacy.groupId);
-        } catch {
-          legacy.groupId = null;
-        }
-      }
-      await persistOwnedState();
-      return;
-    }
-
     const serialized = state.clients && typeof state.clients === "object" ? state.clients : {};
     for (const [clientId, entry] of Object.entries(serialized)) {
       if (!entry || typeof entry !== "object") continue;
@@ -166,11 +140,9 @@ async function restoreOwnedState() {
           // Tab closed while the service worker was asleep.
         }
       }
-      for (const item of Array.isArray(entry.adopted) ? entry.adopted : []) {
-        // 0.4.0 stored [tabId, favIconUrl] pairs; later versions store bare ids.
-        const tabId = Array.isArray(item) ? item[0] : item;
+      for (const tabId of Array.isArray(entry.adopted) ? entry.adopted : []) {
         // Only tabs that survived the ownership restore above can stay adopted.
-        if (typeof tabId === "number" && next.tabs.has(tabId)) next.adopted.add(tabId);
+        if (next.tabs.has(tabId)) next.adopted.add(tabId);
       }
       next.groupId = typeof entry.groupId === "number" ? entry.groupId : null;
       if (next.groupId !== null) {
@@ -777,17 +749,18 @@ async function releaseTab(clientId, tabId) {
   return { released: tabId, clientId, handedOff };
 }
 
-/// Close a captured set of one client's agent tabs. Only mutates that client's
+/// Close the agent tabs one client has right now. Only mutates that client's
 /// ownership so a peer MCP client's tabs survive.
-async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_all_tabs") {
-  const state = clients.get(clientId);
+async function closeAllTabs(clientId, reason = "close_all_tabs") {
+  const state = clientState(clientId);
+  const expectedGroupId = state.groupId;
   let released = 0;
   let closed = 0;
-  for (const id of ids) {
+  for (const id of Array.from(state.tabs)) {
     if (tabOwner.get(id) !== clientId) continue;
     // An adopted tab is the user's. Cleanup hands it back; it is never closed,
     // which is the whole reason adoption is tracked separately from ownership.
-    if (state?.adopted.has(id)) {
+    if (state.adopted.has(id)) {
       await hideCursor(id);
       await detachTab(id);
       await unmarkTab(id);
@@ -797,7 +770,7 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
     }
     closed += 1;
     await noteClosed(clientId, id, reason);
-    if (state) state.tabs.delete(id);
+    state.tabs.delete(id);
     tabOwner.delete(id);
     attached.delete(id);
     forgetPage(id);
@@ -807,7 +780,7 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
       // Already closed by the user; nothing to do.
     }
   }
-  if (state && expectedGroupId !== null && state.groupId === expectedGroupId) {
+  if (expectedGroupId !== null && state.groupId === expectedGroupId) {
     try {
       const remaining = await chrome.tabs.query({ groupId: expectedGroupId });
       // Ungroup stragglers that are not part of this client's owned set — a
@@ -826,16 +799,11 @@ async function closeOwnedTabs(clientId, ids, expectedGroupId, reason = "close_al
       state.groupId = null;
     }
   }
-  if (state && state.tabs.size === 0 && state.groupId === null) {
+  if (state.tabs.size === 0 && state.groupId === null) {
     clients.delete(clientId);
   }
   await persistOwnedState();
   return { closed, released, clientId };
-}
-
-async function closeAllTabs(clientId, reason = "close_all_tabs") {
-  const state = clientState(clientId);
-  return closeOwnedTabs(clientId, Array.from(state.tabs), state.groupId, reason);
 }
 
 function assertOwned(clientId, tabId) {
@@ -2337,8 +2305,7 @@ async function clickAt(tabId, x, y, how = clickHow({})) {
 /// Uses the PNG rendered from BubbleView in AgentCursor.swift (not a hand-traced
 /// SVG) so Chrome and desktop stay pixel-matched: same glow, fill, rim, shape.
 /// The overlay asset is the 2x render (224px shown at 112 CSS px) so it stays as
-/// crisp as the desktop panel on Retina/HiDPI displays; the 1x file is kept for
-/// the tab favicon.
+/// crisp as the desktop panel on Retina/HiDPI displays.
 /// Motion mirrors the desktop overlay: slow fade-in, cubic flight with tip
 /// following path tangent, and fade-out after Computer Use tools stop (not a
 /// short idle after the last pixel move).
@@ -2478,7 +2445,6 @@ const PAINT_CURSOR_JS = `
           while (delta < -Math.PI) delta += Math.PI * 2;
           tilt += delta * Math.min(1, 0.12 + t * 0.55);
         }
-        if (u >= 1) tilt = 0;
         place(px, py, tilt);
         if (u < 1) {
           st.raf = requestAnimationFrame(tick);
@@ -2498,12 +2464,8 @@ const PAINT_CURSOR_JS = `
       el.style.opacity = '0';
     }, taskFadeMs);
 
-    return {
-      ok: true,
-      waitMs: waitMs,
-      fresh: fresh,
-      dist: dist
-    };
+    const art = !!el.querySelector('img');
+    return { ok: true, waitMs: waitMs, hasGlow: art, darkFill: art };
   })
 `;
 
@@ -2511,18 +2473,8 @@ async function paintCursor(tabId, x, y) {
   try {
     const res = await send(tabId, "Runtime.evaluate", {
       expression:
-        `(() => {` +
-        `  const r = (${PAINT_CURSOR_JS})(${Number(x)}, ${Number(y)}, ${JSON.stringify(CURSOR_IMG_URL)},` +
-        `    ${CURSOR_FADE_IN_MS}, ${CURSOR_FADE_OUT_MS}, ${CURSOR_TASK_FADE_MS}, ${CURSOR_HOTSPOT});` +
-        `  const el = document.getElementById('__munimAgentCursor');` +
-        `  if (!el) return { ok: false, reason: 'paint produced no element' };` +
-        `  const img = el.querySelector('img');` +
-        `  return Object.assign({}, r, {` +
-        `    hasGlow: !!(img && /cursor-(?:112|224)\\.png/.test(img.src)),` +
-        `    darkFill: !!(img && /cursor-(?:112|224)\\.png/.test(img.src)),` +
-        `    transform: el.style.transform || ''` +
-        `  });` +
-        `})()`,
+        `(${PAINT_CURSOR_JS})(${Number(x)}, ${Number(y)}, ${JSON.stringify(CURSOR_IMG_URL)},` +
+        ` ${CURSOR_FADE_IN_MS}, ${CURSOR_FADE_OUT_MS}, ${CURSOR_TASK_FADE_MS}, ${CURSOR_HOTSPOT})`,
       returnByValue: true,
     });
     if (res?.exceptionDetails) {
@@ -2740,6 +2692,11 @@ async function evaluateValue(tabId, expression, failure, frame = undefined) {
 /// the page itself. A frame that went away (it navigated, or its site's
 /// process ended) takes its indices with it.
 async function liveFrameForIndex(tabId, index, access) {
+  // The index is spliced into the scripts that run in the page, so only a
+  // plain snapshot index may reach them: anything else would run as page script.
+  if (!Number.isInteger(index) || index < 0) {
+    throw new Error("index must be an element index from browser_snapshot");
+  }
   const frame = frameForIndex(tabId, index);
   if (!frame) return undefined;
   const sessions = childSessions.get(tabId);
@@ -2782,15 +2739,10 @@ async function pointInPage(tabId, frame, x, y) {
 /// itself. `route` says which one ran, and `target` which element it was, so
 /// an ignored click can be told from a stale index.
 async function clickElement(tabId, index, access, how = clickHow({})) {
-  // The index is spliced into the scripts that run in the page, so only a
-  // plain snapshot index may reach them: anything else would run as page script.
-  if (!Number.isInteger(index) || index < 0) {
-    throw new Error("index must be an element index from browser_snapshot");
-  }
   const frame = await liveFrameForIndex(tabId, index, access);
   const found = await evaluateValue(tabId, CLICK_TARGET_JS(index), "click failed", frame);
   if (!found.ok) throw new Error(found.reason || "click failed");
-  const target = describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : "") +
+  const target = describeTarget(index, found, frame) +
     (how.plain ? "" : ` (${how.name})`);
   // A point in a frame's document is pressed at its place on the page.
   const point = await pointInPage(tabId, frame, found.x, found.y);
@@ -2889,8 +2841,8 @@ async function clickElement(tabId, index, access, how = clickHow({})) {
   };
 }
 
-function describeTarget(index, { tag, label }) {
-  return `[${index}] ${tag}${label ? ` "${label}"` : ""}`;
+function describeTarget(index, { tag, label }, frame) {
+  return `[${index}] ${tag}${label ? ` "${label}"` : ""}${frame ? ` in frame "${frame.name || "frame"}"` : ""}`;
 }
 
 const BUTTON_MASKS = { left: 1, right: 2, middle: 4 };
@@ -3343,7 +3295,7 @@ async function pressKey(tabId, rawKey, rawModifiers) {
     if (!error?.opened) throw error;
     return openedDialog(error.dialog, pressed);
   }
-  if (backspace) return { ...(await finishBackspace(tabId, frame)), pressed: press.label };
+  if (backspace) return finishBackspace(tabId, frame);
   if (!tab) {
     const after = await evaluateValue(tabId, KEY_RESULT_JS, "key press failed", frame).catch(() => ({}));
     const where = frame && after.focused ? ` in frame "${await nameOfFrame(tabId, frame)}"` : "";
@@ -3443,16 +3395,15 @@ const FILL_PREPARE_JS = (index) => `(() => {
     ok: true,
     tag: el.tagName.toLowerCase() + (el.tagName === 'INPUT' && el.type !== 'text' ? '[' + el.type + ']' : ''),
     label,
-    secret: el.tagName === 'INPUT' && el.type === 'password',
   };
 })()`;
 
-/// After the text went in: whether the field now holds exactly it. With
-/// `force`, a field Chrome's input never reached (no beforeinput at all) is
-/// set directly, with the input event a framework listens for; a page that
-/// got the input and refused or reshaped it is left as it decided. Only a non-secret value comes back, and only
-/// when it differs from what was asked for.
-const FILL_CHECK_JS = (index, expected, force) => `(() => {
+/// After the text went in: whether the field now holds exactly it. A field
+/// Chrome's input never reached (no beforeinput at all) is set directly, with
+/// the input event a framework listens for; a page that got the input and
+/// refused or reshaped it is left as it decided. Only a non-secret value comes
+/// back, and only when it differs from what was asked for.
+const FILL_CHECK_JS = (index, expected) => `(() => {
   const saved = globalThis.__cuFillTarget;
   delete globalThis.__cuFillTarget;
   let target = saved?.index === ${index} && saved.el.isConnected ? saved : null;
@@ -3479,7 +3430,7 @@ const FILL_CHECK_JS = (index, expected, force) => `(() => {
   const norm = (text) => field ? text : text.replace(/\\s+/g, ' ').trim();
   let fallback = false;
   const editable = field || el.isContentEditable;
-  if (${force} && editable && norm(value()) !== norm(expected) && value() === before && !reached) {
+  if (editable && norm(value()) !== norm(expected) && value() === before && !reached) {
     if (field) {
       const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
       if (setter) setter.call(el, expected); else el.value = expected;
@@ -3493,7 +3444,7 @@ const FILL_CHECK_JS = (index, expected, force) => `(() => {
   const matches = norm(now) === norm(expected);
   const secret = el.tagName === 'INPUT' && el.type === 'password';
   return {
-    ok: true, matches, fallback, unchanged: now === before && !reached, length: now.length,
+    ok: true, matches, fallback, length: now.length,
     ...(matches || secret ? {} : { value: now.slice(0, 300) }),
   };
 })()`;
@@ -3521,13 +3472,13 @@ async function fillElement(tabId, index, text, access) {
   }
   // When Chrome's input never reached the field (a Chrome that would not
   // emulate focus, say), the check sets the value directly, once.
-  const check = await evaluateValue(tabId, FILL_CHECK_JS(index, text, true), "fill failed", frame);
+  const check = await evaluateValue(tabId, FILL_CHECK_JS(index, text), "fill failed", frame);
   if (!check.ok) throw new Error(check.reason || "fill failed");
   await markTab(tabId);
   if (check.gone) {
     return {
       filled: true,
-      target: describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : ""),
+      target: describeTarget(index, found, frame),
       length: [...text].length,
       matches: null,
       note: "the text reached the field, then the page replaced the element, so its value could not be read back — " +
@@ -3536,7 +3487,7 @@ async function fillElement(tabId, index, text, access) {
   }
   return {
     filled: true,
-    target: describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : ""),
+    target: describeTarget(index, found, frame),
     length: [...text].length,
     matches: check.matches,
     ...(check.fallback ? { note: "Chrome's text input did not reach the field, so the extension set its value directly" } : {}),
@@ -3633,7 +3584,7 @@ async function selectOption(tabId, index, values, access) {
   return {
     selected: result.selected,
     changed: result.changed,
-    target: describeTarget(index, result) + (frame ? ` in frame "${frame.name || "frame"}"` : ""),
+    target: describeTarget(index, result, frame),
   };
 }
 
@@ -3661,13 +3612,10 @@ const HOVER_EVENTS_JS = (index) => `(() => {
 /// menu or tooltip that appears on hover. Found, scrolled into view and checked
 /// the way a click is; nothing is pressed.
 async function hoverElement(tabId, index, access) {
-  if (!Number.isInteger(index) || index < 0) {
-    throw new Error("index must be an element index from browser_snapshot");
-  }
   const frame = await liveFrameForIndex(tabId, index, access);
   const found = await evaluateValue(tabId, CLICK_TARGET_JS(index), "hover failed", frame);
   if (!found.ok) throw new Error(found.reason || "hover failed");
-  const target = describeTarget(index, found) + (frame ? ` in frame "${frame.name || "frame"}"` : "");
+  const target = describeTarget(index, found, frame);
   const point = await pointInPage(tabId, frame, found.x, found.y);
   if (point.why && !found.covered) {
     found.covered = true;
@@ -3794,7 +3742,6 @@ async function screenshot(tabId, { format = "png", quality, maxWidth, fullPage =
   // page coordinates; the reply's `clip` gives its top-left in the viewport.
   let area = null;
   if (index !== undefined) {
-    if (!Number.isInteger(index) || index < 0) throw new Error("index must be an element index from browser_snapshot");
     const frame = await liveFrameForIndex(tabId, index, access);
     const found = await evaluateValue(tabId, ELEMENT_CENTRE_JS(index), "could not find the element", frame);
     if (!found.ok) throw new Error(found.reason);
@@ -4161,11 +4108,6 @@ async function uploadFiles(tabId, index, paths, access) {
   }
 }
 
-async function navigate(tabId, url) {
-  await chrome.tabs.update(tabId, { url });
-  return { tabId, url };
-}
-
 /// Back, forward or reload. The page history entry is looked up first so the
 /// user's site rules are checked against where the tab is going, not after.
 async function moveInHistory(clientId, p, action) {
@@ -4400,8 +4342,7 @@ function testsValueAttribute(selector) {
  * A visible match in the top-level document or an open shadow root inside it,
  * not arbitrary application readiness. A selector is matched within each
  * root, so it cannot name a host and something in its shadow tree at once.
- * Child frames are not searched; `frames` counts the visible ones so a
- * timeout can say so.
+ * Child frames are searched separately (see probeFrames).
  */
 function visibleSelectorInPage(selector, visible, dom) {
   let matches;
@@ -4411,20 +4352,15 @@ function visibleSelectorInPage(selector, visible, dom) {
     return { error: "invalid CSS selector" };
   }
   if (matches.some(visible)) return { met: true };
-  const shown = document.visibilityState === "visible";
-  const frames = dom.queryAll(document, "iframe,frame").filter((frame) => {
-    const r = frame.getBoundingClientRect();
-    return r.width >= 100 && r.height >= 40 && visible(frame);
-  }).length;
-  return { met: false, frames, shown };
+  return { met: false, shown: document.visibilityState === "visible" };
 }
 
 /**
- * The selector in the tab's frames: met in the first frame showing a match
- * (with its name), else how many frames could not be searched (gone, or not
- * allowed by the user's site rules).
+ * Evaluate `expression` in the tab's frames: met in the first frame whose
+ * answer has `key` true (with its name), else how many frames could not be
+ * searched (gone, or not allowed by the user's site rules).
  */
-async function selectorInFrames(p) {
+async function probeFrames(p, expression, key) {
   if (!(await hasChildFrames(p.tabId))) return { met: false, unread: 0 };
   let unread = 0;
   for (const frame of await tabFrames(p.tabId)) {
@@ -4434,12 +4370,8 @@ async function selectorInFrames(p) {
       continue;
     }
     try {
-      const res = await evaluateIn(p.tabId, frame, {
-        expression: `(${visibleSelectorInPage.toString()})(${JSON.stringify(p.waitForSelector)}, ${isElementVisibleInPage.toString()}, (${pageDomInPage.toString()})())`,
-        returnByValue: true,
-      });
-      const value = res?.result?.value;
-      if (value?.met === true) return { met: true, frame: await nameOfFrame(p.tabId, frame) };
+      const res = await evaluateIn(p.tabId, frame, { expression, returnByValue: true });
+      if (res?.result?.value?.[key] === true) return { met: true, frame: await nameOfFrame(p.tabId, frame) };
     } catch (error) {
       if (error?.dialog) throw error;
       unread++;
@@ -4458,6 +4390,7 @@ async function waitForReadiness(p) {
     status, condition: "visible_selector", selector: p.waitForSelector,
     elapsedMs: Date.now() - start, ...extra,
   });
+  const expression = `(${visibleSelectorInPage.toString()})(${JSON.stringify(p.waitForSelector)}, ${isElementVisibleInPage.toString()}, (${pageDomInPage.toString()})())`;
   let redrawn = false;
   while (true) {
     // Recheck on every observation: the action or a redirect may leave the
@@ -4467,10 +4400,7 @@ async function waitForReadiness(p) {
     // In particular, a slow image must not hide an already-rendered dialog.
     let res;
     try {
-      res = await send(p.tabId, "Runtime.evaluate", {
-        expression: `(${visibleSelectorInPage.toString()})(${JSON.stringify(p.waitForSelector)}, ${isElementVisibleInPage.toString()}, (${pageDomInPage.toString()})())`,
-        returnByValue: true,
-      });
+      res = await send(p.tabId, "Runtime.evaluate", { expression, returnByValue: true });
     } catch (error) {
       // Nothing renders while a dialog is open; waiting longer cannot help.
       if (error?.dialog) {
@@ -4489,13 +4419,11 @@ async function waitForReadiness(p) {
     // Not on the page itself: a support chat or an embedded form renders in
     // a frame, which is its own document.
     let inFrames = { met: false, unread: 0 };
-    if (!value?.error) {
-      try {
-        inFrames = await selectorInFrames(p);
-      } catch (error) {
-        if (error?.dialog) {
-          return outcome("error", { error: `the page is paused behind JavaScript ${error.dialog.type} dialog ${error.dialog.id}` });
-        }
+    try {
+      inFrames = await probeFrames(p, expression, "met");
+    } catch (error) {
+      if (error?.dialog) {
+        return outcome("error", { error: `the page is paused behind JavaScript ${error.dialog.type} dialog ${error.dialog.id}` });
       }
     }
     if (inFrames.met) return outcome("met", { frame: inFrames.frame });
@@ -5074,7 +5002,7 @@ async function requestCredentials(clientId, p) {
       const kind = CREDENTIAL_KINDS.includes(field.kind)
         ? field.kind
         : page.type === "password" ? "password" : page.type === "email" ? "email" : "text";
-      return { index: field.index, kind, label: page.label, pageType: page.type };
+      return { index: field.index, kind, label: page.label };
     }),
   };
   // The host app already asked the user in its own private prompt (MT Code's
@@ -5121,9 +5049,7 @@ async function requestCredentials(clientId, p) {
   return fillCredentialFields(p.tabId, spec.origin, entries);
 }
 
-// ── dispatch ────────────────────────────────────────────────────────────────
-
-// ── 0.19: scroll, drag, console, network, evaluate, text waits ──────────────
+// ── scroll, drag, console, network, evaluate, text waits ────────────────────
 
 /** Whether a call asked for a readiness condition (selector or text). */
 function hasWait(p) {
@@ -5148,27 +5074,6 @@ function visibleTextInPage(needle, dom) {
 
 const TEXT_PROBE_JS = (text) =>
   `(${visibleTextInPage.toString()})(${JSON.stringify(text)}, (${pageDomInPage.toString()})())`;
-
-/** The text in the tab's frames: found in the first frame showing it, else how many could not be searched. */
-async function textInFrames(p, text) {
-  if (!(await hasChildFrames(p.tabId))) return { found: false, unread: 0 };
-  let unread = 0;
-  for (const frame of await tabFrames(p.tabId)) {
-    if (frame.main) continue;
-    if (!frameAllowed(p, frame.url)) {
-      unread++;
-      continue;
-    }
-    try {
-      const res = await evaluateIn(p.tabId, frame, { expression: TEXT_PROBE_JS(text), returnByValue: true });
-      if (res?.result?.value?.found === true) return { found: true, frame: await nameOfFrame(p.tabId, frame) };
-    } catch (error) {
-      if (error?.dialog) throw error;
-      unread++;
-    }
-  }
-  return { found: false, unread };
-}
 
 /** Poll for text to show or to go, in the page and its frames. */
 async function waitForTextReadiness(p) {
@@ -5196,18 +5101,18 @@ async function waitForTextReadiness(p) {
       continue;
     }
     if (!gone && value.found) return outcome("met");
-    let frames = { found: false, unread: 0 };
+    let frames = { met: false, unread: 0 };
     if (!(gone && value.found)) {
       try {
-        frames = await textInFrames(p, text);
+        frames = await probeFrames(p, TEXT_PROBE_JS(text), "found");
       } catch (error) {
         if (error?.dialog) {
           return outcome("error", { error: `the page is paused behind JavaScript ${error.dialog.type} dialog ${error.dialog.id}` });
         }
       }
     }
-    if (!gone && frames.found) return outcome("met", { frame: frames.frame });
-    if (gone && !value.found && !frames.found) {
+    if (!gone && frames.met) return outcome("met", { frame: frames.frame });
+    if (gone && !value.found && !frames.met) {
       return outcome("met", frames.unread ? { frames: frames.unread } : {});
     }
     if (value.shown === false && !redrawn && Date.now() < deadline) {
@@ -5313,7 +5218,7 @@ function scrollLine(direction, state) {
   const start = pos <= 1;
   const edge = vertical ? (end ? "; it is at the bottom" : start ? "; it is at the top" : "")
     : (end ? "; it is at the right edge" : start ? "; it is at the left edge" : "");
-  return { line: `${state.target} is at ${pos} of ${size} px (${view} px in view)${edge}`, end, start };
+  return `${state.target} is at ${pos} of ${size} px (${view} px in view)${edge}`;
 }
 
 /** Where a scroll or drag acts: an index, a viewport point, or the page's centre. */
@@ -5364,7 +5269,7 @@ async function scrollTab(tabId, p) {
   // Measured at the same point, in its own document's coordinates.
   state = await evaluateValue(tabId, SCROLL_STATE_JS(at.local.x, at.local.y, null, horizontal), "scroll failed", at.frame).catch(() => state);
   await markTab(tabId);
-  const { line } = scrollLine(direction, state ?? { target: "the page", top: 0, left: 0, height: 0, width: 0, viewHeight: 0, viewWidth: 0 });
+  const line = scrollLine(direction, state ?? { target: "the page", top: 0, left: 0, height: 0, width: 0, viewHeight: 0, viewWidth: 0 });
   const what = p.to !== undefined ? `scrolled to the ${p.to}` : `scrolled ${direction} ${amount}`;
   // An endless list loads more once the bottom is reached, so it is not at the
   // bottom any more by the time it is measured: say that it grew.
@@ -5389,10 +5294,6 @@ async function dragInTab(tabId, p) {
   if (p.fromIndex === undefined && p.fromX === undefined) throw new Error("give from_index, or from_x and from_y");
   if (p.toIndex === undefined && p.toX === undefined) throw new Error("give to_index, or to_x and to_y");
   const to = await pointFor(tabId, p, { index: p.toIndex, x: p.toX, y: p.toY }, "drop target");
-  const mouse = (type, at, extra = {}) => send(tabId, "Input.dispatchMouseEvent", {
-    type, x: at.x, y: at.y, button: type === "mouseMoved" && !extra.held ? "none" : "left",
-    buttons: extra.held ? 1 : 0, ...(type !== "mouseMoved" ? { clickCount: 1 } : {}), pointerType: "mouse",
-  });
   let intercepted = null;
   const caught = new Promise((resolve) => dragWaiters.set(tabId, resolve));
   caught.then((data) => { intercepted = data; });
@@ -5400,7 +5301,7 @@ async function dragInTab(tabId, p) {
   let route = "mouse";
   try {
     await paintCursor(tabId, from.x, from.y).catch(() => {});
-    await mouse("mouseMoved", from);
+    await send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: from.x, y: from.y, button: "none", buttons: 0, pointerType: "mouse" });
     await send(tabId, "Input.dispatchMouseEvent", {
       type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1, pointerType: "mouse",
     });
@@ -5414,10 +5315,9 @@ async function dragInTab(tabId, p) {
     await sleep(30);
     if (intercepted) {
       route = "drag and drop";
-      for (const type of ["dragEnter", "dragOver"]) {
+      for (const type of ["dragEnter", "dragOver", "drop"]) {
         await send(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data: intercepted });
       }
-      await send(tabId, "Input.dispatchDragEvent", { type: "drop", x: to.x, y: to.y, data: intercepted });
     }
     await send(tabId, "Input.dispatchMouseEvent", {
       type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1, pointerType: "mouse",
@@ -5647,7 +5547,6 @@ async function evaluateInTab(tabId, p) {
   let frame;
   let prefix = "";
   if (p.index !== undefined) {
-    if (!Number.isInteger(p.index) || p.index < 0) throw new Error("index must be an element index from browser_snapshot");
     frame = await liveFrameForIndex(tabId, p.index, p);
     prefix = `const el = (${pageDomInPage.toString()})().byIndex(${p.index}); if (!el) throw new Error('element ${p.index} is no longer on the page');\n`;
   }
@@ -5663,18 +5562,14 @@ async function evaluateInTab(tabId, p) {
     throw new Error(`the expression threw: ${redactText(ex.exception?.description?.split("\n")[0] ?? ex.text ?? "error")}`);
   }
   const value = res?.result?.value;
-  let json;
-  try {
-    json = value === undefined ? (res?.result?.type === "undefined" ? "undefined" : String(res?.result?.description ?? "")) : JSON.stringify(value);
-  } catch {
-    json = String(value);
-  }
+  const json = value !== undefined ? JSON.stringify(value)
+    : res?.result?.type === "undefined" ? "undefined" : String(res?.result?.description ?? "");
   const cut = json.length > maxChars;
   await markTab(tabId);
   return { text: `${res?.result?.type ?? "value"}: ${cut ? json.slice(0, maxChars) + `… (${json.length} characters, cut at ${maxChars})` : json}` };
 }
 
-// ── 0.20: downloads ─────────────────────────────────────────────────────────
+// ── downloads ───────────────────────────────────────────────────────────────
 //
 // Downloads go to the user's Downloads folder through chrome.downloads, with
 // Chrome's own safety checks: a file Chrome flags as dangerous is cancelled,
@@ -5682,7 +5577,7 @@ async function evaluateInTab(tabId, p) {
 // remembered (per client, for this service worker's life) for
 // browser_list_downloads.
 
-/** downloadId → { clientId, tabId, at, source } */
+/** downloadId → { clientId, at } */
 const agentDownloads = new Map();
 const DOWNLOAD_KEEP = 200;
 
@@ -5744,7 +5639,6 @@ async function downloadInTab(clientId, p) {
     await checkSite(clientId, p.url, p.sites, "download from");
     source = p.url;
   } else {
-    if (!Number.isInteger(p.index) || p.index < 0) throw new Error("index must be an element index from browser_snapshot");
     const frame = await liveFrameForIndex(p.tabId, p.index, p);
     const found = await evaluateValue(p.tabId, DOWNLOAD_TARGET_JS(p.index), "could not read the element", frame);
     if (!found.ok) throw new Error(found.reason);
@@ -5783,7 +5677,7 @@ async function downloadInTab(clientId, p) {
   if (id === undefined) {
     id = await chrome.downloads.download({ url: source, conflictAction: "uniquify", saveAs: false, ...(filename ? { filename } : {}) });
   }
-  agentDownloads.set(id, { clientId, tabId: p.tabId, at: Date.now() });
+  agentDownloads.set(id, { clientId, at: Date.now() });
   while (agentDownloads.size > DOWNLOAD_KEEP) agentDownloads.delete(agentDownloads.keys().next().value);
   const { item, blocked } = await settleDownload(id, start + timeout);
   const d = describeDownload(item);
@@ -5813,6 +5707,16 @@ async function listDownloads(clientId, p) {
     lines.push(`#${id}  ${d.state}  ${d.size}  ${agoText(now - entry.at)} ago  ${d.path || d.name}  from ${d.source}`);
   }
   return { text: [`downloads the agent started: ${lines.length}, oldest first`, ...(lines.length ? lines : ["(none)"])].join("\n") };
+}
+
+// ── dispatch ────────────────────────────────────────────────────────────────
+
+/** The calling client's id, once it is checked that it owns the tab and may do `verb` on its site. */
+async function requireTab(p, verb) {
+  const clientId = requireClientId(p);
+  assertOwned(clientId, p.tabId);
+  await checkTab(clientId, p.tabId, p.sites, verb);
+  return clientId;
 }
 
 const handlers = {
@@ -5885,16 +5789,15 @@ const handlers = {
     if (action === "url") {
       if (typeof p.url !== "string" || !p.url) throw new Error("url is required to load a page (or pass action back, forward or reload)");
       await checkSite(clientId, p.url, p.sites, "open");
-      return withState(p, { ...(await navigate(p.tabId, p.url)), action, text: `navigated tab ${p.tabId} to ${p.url}` });
+      await chrome.tabs.update(p.tabId, { url: p.url });
+      return withState(p, { tabId: p.tabId, url: p.url, action, text: `navigated tab ${p.tabId} to ${p.url}` });
     }
     if (p.url !== undefined) throw new Error(`url is only for action url, not ${action}`);
     return withState(p, await moveInHistory(clientId, p, action));
   },
   snapshot: async (p) => {
     validateReadiness(p);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "read");
+    const clientId = await requireTab(p, "read");
     const readiness = hasWait(p) ? await waitForReadiness(p) : undefined;
     await checkTab(clientId, p.tabId, p.sites, "read");
     const state = p.query !== undefined ? await snapshotQuery(p.tabId, p)
@@ -5902,16 +5805,12 @@ const handlers = {
     return readiness ? { ...state, readiness } : state;
   },
   read: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "read");
+    await requireTab(p, "read");
     return readPage(p.tabId, { query: p.query, maxChars: p.maxChars, offset: p.offset, includeLinks: p.includeLinks, access: p });
   },
   click: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "click in");
+    const clientId = await requireTab(p, "click in");
     noteAgentInput(clientId, p.tabId);
     const how = clickHow(p);
     const result = p.index !== undefined ? await clickElement(p.tabId, p.index, p, how) : await clickAt(p.tabId, p.x, p.y, how);
@@ -5919,69 +5818,51 @@ const handlers = {
   },
   type: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "type in");
+    await requireTab(p, "type in");
     return withState(p, await typeText(p.tabId, p.text));
   },
   press: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "press keys in");
+    const clientId = await requireTab(p, "press keys in");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await pressKey(p.tabId, p.key, p.modifiers));
   },
   fill: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "type in");
+    const clientId = await requireTab(p, "type in");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await fillElement(p.tabId, p.index, p.text, p));
   },
   select_option: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "choose an option in");
+    const clientId = await requireTab(p, "choose an option in");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await selectOption(p.tabId, p.index, p.values, p));
   },
   hover: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "point at");
+    await requireTab(p, "point at");
     const result = p.index !== undefined ? await hoverElement(p.tabId, p.index, p) : await hoverAt(p.tabId, p.x, p.y);
     return withState(p, result);
   },
   upload_file: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "upload files to");
+    const clientId = await requireTab(p, "upload files to");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await uploadFiles(p.tabId, p.index, p.paths, p));
   },
   screenshot: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "look at");
+    await requireTab(p, "look at");
     if (p.fullPage !== undefined && typeof p.fullPage !== "boolean") throw new Error("full_page must be true or false");
     if (p.fullPage === true && p.index !== undefined) throw new Error("give full_page or index, not both");
     return screenshot(p.tabId, { format: p.format, quality: p.quality, maxWidth: p.maxWidth, fullPage: p.fullPage === true, index: p.index, access: p });
   },
   handle_dialog: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "answer a dialog on");
+    await requireTab(p, "answer a dialog on");
     return handleDialog(p.tabId, { action: p.action, promptText: p.promptText, dialogId: p.dialogId });
   },
   page_errors: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "read");
+    await requireTab(p, "read");
     // Watching for failed requests starts when the agent attaches. A tab it has
     // not attached to yet (just taken over, or never acted on) is attached now;
     // that reads nothing from the page and does not navigate, reload or show
@@ -5992,49 +5873,35 @@ const handlers = {
   },
   scroll: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "scroll in");
+    const clientId = await requireTab(p, "scroll in");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await scrollTab(p.tabId, p));
   },
   drag: async (p) => {
     validateReadiness(p, true);
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "drag in");
+    const clientId = await requireTab(p, "drag in");
     noteAgentInput(clientId, p.tabId);
     return withState(p, await dragInTab(p.tabId, p));
   },
   console: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "read");
+    await requireTab(p, "read");
     return consoleMessages(p.tabId, p);
   },
   network: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "read");
+    await requireTab(p, "read");
     return networkRequests(p.tabId, p);
   },
   evaluate: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "run code in");
+    await requireTab(p, "run code in");
     return evaluateInTab(p.tabId, p);
   },
   download: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "download from");
+    const clientId = await requireTab(p, "download from");
     return downloadInTab(clientId, p);
   },
   list_downloads: async (p) => listDownloads(requireClientId(p), p),
   request_credentials: async (p) => {
-    const clientId = requireClientId(p);
-    assertOwned(clientId, p.tabId);
-    await checkTab(clientId, p.tabId, p.sites, "sign in to");
+    const clientId = await requireTab(p, "sign in to");
     return requestCredentials(clientId, p);
   },
 };

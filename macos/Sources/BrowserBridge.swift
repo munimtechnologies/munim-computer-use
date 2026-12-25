@@ -217,50 +217,51 @@ func enableNoSigPipe(_ fd: Int32) {
     _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
 }
 
-/// Fill in a `sockaddr_un` for the bridge path.
-func bridgeAddress() -> sockaddr_un {
+/// Fill in a `sockaddr_un` for a socket path (the bridge's own by default).
+func bridgeAddress(_ path: String = bridgeSocketPath) -> sockaddr_un {
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     _ = withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-        bridgeSocketPath.withCString { src in
+        path.withCString { src in
             strncpy(UnsafeMutableRawPointer(pathPtr).assumingMemoryBound(to: CChar.self), src, 103)
         }
     }
     return addr
 }
 
-/// Whether a server is already listening on the bridge socket.
+/// Whether the bridge socket file is a leftover that may be deleted.
 ///
 /// The socket file outlives the process that made it, so its presence proves
-/// nothing — only a successful connect distinguishes a live owner from a stale
-/// file left behind by a crash.
-enum BridgeSocketProbe {
-    case live
-    case stale
-    case unknown
-}
-
-func probeBridgeSocket() -> BridgeSocketProbe {
-    guard FileManager.default.fileExists(atPath: bridgeSocketPath) else { return .stale }
+/// nothing: only a refused connect shows that nobody listens on it. Any other
+/// answer counts as not stale, so a live owner's socket is never deleted.
+func bridgeSocketIsStale() -> Bool {
+    guard FileManager.default.fileExists(atPath: bridgeSocketPath) else { return true }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return .unknown }
+    guard fd >= 0 else { return false }
     defer { close(fd) }
     var addr = bridgeAddress()
     let size = socklen_t(MemoryLayout<sockaddr_un>.size)
     let result = withUnsafePointer(to: &addr) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
     }
-    if result == 0 { return .live }
-    switch errno {
-    case ENOENT, ECONNREFUSED:
-        return .stale
-    default:
-        return .unknown
-    }
+    return result != 0 && (errno == ENOENT || errno == ECONNREFUSED)
 }
 
-func bridgeSocketIsLive() -> Bool {
-    probeBridgeSocket() == .live
+/// Read newline-delimited messages until the other end closes, handing over
+/// each line that is not empty.
+private func readLines(_ fd: Int32, _ handle: (Data) -> Void) {
+    var buffer = Data()
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = Darwin.read(fd, &chunk, chunk.count)
+        if n <= 0 { return }
+        buffer.append(contentsOf: chunk[0..<n])
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer[buffer.startIndex..<newline])
+            buffer = buffer[buffer.index(after: newline)...]
+            if !line.isEmpty { handle(line) }
+        }
+    }
 }
 
 // MARK: - Host mode
@@ -284,18 +285,8 @@ enum NativeHost {
 
         // Socket → Chrome. Server speaks newline-delimited JSON.
         spawnBlockingThread("native-host.socket-reader") {
-            var buffer = Data()
-            var chunk = [UInt8](repeating: 0, count: 65536)
-            while true {
-                let n = Darwin.read(fd, &chunk, chunk.count)
-                if n <= 0 { exit(0) }
-                buffer.append(contentsOf: chunk[0..<n])
-                while let newline = buffer.firstIndex(of: 0x0A) {
-                    let line = buffer[buffer.startIndex..<newline]
-                    buffer = buffer[buffer.index(after: newline)...]
-                    if !line.isEmpty { NativeMessaging.write(output, Data(line)) }
-                }
-            }
+            readLines(fd) { NativeMessaging.write(output, $0) }
+            exit(0)
         }
 
         // Chrome → socket.
@@ -334,8 +325,6 @@ final class BrowserBridge {
     static let shared = BrowserBridge()
 
     private var listenFD: Int32 = -1
-    private var rpcListenFD: Int32 = -1
-    private var ownershipLockFD: Int32 = -1
     private var clientFD: Int32 = -1
     private var rpcClientFD: Int32 = -1
     private var connectionGeneration = 0
@@ -359,17 +348,6 @@ final class BrowserBridge {
     }
 
     private var ownershipLockPath: String { bridgeSocketPath + ".lock" }
-
-    private func rpcAddress() -> sockaddr_un {
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        _ = withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-            bridgeRpcSocketPath.withCString { src in
-                strncpy(UnsafeMutableRawPointer(pathPtr).assumingMemoryBound(to: CChar.self), src, 103)
-            }
-        }
-        return addr
-    }
 
     /// True when this process neither owns the bridge nor has a live RPC link to
     /// an owner — i.e. an earlier owner exited and nobody has taken over yet.
@@ -399,21 +377,14 @@ final class BrowserBridge {
             return
         }
 
-        switch probeBridgeSocket() {
-        case .live:
+        guard bridgeSocketIsStale() else {
             flock(lockFd, LOCK_UN)
             close(lockFd)
             startRpcClient()
             return
-        case .unknown:
-            flock(lockFd, LOCK_UN)
-            close(lockFd)
-            startRpcClient()
-            return
-        case .stale:
-            unlink(bridgeSocketPath)
-            unlink(bridgeRpcSocketPath)
         }
+        unlink(bridgeSocketPath)
+        unlink(bridgeRpcSocketPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             flock(lockFd, LOCK_UN)
@@ -432,7 +403,7 @@ final class BrowserBridge {
             return
         }
         listenFD = fd
-        ownershipLockFD = lockFd
+        // lockFd is left open on purpose: the lock lasts as long as this process.
         lock.lock()
         ownedSince = Date()
         lock.unlock()
@@ -459,7 +430,7 @@ final class BrowserBridge {
         unlink(bridgeRpcSocketPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
-        var addr = rpcAddress()
+        var addr = bridgeAddress(bridgeRpcSocketPath)
         let size = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
@@ -468,7 +439,6 @@ final class BrowserBridge {
             close(fd)
             return
         }
-        rpcListenFD = fd
         spawnBlockingThread("bridge.rpc-accept") { [weak self] in
             while true {
                 let peer = accept(fd, nil, nil)
@@ -490,7 +460,7 @@ final class BrowserBridge {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
         enableNoSigPipe(fd)
-        var addr = rpcAddress()
+        var addr = bridgeAddress(bridgeRpcSocketPath)
         let size = socklen_t(MemoryLayout<sockaddr_un>.size)
         let connected = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
@@ -508,18 +478,7 @@ final class BrowserBridge {
     }
 
     private func readRpcResponses(_ fd: Int32) {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
-            buffer.append(contentsOf: chunk[0..<n])
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                let line = Data(buffer[buffer.startIndex..<newline])
-                buffer = buffer[buffer.index(after: newline)...]
-                handleRpcResponse(line)
-            }
-        }
+        readLines(fd, handleRpcResponse)
         lock.lock()
         if rpcClientFD == fd { rpcClientFD = -1 }
         let stranded = rpcPending
@@ -562,24 +521,13 @@ final class BrowserBridge {
     }
 
     private func serveRpc(_ fd: Int32) {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 65536)
         /// Client ids observed on this peer — released when the peer disconnects
         /// so only that MCP process's tabs close.
         var peerClientIds = Set<String>()
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
-            buffer.append(contentsOf: chunk[0..<n])
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                let line = Data(buffer[buffer.startIndex..<newline])
-                buffer = buffer[buffer.index(after: newline)...]
-                if line.isEmpty { continue }
-                let response = handleRpcRequest(line, peerClientIds: &peerClientIds)
-                var payload = response
-                payload.append(0x0A)
-                _ = writeAll(fd, payload)
-            }
+        readLines(fd) { line in
+            var payload = handleRpcRequest(line, peerClientIds: &peerClientIds)
+            payload.append(0x0A)
+            _ = writeAll(fd, payload)
         }
         for clientId in peerClientIds {
             _ = performDirectCall("close_client_tabs", ["clientId": clientId], timeout: 2)
@@ -635,18 +583,7 @@ final class BrowserBridge {
         hostConnections += 1
         hostChangedAt = Date()
         lock.unlock()
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
-            buffer.append(contentsOf: chunk[0..<n])
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                let line = Data(buffer[buffer.startIndex..<newline])
-                buffer = buffer[buffer.index(after: newline)...]
-                handle(line)
-            }
-        }
+        readLines(fd, handle)
         lock.lock()
         // A newer accept may have replaced clientFD; only the active connection
         // may clear shared pending waiters.
@@ -851,12 +788,8 @@ final class BrowserBridge {
     }
 
     private func performDirectCall(
-        _ command: String, _ params: [String: Any], timeout: TimeInterval = 20
+        _ command: String, _ params: [String: Any], timeout: TimeInterval
     ) -> BridgeReply {
-        var params = params
-        if params["clientId"] == nil {
-            params["clientId"] = mcpBrowserClientId
-        }
         let semaphore = DispatchSemaphore(value: 0)
         var outcome: BridgeReply = .failure("timed out")
 

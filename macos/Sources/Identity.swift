@@ -138,7 +138,7 @@ struct Identity {
             if let value = env[variable], !value.isEmpty { fields[key] = value }
         }
         if let value = env["COMPUTER_USE_SECRET_FILE_DIRS"], !value.isEmpty {
-            fields["secretFileDirs"] = value.split(separator: ":").map(String.init).filter { !$0.isEmpty }
+            fields["secretFileDirs"] = value.split(separator: ":").map(String.init)
         }
         return try Identity(fields: fields)
     }
@@ -265,13 +265,10 @@ struct Identity {
             .appendingPathComponent("\(name ?? Identity.defaultName)-bridge.sock").path
     }
 
-    /// Resolved absolute history root, when the profile names one.
-    var historyDirectory: String? { historyDir }
-
     /// Read a tunable such as `AGENT_CURSOR`: `<envPrefix>AGENT_CURSOR` first,
     /// then `COMPUTER_USE_AGENT_CURSOR`.
     func tunable(_ suffix: String, env: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        if let envPrefix, !envPrefix.isEmpty, let value = env[envPrefix + suffix] {
+        if let envPrefix, let value = env[envPrefix + suffix] {
             return value
         }
         return env["COMPUTER_USE_" + suffix]
@@ -333,11 +330,7 @@ enum NativeHostInstaller {
         }
         do {
             let report = try install(identity: Identity.current, binary: binary)
-            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys, .withoutEscapingSlashes]),
-               let text = String(data: data, encoding: .utf8)
-            {
-                print(text)
-            }
+            printJSON(report, [.sortedKeys, .withoutEscapingSlashes])
             if (report["registered"] as? [String])?.isEmpty ?? true {
                 fputs("munim-computer-use: no Chrome or Chromium profile found to register with\n", stderr)
                 exit(1)

@@ -85,10 +85,8 @@ final class UserKeyHold {
     }
 
     /// Stop holding. With `replay`, the held keys are posted again, once the
-    /// person's window has its focus back, and go to it as typed. Returns how
-    /// many were held.
-    @discardableResult
-    func finish(replay: Bool) -> Int {
+    /// person's window has its focus back, and go to it as typed.
+    func finish(replay: Bool) {
         defer {
             if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
             if let runLoop { CFRunLoopStop(runLoop) }
@@ -103,7 +101,7 @@ final class UserKeyHold {
                 FileHandle.standardError.write(Data(
                     "munim-computer-use: \(dropped) key events typed during the agent's action were dropped: the agent's window kept focus\n".utf8))
             }
-            return dropped
+            return
         }
         // The focus change is asynchronous: give their window a moment to
         // become key before its keys arrive.
@@ -111,7 +109,6 @@ final class UserKeyHold {
         // Drain in order. Keys pressed while the replay runs join the end of
         // the queue rather than jump ahead of it; only once it is empty does
         // the tap let keys straight through.
-        var replayed = 0
         while true {
             lock.lock()
             if held.isEmpty {
@@ -124,10 +121,8 @@ final class UserKeyHold {
             event.setIntegerValueField(.eventSourceUserData,
                 value: event.getIntegerValueField(.eventSourceUserData) | replayedKeyFlag)
             event.post(tap: .cgSessionEventTap)
-            replayed += 1
             usleep(1_500)
         }
-        return replayed
     }
 }
 
