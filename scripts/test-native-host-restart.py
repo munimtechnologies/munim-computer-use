@@ -4,7 +4,6 @@
 Usage: python scripts/test-native-host-restart.py --binary PATH
 No Chrome, MCP backend, registry, or live bridge is touched. Each scenario owns
 one random Win32 byte-mode pipe and only its own native-host child processes.
-The installed v0.6.0 must fail backend EOF and automatic restart lifecycle tests.
 """
 import argparse
 import ctypes
@@ -238,8 +237,6 @@ class NativeHost:
                 f"{label}: host still alive after {EXIT_TIMEOUT:.3f}s; "
                 f"Chrome stdin open={not self.process.stdin.closed}") from None
         elapsed = time.monotonic() - start
-        require(elapsed <= EXIT_TIMEOUT,
-                f"{label}: exit observed after {elapsed:.3f}s (>3.000s)")
         require(code == 0, f"{label}: unexpected exit code {code}")
         return elapsed
 

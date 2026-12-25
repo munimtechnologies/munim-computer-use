@@ -1,3 +1,4 @@
 macos/.build/
-windows-linux/target/
+windows-linux/target
 dist/
+.DS_Store

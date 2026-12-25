@@ -420,7 +420,7 @@ The agent's tabs stay in the background: the browser tools never select them, ra
 - `browser_click` presses with trusted mouse events, which frameworks that ignore synthetic clicks (Angular Material buttons, for example) respond to. Page events remain only as a fallback, and the reply says which route ran.
 - `browser_press_key` takes any key plus `modifiers` (`cmd`, `ctrl`, `alt`, `shift`): Delete, arrows, Home/End, PageUp/PageDown, F-keys, characters and shortcuts. Editing shortcuts such as select all (`key: "a", modifiers: ["cmd"]`) mean the same with `cmd` or `ctrl` on every platform. Browser shortcuts like close-tab never reach Chrome itself.
 - `browser_fill` replaces a field's whole value by its snapshot index: input, textarea or contenteditable, open shadow roots included. It selects everything, inserts the new text through Chrome's text input (trusted `beforeinput`/`input` events), and says whether the field now holds exactly that text.
-- `browser_upload_file` attaches local files to a file input by its snapshot index, or by the index of a label for one. Chrome sets the input's files (`DOM.setFileInputFiles`) and the page gets its usual `input`/`change` events. No file picker opens and no OS input is sent. Snapshots list file inputs as `input[file]`, including ones a page hides behind a styled button, and show how many files each holds. Paths are on the computer running Chrome and the server, and the server checks each is a readable regular file before sending it. Several files need an input with `multiple`. The tool only stages the files: it never submits the form, and the reply says the site has not received them yet.
+- `browser_upload_file` attaches local files to a file input by its snapshot index, or by the index of a label for one. Chrome sets the input's files (`DOM.setFileInputFiles`) and the page gets its usual `input`/`change` events. No file picker opens and no OS input is sent. Snapshots list file inputs as `input[file]`, including ones a page hides behind a styled button, and show how many files each holds. Paths are on the computer running Chrome and the server, and the server checks each is a readable regular file before sending it. Several files need an input with `multiple`. The tool only stages the files: it never submits the form, and the reply says a site that uploads as soon as files are picked may already be sending them.
 - `browser_snapshot` also lists table and grid rows (`row "Ana | Admin | Active"`), cells and other elements that are only clickable by handler or pointer cursor, so list rows can be found and clicked. Checkboxes, radios and switches are named by their label, never their value ("on"), and show their state: `input[checkbox] "Admin (all permissions)" (unchecked)`.
 - A click never lands on the wrong thing. An element out of view is scrolled into view, and the press goes only to a point where the element itself (or its own label) is on top. When a banner, dialog or another control covers it, nothing is pressed and the call fails naming what is in front. A checkbox click reports what the box is now.
 
@@ -495,10 +495,6 @@ an isolated Chrome/Chromium profile; no Playwright module is required:
 
 ```bash
 node scripts/snapshot-dom.test.mjs --chrome /path/to/chrome
-# Extract the pre-fix source; each suite must fail independently:
-git show deb4c7a:chrome-extension/background.js > original-background.js
-node scripts/snapshot-dom.test.mjs --chrome /path/to/chrome --source original-background.js --suite snapshot
-node scripts/snapshot-dom.test.mjs --chrome /path/to/chrome --source original-background.js --suite readiness
 ```
 
 `browser_snapshot` automatically scopes to the topmost visible dialog when one is

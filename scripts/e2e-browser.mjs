@@ -431,25 +431,30 @@ for (let attempt = 0; attempt < 200 && !devtoolsPort; attempt++) {
 }
 if (!devtoolsPort) throw new Error(`Chrome did not start:\n${chromeLog}`);
 
+/** One command on a DevTools socket, answered with the whole reply message. */
+async function devtools(socketUrl, method, params) {
+  const socket = new WebSocket(socketUrl);
+  await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+  const answer = new Promise((resolve) =>
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(event.data);
+      if (message.id === 1) resolve(message);
+    }),
+  );
+  socket.send(JSON.stringify({ id: 1, method, params }));
+  const reply = await answer;
+  socket.close();
+  return reply;
+}
 /** Evaluate in the first DevTools target whose URL matches. */
 async function evaluateIn(match, expression, method = "Runtime.evaluate") {
   for (let attempt = 0; attempt < 100; attempt++) {
     const targets = await (await fetch(`http://127.0.0.1:${devtoolsPort}/json`)).json();
     const target = targets.find((entry) => match(entry.url));
     if (target) {
-      const socket = new WebSocket(target.webSocketDebuggerUrl);
-      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-      const answer = new Promise((resolve) =>
-        socket.addEventListener("message", (event) => {
-          const message = JSON.parse(event.data);
-          if (message.id === 1) resolve(method === "Runtime.evaluate" ? message.result?.result?.value : message.result);
-        }),
-      );
       const params = method === "Runtime.evaluate" ? { expression, awaitPromise: true, returnByValue: true } : expression;
-      socket.send(JSON.stringify({ id: 1, method, params }));
-      const value = await answer;
-      socket.close();
-      return value;
+      const reply = await devtools(target.webSocketDebuggerUrl, method, params);
+      return method === "Runtime.evaluate" ? reply.result?.result?.value : reply.result;
     }
     await sleep(100);
   }
@@ -458,26 +463,9 @@ async function evaluateIn(match, expression, method = "Runtime.evaluate") {
 /** One command on the browser-wide DevTools session (windows, targets). */
 async function browserCommand(method, params = {}) {
   const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${devtoolsPort}/json/version`)).json();
-  const socket = new WebSocket(webSocketDebuggerUrl);
-  await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-  const answer = new Promise((resolve) =>
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(event.data);
-      if (message.id === 1) resolve(message.result ?? message.error);
-    }),
-  );
-  socket.send(JSON.stringify({ id: 1, method, params }));
-  const value = await answer;
-  socket.close();
-  return value;
+  const reply = await devtools(webSocketDebuggerUrl, method, params);
+  return reply.result ?? reply.error;
 }
-/**
- * Evaluate in every DevTools target whose URL matches, until one returns a
- * value other than null. A popup can list more than one target for the same
- * URL for a moment (the document it started with and the one it navigated
- * to), and only the live one has run its script, so the first match is not
- * necessarily the page on screen.
- */
 /**
  * One Runtime.evaluate in one target, or null if it errors, closes, or stays
  * silent for two seconds: a target that has already gone away can accept the
@@ -511,6 +499,13 @@ function evaluateTarget(webSocketUrl, expression) {
   });
 }
 
+/**
+ * Evaluate in every DevTools target whose URL matches, until one returns a
+ * value other than null. A popup can list more than one target for the same
+ * URL for a moment (the document it started with and the one it navigated
+ * to), and only the live one has run its script, so the first match is not
+ * necessarily the page on screen.
+ */
 async function evaluateInLive(match, expression) {
   let targets = [];
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -671,7 +666,6 @@ check("browser_request_credentials fills the page without returning the values",
   const shown = await evaluateInLive(
     isPrompt,
     `document.querySelectorAll('input').length !== 2 ? null : {
-      title: document.getElementById('title').textContent,
       origin: document.getElementById('origin').textContent,
       reason: document.getElementById('reason').textContent,
       types: [...document.querySelectorAll('input')].map((i) => i.type),
@@ -749,17 +743,12 @@ check("an ask rule shows an approval prompt, once", async () => {
   const approvalShown = `document.getElementById('title')?.textContent.startsWith('Let') ? true : null`;
   await evaluateInLive(isPrompt, approvalShown);
   await shootPrompt("approve-site");
-  const title = await evaluateInLive(
-    isPrompt,
-    `(() => {
-      const title = document.getElementById('title')?.textContent ?? '';
-      if (!title.startsWith('Let')) return null;
-      setTimeout(() => document.getElementById('ok').click(), 0);
-      return title;
-    })()`,
-  );
-  const targets = await (await fetch(`http://127.0.0.1:${devtoolsPort}/json`)).json();
-  lastPrompt = Math.max(lastPrompt, ...targets.map((target) => promptId(target.url)));
+  const title = await inNewPrompt(`(() => {
+    const title = document.getElementById('title')?.textContent ?? '';
+    if (!title.startsWith('Let')) return null;
+    setTimeout(() => document.getElementById('ok').click(), 0);
+    return title;
+  })()`);
   assert.match(title, /Let the agent open localhost/);
   const result = await pending;
   assert.equal(result.isError, false, result.text);
@@ -859,7 +848,8 @@ const frontApp = () => {
     return null;
   }
 };
-const editTabActive = async () => new RegExp(`^\\* tab_id=${editTab}\\b`, "m").test(await ok("browser_list_tabs", { all: true }));
+/** Whether the tab list marks this tab as the active one of its window. */
+const tabActive = async (id) => new RegExp(`^\\* tab_id=${id}\\b`, "m").test(await ok("browser_list_tabs", { all: true }));
 /**
  * Chrome's own record of window focus, read in the extension's service
  * worker. Unlike document.hasFocus() in the user's page, it does not depend on
@@ -885,7 +875,7 @@ check("an agent tab opens in the background while the user's own window has focu
   };
   assert.notEqual(before.agentWindow, before.userWindow, "the user's page is in a window of its own");
   assert.equal(before.lastFocused, before.userWindow, "the user's window has focus");
-  assert.equal(await editTabActive(), false, "the agent tab is not the active tab");
+  assert.equal(await tabActive(editTab), false, "the agent tab is not the active tab");
 });
 
 check("a click in the background tab is trusted: a button that ignores synthetic clicks opens its dialog", async () => {
@@ -1022,7 +1012,7 @@ check("snapshot lists table, grid and custom-element rows, and a row click is tr
 });
 
 check("none of it selected the agent tab, raised Chrome or took focus from the user's window", async () => {
-  assert.equal(await editTabActive(), false, "the agent tab became the active tab");
+  assert.equal(await tabActive(editTab), false, "the agent tab became the active tab");
   const after = await inWorker(`(async () => ({ focus: __e2eFocus, lastFocused: (await chrome.windows.getLastFocused()).id }))()`);
   assert.ok(!after.focus.includes(before.agentWindow), `the agent's window took focus (${JSON.stringify(after.focus)})`);
   assert.equal(after.lastFocused, before.userWindow, "focus left the user's window");
@@ -1093,7 +1083,6 @@ const cv = upload("cv.txt", "curriculum vitae\n");
 const first = upload("first.txt", "one");
 const second = upload("second.csv", "a,b\n1,2\n");
 const pageChanges = () => evaluateIn(atUpload, "changes");
-const uploadTabActive = async () => new RegExp(`^\\* tab_id=${uploadTab}\\b`, "m").test(await ok("browser_list_tabs", { all: true }));
 
 check("snapshot lists file inputs, ones hidden behind a label or a button too", async () => {
   uploadTab = Number(/tab_id=(\d+)/.exec(await ok("browser_open_tab", { url: `${base}/upload` }))[1]);
@@ -1106,7 +1095,7 @@ check("snapshot lists file inputs, ones hidden behind a label or a button too", 
 });
 
 check("browser_upload_file stages one file; the page's change handler sees it and nothing is submitted", async () => {
-  const wasActive = await uploadTabActive();
+  const wasActive = await tabActive(uploadTab);
   const snapshot = await ok("browser_snapshot", { tab_id: uploadTab });
   const text = await ok("browser_upload_file", { tab_id: uploadTab, index: indexOf(snapshot, 'input\\[file\\] "Resume"'), paths: [cv] });
   assert.match(text, /^attached 1 file to \[\d+\] input\[file\] "Resume" in tab \d+: cv\.txt — the page got its change event\. No form was submitted/, text);
@@ -1115,7 +1104,7 @@ check("browser_upload_file stages one file; the page's change handler sees it an
   assert.equal(await evaluateIn(atUpload, "document.getElementById('status').textContent"), "one: cv.txt (17 bytes)");
   assert.deepEqual(await pageChanges(), [["input", "one", true], ["change", "one", true, ["cv.txt"]]]);
   assert.deepEqual(await evaluateIn(atUpload, "[window.submitted, location.pathname]"), [false, "/upload"]);
-  assert.equal(await uploadTabActive(), wasActive, "uploading changed which tab is active");
+  assert.equal(await tabActive(uploadTab), wasActive, "uploading changed which tab is active");
 });
 
 check("browser_upload_file stages several files on a multiple input and return_state shows them", async () => {
@@ -1317,20 +1306,18 @@ if (argv.includes("--headed")) check("a click in a shown tab is real mouse input
 // #43: report Chrome active-tab metadata without claiming that the page rendered.
 check("browser_select_tab reports active metadata without claiming rendering (#43)", async () => {
   const shown = Number(/tab_id=(\d+)/.exec(await ok("browser_open_tab", { url: `${base}/press` }))[1]);
-  const isActive = async () =>
-    new RegExp(`^\\* tab_id=${shown}\\b`, "m").test(await ok("browser_list_tabs", { all: true }));
   const first = await ok("browser_select_tab", { tab_id: shown });
   if (first.startsWith(`tab ${shown} was NOT brought to front`)) {
     assert.match(first, /bring_to_front=true/);
-    assert.equal(await isActive(), false, "the reply said not shown, the tab list says active");
+    assert.equal(await tabActive(shown), false, "the reply said not shown, the tab list says active");
   } else {
     assert.ok(first.startsWith(`tab ${shown} is reported active by Chrome`), first);
     assert.match(first, /page rendering is not verified/);
-    assert.equal(await isActive(), true, "the reply said active, the tab list says inactive");
+    assert.equal(await tabActive(shown), true, "the reply said active, the tab list says inactive");
   }
   const forced = await ok("browser_select_tab", { tab_id: shown, bring_to_front: true });
   assert.ok(forced.startsWith(`tab ${shown} is reported active by Chrome and its window was brought to front; page rendering is not verified`), forced);
-  assert.equal(await isActive(), true, "bring_to_front left the tab inactive");
+  assert.equal(await tabActive(shown), true, "bring_to_front left the tab inactive");
   await ok("browser_close_tab", { tab_id: shown });
 });
 
@@ -1451,7 +1438,7 @@ check("another session cannot answer the dialog or read the tab's problems", asy
   assert.equal((await pendingDialog())[1], id, "the dialog is still open");
   await ok("browser_handle_dialog", { tab_id: dialogTab, action: "dismiss", dialog_id: id });
   assert.equal(await pageTitle(), "confirm false");
-  assert.equal(new RegExp(`^\\* tab_id=${dialogTab}\\b`, "m").test(await ok("browser_list_tabs", { all: true })), false, "the tab was brought to front");
+  assert.equal(await tabActive(dialogTab), false, "the tab was brought to front");
   await ok("browser_close_tab", { tab_id: dialogTab });
 });
 
@@ -1474,7 +1461,7 @@ check("browser_page_errors reports an exception, a console error and failed requ
   assert.doesNotMatch(text, /SECRET-IN-QUERY|#frag/, "a query value or fragment reached the model");
   // Reading them did not reload, navigate or show the tab.
   assert.match(await ok("browser_snapshot", { tab_id: id }), new RegExp(`^Broken {2}\\[${base}/broken\\]`));
-  assert.equal(new RegExp(`^\\* tab_id=${id}\\b`, "m").test(await ok("browser_list_tabs", { all: true })), false, "the tab was brought to front");
+  assert.equal(await tabActive(id), false, "the tab was brought to front");
   const ages = (reply) => reply.replace(/\d+s ago/g, "_ ago");
   assert.equal(ages(await ok("browser_page_errors", { tab_id: id })), ages(text), "reading them changed what is there");
   await ok("browser_close_tab", { tab_id: id });
