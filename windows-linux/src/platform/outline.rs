@@ -5,7 +5,7 @@
 //! notes and errors is part of the tool contract and matches the macOS server
 //! word for word, so a model sees one dialect everywhere.
 
-use super::{DesktopError, Result};
+use super::{DesktopError, NOT_RESPONDING, Result};
 
 /// A screen rectangle, in the coordinates click and hover take.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,6 +155,70 @@ pub fn dialog_label(role: &str, name: &str, window: Option<&str>) -> String {
         label.push_str(&format!(" in {window}"));
     }
     label
+}
+
+/// UI threads that left a request unanswered during one read, so an app's
+/// other windows on the same thread do not each wait for it again.
+#[derive(Debug, Default)]
+pub struct Silent {
+    threads: Vec<u32>,
+}
+
+impl Silent {
+    /// Whether to send accessibility requests to a window of `thread`. `hung`
+    /// is what the system says of the window (no messages handled for 5 s);
+    /// `answers` sends it a message and waits briefly. An app that is only
+    /// slow is asked: silence counts only once the system calls the window
+    /// hung or a request to its thread has already gone unanswered.
+    pub fn may_ask(&mut self, thread: u32, hung: bool, answers: impl FnOnce() -> bool) -> bool {
+        let known = self.threads.contains(&thread);
+        let ask = match (hung, known) {
+            (false, false) => return true,
+            (true, true) => false,
+            _ => answers(),
+        };
+        if ask {
+            self.threads.retain(|other| *other != thread);
+        } else if !known {
+            self.threads.push(thread);
+        }
+        ask
+    }
+
+    /// Requests to `thread` failed: check that it answers before the next.
+    pub fn suspect(&mut self, thread: u32) {
+        if !self.threads.contains(&thread) {
+            self.threads.push(thread);
+        }
+    }
+}
+
+const SILENT_NOTE: &str = "note: the app";
+
+/// Names the windows left out of the outline because they do not answer.
+pub fn silent_note(windows: &[usize]) -> String {
+    let list: Vec<String> = windows.iter().map(usize::to_string).collect();
+    format!(
+        "{SILENT_NOTE} {NOT_RESPONDING} in window{} {} — it is frozen, or too busy to answer, so the controls there \
+         are not listed. Wait and try again, or take a screenshot to see it",
+        if list.len() == 1 { "" } else { "s" },
+        list.join(", ")
+    )
+}
+
+/// Whether a listing leaves out windows that did not answer: what it does not
+/// show may still be there.
+pub fn has_silent_window(listing: &str) -> bool {
+    let start = format!("{SILENT_NOTE} {NOT_RESPONDING} in window");
+    listing.lines().take_while(|line| !line.is_empty()).any(|line| line.starts_with(&start))
+}
+
+/// An action refused because its window does not answer.
+pub fn silent_error(what: &str) -> DesktopError {
+    DesktopError::new(format!(
+        "{what} {NOT_RESPONDING} — it is frozen, or too busy to answer, so nothing was done. Wait and try again, or \
+         take a screenshot to see it"
+    ))
 }
 
 /// What an id pointed at when `get_app_state` handed it out. Only the name is
@@ -404,6 +468,41 @@ pub fn truncate(value: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_window_that_does_not_answer_is_left_alone() {
+        let never = || -> bool { panic!("no need to probe") };
+        let mut silent = Silent::default();
+        // Healthy, or silent for less than the system's 5 s: just read it.
+        assert!(silent.may_ask(1, false, never));
+        // Called hung, yet it answers: read it.
+        assert!(silent.may_ask(1, true, || true));
+        assert!(silent.may_ask(1, false, never));
+        // Really hung: one probe covers every window of the thread.
+        assert!(!silent.may_ask(1, true, || false));
+        assert!(!silent.may_ask(1, true, never));
+        // Another thread of the same app is read as usual.
+        assert!(silent.may_ask(2, false, never));
+        // Back again in the middle of the read.
+        assert!(silent.may_ask(1, false, || true));
+        assert!(silent.may_ask(1, false, never));
+        // A failed request makes the next one check first.
+        silent.suspect(2);
+        assert!(!silent.may_ask(2, false, || false));
+        assert!(silent.may_ask(2, false, || true));
+    }
+
+    #[test]
+    fn a_window_that_does_not_answer_is_named() {
+        let one = silent_note(&[1]);
+        assert!(one.starts_with("note: the app is not responding in window 1 — "));
+        assert!(silent_note(&[0, 2]).contains("in windows 0, 2 — "));
+        assert!(has_silent_window(&format!("Calc (pid 1), 2 window(s)\n{one}\nfilter: \"x\" — 0 matching elements")));
+        // A dialog titled so, or an element after the header, is not the note.
+        let titled = dialog_note(&["Window \"Calc is not responding\"".to_string()]);
+        assert!(!has_silent_window(&format!("Calc (pid 1), 1 window(s)\n{titled}\n\n{one}")));
+        assert!(silent_error("e5's window").0.contains(NOT_RESPONDING));
+    }
+
     #[test]
     fn a_covered_click_names_the_window_on_top() {
         let cover = Cover { program: Some("Overlay.exe".into()), class: "OverlayWnd".into(), topmost: true, target_in_front: true };

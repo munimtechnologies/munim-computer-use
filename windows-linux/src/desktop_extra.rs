@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::platform::outline::has_silent_window;
 use crate::platform::{DesktopError, Result};
 
 // ── Buttons and modifiers ──────────────────────────────────────────────────
@@ -699,7 +700,8 @@ pub fn poll_until(
         let count = match_count(&listing).unwrap_or(0);
         let done = match state {
             WaitState::Appear => count > 0,
-            WaitState::Gone => count == 0,
+            // A window that did not answer may still show it.
+            WaitState::Gone => count == 0 && !has_silent_window(&listing),
         };
         let elapsed = started.elapsed();
         if done {
@@ -740,6 +742,12 @@ pub fn wait_timeout_text(state: WaitState, query: &str, app: &str, elapsed: Dura
                 text.push_str(&still.into_iter().take(10).collect::<Vec<_>>().join("\n"));
             }
         }
+    }
+    if has_silent_window(listing)
+        && let Some(note) = listing.lines().find(|line| has_silent_window(line))
+    {
+        text.push('\n');
+        text.push_str(note);
     }
     text
 }
@@ -995,6 +1003,12 @@ mod tests {
             Err(PollEnd::TimedOut(elapsed, _)) => assert!(elapsed >= Duration::from_millis(30)),
             _ => panic!("expected a timeout"),
         }
+        // Nothing found in an app that did not answer is not "gone".
+        let unread = |note: &str| format!("Calc (pid 1), 1 window(s)\n{note}\nfilter: \"x\" — 0 matching elements");
+        let hung = unread(&crate::platform::outline::silent_note(&[0]));
+        let stuck = poll_until(WaitState::Gone, Duration::from_millis(30), Duration::from_millis(5), || Ok(hung.clone()), || false);
+        assert!(matches!(stuck, Err(PollEnd::TimedOut(..))));
+        assert!(wait_timeout_text(WaitState::Gone, "x", "Calc", Duration::ZERO, &hung).contains("is not responding"));
         let mut once = 0;
         let zero = poll_until(WaitState::Appear, Duration::ZERO, Duration::from_millis(5), || {
             once += 1;

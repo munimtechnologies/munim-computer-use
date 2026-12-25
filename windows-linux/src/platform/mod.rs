@@ -52,6 +52,9 @@ impl DesktopError {
 
 pub type Result<T> = std::result::Result<T, DesktopError>;
 
+/// In every error about an app that does not answer: `wait_for` waits on.
+pub const NOT_RESPONDING: &str = "is not responding";
+
 /// Why this process may not see the signed-in user's desktop, when its token
 /// or desktop says so; attached to results that came back empty or black.
 pub fn desktop_access_warning() -> Option<String> {

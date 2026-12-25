@@ -38,9 +38,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumWindows, GW_OWNER, GetClassNameW,
     GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible,
-    GetCursorPos, GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    GetCursorPos, GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_RESTORE,
     SendMessageTimeoutW, WM_NULL,
     SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, GWL_STYLE,
@@ -209,7 +209,19 @@ impl WindowsDesktop {
             Entry::Element { element, fingerprint, window } => {
                 // A destroyed window's controls can still answer from a
                 // proxy's cache, so check the window itself first.
+                let mut silent = outline::Silent::default();
+                let hung = || outline::silent_error(&format!("e{id}'s window {}", describe_window(*window)));
+                if !may_ask(&mut silent, *window) {
+                    return Err(hung());
+                }
                 let current = if unsafe { IsWindow(Some(*window)) }.as_bool() { Self::fingerprint(element) } else { None };
+                if current.is_none() {
+                    // Gone, or it froze too recently for the check above.
+                    silent.suspect(window_thread(*window));
+                    if !may_ask(&mut silent, *window) {
+                        return Err(hung());
+                    }
+                }
                 outline::check_fresh(id, fingerprint, current.as_ref())?;
                 Ok(Target::Element {
                     element: element.clone(),
@@ -1133,15 +1145,28 @@ impl WindowsDesktop {
     }
 
     /// A top-level window as the root of a walk, with its whole tree when
-    /// the provider can hand it over in one go.
-    fn window_node(&self, window: HWND) -> Option<Node> {
+    /// the provider can hand it over in one go. A window that does not answer
+    /// is noted in `silent`: each request to it takes about 3 s to fail.
+    fn window_node(&self, window: HWND, silent: &mut SilentWindows) -> Option<Node> {
+        if !silent.may_ask(window) {
+            return None;
+        }
         let handle = Handle::from(window.0 as isize);
         if let Some(batch) = &self.batch {
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.tree) {
                 return Some(Node::in_tree(element));
             }
+            // Not yet a reason to give up on an app that is only slow, unless
+            // the system calls it hung by now.
+            if !silent.may_ask(window) {
+                return None;
+            }
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.request) {
                 return Some(Node::cached(element));
+            }
+            silent.threads.suspect(window_thread(window));
+            if !silent.may_ask(window) {
+                return None;
             }
         }
         self.automation.element_from_handle(Handle::from(window.0 as isize)).ok().map(Node::live)
@@ -1463,6 +1488,39 @@ mod dialog_tests {
         assert!(is_blocking_dialog("Pane", false, false, true));
         assert!(!is_blocking_dialog("Pane", false, false, false));
     }
+}
+
+/// The windows of one read that did not answer.
+#[derive(Default)]
+struct SilentWindows {
+    threads: outline::Silent,
+    windows: Vec<HWND>,
+}
+
+impl SilentWindows {
+    fn may_ask(&mut self, window: HWND) -> bool {
+        let ask = may_ask(&mut self.threads, window);
+        self.windows.retain(|other| *other != window);
+        if !ask {
+            self.windows.push(window);
+        }
+        ask
+    }
+}
+
+fn window_thread(window: HWND) -> u32 {
+    unsafe { GetWindowThreadProcessId(window, None) }
+}
+
+/// `Silent::may_ask` for a window. A thread that is blocked but still answers
+/// sent messages can be read, so the probe is one (and does not abort early
+/// when the window counts as hung).
+fn may_ask(silent: &mut outline::Silent, window: HWND) -> bool {
+    let hung = unsafe { IsHungAppWindow(window) }.as_bool();
+    silent.may_ask(window_thread(window), hung, || {
+        unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 250, None) }.0 != 0
+            || !unsafe { IsWindow(Some(window)) }.as_bool()
+    })
 }
 
 /// The top-level window a walk is in.
@@ -2022,6 +2080,12 @@ fn describe_window(window: HWND) -> String {
     format!("\"{}\" (window_id {})", truncate(&title, 80), window_id(window))
 }
 
+/// The section header of a window that did not answer. Its title comes from
+/// the system, which does not ask the window.
+fn silent_header(window: &WindowInfo) -> String {
+    format!("── window {}: {} — not responding", window.index, describe_window(window.hwnd))
+}
+
 /// Whether a screen point is on an attached display. The real cursor is
 /// clamped to the screens, so a point off them would click somewhere else.
 fn on_display(x: f64, y: f64) -> bool {
@@ -2115,10 +2179,16 @@ impl Desktop for WindowsDesktop {
         // whole outline, not each window.
         let mut walk = Walk::new(*options, !scoped);
         let mut sections: Vec<(String, usize)> = Vec::new();
+        let mut silent = SilentWindows::default();
         // Which dialogs scoped the read, named in the note (#44).
         let mut blockers: Vec<String> = Vec::new();
         for window in &windows {
-            let Some(root) = self.window_node(window.hwnd) else { continue };
+            let Some(root) = self.window_node(window.hwnd, &mut silent) else {
+                if silent.windows.contains(&window.hwnd) {
+                    sections.push((silent_header(window), walk.rows.len()));
+                }
+                continue;
+            };
             let window = WindowInfo { title: root.name.clone(), ..window.clone() };
             if scoped {
                 blockers.push(outline::dialog_label(
@@ -2154,7 +2224,12 @@ impl Desktop for WindowsDesktop {
                 let in_window: Vec<&(WindowInfo, UIElement)> =
                     dialogs.iter().filter(|(owner, _)| owner.hwnd == window.hwnd).collect();
                 if in_window.is_empty() {
-                    let Some(root) = self.window_node(window.hwnd) else { continue };
+                    let Some(root) = self.window_node(window.hwnd, &mut silent) else {
+                        if silent.windows.contains(&window.hwnd) {
+                            sections.push((silent_header(window), walk.rows.len()));
+                        }
+                        continue;
+                    };
                     let window = WindowInfo { title: root.name.clone(), ..window.clone() };
                     sections.push((
                         format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
@@ -2203,6 +2278,11 @@ impl Desktop for WindowsDesktop {
         if scoped {
             notes.push(outline::dialog_note(&blockers));
         }
+        let unread: Vec<usize> =
+            windows.iter().filter(|window| silent.windows.contains(&window.hwnd)).map(|window| window.index).collect();
+        if !unread.is_empty() {
+            notes.push(outline::silent_note(&unread));
+        }
         let mut ocr_rows = Vec::new();
         let run_ocr = match options.ocr {
             OcrMode::Always => true,
@@ -2250,7 +2330,8 @@ impl Desktop for WindowsDesktop {
             lines.extend(ocr_rows);
         }
 
-        if walk.next_id == 0 {
+        // Nothing listed because nothing answered: the note says so.
+        if walk.next_id == 0 && unread.is_empty() {
             lines.push(String::new());
             // A sandboxed or other-desktop process gets this same empty tree
             // for every app; say why instead of suggesting a screenshot that
@@ -2563,7 +2644,11 @@ impl Desktop for WindowsDesktop {
         let bars = self.control_condition(ControlType::MenuBar)?;
         // A classic window has two menu bars: its title bar's system menu and
         // the app's own. Only the app's counts.
+        let mut silent = SilentWindows::default();
         let bar = Self::top_level_windows(pid).into_iter().find_map(|window| {
+            if !silent.may_ask(window) {
+                return None;
+            }
             let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
             root.find_all(TreeScope::Descendants, &bars)
                 .ok()?
@@ -2571,6 +2656,9 @@ impl Desktop for WindowsDesktop {
                 .find(|bar| !bar.get_name().unwrap_or_default().to_lowercase().contains("system"))
         });
         let mut container = bar.ok_or_else(|| {
+            if !silent.windows.is_empty() {
+                return outline::silent_error(app);
+            }
             DesktopError::new(format!(
                 "{app} exposes no menu bar to UI Automation — use press_key with the item's keyboard shortcut, or click it"
             ))
