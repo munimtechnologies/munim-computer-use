@@ -73,4 +73,25 @@ jobs:
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc
       - name: Publish
-        run: ./mcp-publisher publish
+        # The registry looks the version up on npm, which serves a new version
+        # some seconds after `npm publish` returns. Publishing straight away
+        # failed with "version ... was not found (status: 404)" on nearly every
+        # release, so wait for npm to serve it, and retry only that error: the
+        # registry may ask a different npm edge than this runner did.
+        run: |
+          set -u
+          url="https://registry.npmjs.org/munim-computer-use/$VERSION"
+          for attempt in $(seq 1 60); do
+            curl -fsS -o /dev/null --max-time 10 "$url" 2>/dev/null && break
+            if [ "$attempt" = 60 ]; then echo "npm still does not serve $VERSION"; exit 1; fi
+            sleep 5
+          done
+          for attempt in $(seq 1 10); do
+            if output=$(./mcp-publisher publish 2>&1); then echo "$output"; exit 0; fi
+            echo "$output"
+            case "$output" in
+              *"version '$VERSION' was not found"*) echo "npm has not reached the registry yet (attempt $attempt)"; sleep 15 ;;
+              *) exit 1 ;;
+            esac
+          done
+          exit 1
