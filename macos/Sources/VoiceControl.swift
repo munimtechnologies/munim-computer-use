@@ -99,6 +99,8 @@ final class VoiceControl: @unchecked Sendable {
     static let lead: TimeInterval = 0.6
     /// An utterance is cut here, such as when a noise never ends.
     static let longest: TimeInterval = 25
+    /// Without quiet, an utterance is over when its words stay the same this long.
+    static let settled: TimeInterval = 3
     /// How long the recognizer may take to finish an utterance that has ended.
     static let patience: TimeInterval = 6
     /// Below this the recognizer was guessing.
@@ -305,7 +307,10 @@ final class VoiceControl: @unchecked Sendable {
         let request = SFSpeechAudioBufferRecognitionRequest()
         var task: SFSpeechRecognitionTask?
         var words = ""
+        var changed = Date()
         var confidence: Float = 1
+        /// The loudest it has been.
+        var peak: Float = 0
         /// Seconds of sound so far, and of quiet at its end.
         var length: TimeInterval = 0
         var quiet: TimeInterval = 0
@@ -325,9 +330,12 @@ final class VoiceControl: @unchecked Sendable {
         return (sum / Float(buffer.frameLength)).squareRoot()
     }
 
-    /// Whether a sound is speech over a room this loud. Quiet talk at a laptop
-    /// is near 0.01; its microphone alone stays under 0.003.
-    static func isSpeech(_ loudness: Float, room: Float) -> Bool { loudness > max(0.004, room * 2.5) }
+    /// Whether a sound may be speech in a room this loud, during speech that has
+    /// been as loud as `peak`. On the sensitive side: a noise taken for speech
+    /// has no words in it and is dropped, while speech missed here is lost.
+    static func isSpeech(_ loudness: Float, room: Float, peak: Float = 0) -> Bool {
+        loudness > max(0.001, room * 2, peak * 0.1)
+    }
 
     /// Looks at the next stretch of sound. Call with the lock held.
     ///
@@ -336,7 +344,7 @@ final class VoiceControl: @unchecked Sendable {
     /// gives up and would have to be restarted, missing what is said meanwhile.
     private func hear(_ buffer: AVAudioPCMBuffer) {
         let loudness = Self.loudness(buffer), time = Self.seconds(buffer)
-        let speech = Self.isSpeech(loudness, room: room)
+        let speech = Self.isSpeech(loudness, room: room, peak: speaking?.peak ?? 0)
         guard let current = speaking else {
             before.append(buffer)
             guard speech else {
@@ -350,8 +358,11 @@ final class VoiceControl: @unchecked Sendable {
         current.request.append(buffer)
         current.length += time
         current.quiet = speech ? 0 : current.quiet + time
+        current.peak = max(current.peak, loudness)
         let stops = Spoken.isOne(Spoken.plain(current.words), of: Spoken.stop.union(Spoken.off))
-        if current.quiet >= (stops ? Self.pauseAfterStop : Self.pause) {
+        // A noisy room may never be quiet, but it adds no words.
+        let settled = !current.words.isEmpty && -current.changed.timeIntervalSinceNow > Self.settled
+        if current.quiet >= (stops ? Self.pauseAfterStop : Self.pause) || settled {
             end(current)
         } else if current.length >= Self.longest {
             // Never quiet: the room is louder than it was taken to be.
@@ -377,7 +388,10 @@ final class VoiceControl: @unchecked Sendable {
             if let result {
                 let text = result.bestTranscription.formattedString
                 // An update can come back empty after words were heard.
-                if !text.isEmpty { utterance.words = text }
+                if !text.isEmpty, text != utterance.words {
+                    utterance.words = text
+                    utterance.changed = Date()
+                }
                 let sure = result.bestTranscription.segments.map(\.confidence).filter { $0 > 0 }
                 if !sure.isEmpty { utterance.confidence = sure.reduce(0, +) / Float(sure.count) }
             }
