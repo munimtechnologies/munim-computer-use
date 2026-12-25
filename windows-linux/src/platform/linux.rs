@@ -10,11 +10,13 @@
 //!   silently doing nothing.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::task::Poll;
 use std::time::Duration;
 
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::{CoordType, Role, State};
-use futures_lite::future::zip;
+use futures_lite::future::{poll_fn, zip};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, GetKeyboardMappingReply,
@@ -27,6 +29,7 @@ use xcap::Window;
 use super::{Button, Desktop, DesktopError, ElementAction, InputAt, Mods, NOT_RESPONDING, Point, Result, ScrollDirection, StateOptions, format_app_list};
 use crate::desktop_extra::{count_suffix, describe_extras, menu_matches, menu_missing, menu_trail, unsupported_action};
 use super::agent_cursor::AgentCursor;
+use super::linux_rows::{self, Look, Looker, Place, Rect, View};
 use super::outline::{self, Bounds, Fingerprint, OcrMode, truncate};
 use crate::apps;
 use crate::keys::{Key, Named};
@@ -46,7 +49,7 @@ const POINTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(20)
 
 /// Where an element lives on the AT-SPI bus. Proxies borrow their connection,
 /// so the registry stores addresses and rebuilds a proxy on demand.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ElementRef {
     bus: String,
     path: String,
@@ -66,11 +69,115 @@ pub struct LinuxDesktop {
 /// What visiting one node of the tree came to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visit {
-    Listed,
+    /// Listed with its subtree. `header` marks a table's own headers, which
+    /// stay put while its rows scroll, and `blank` an unnamed, empty panel:
+    /// Qt puts one first, in the corner between the headers.
+    Listed { header: bool, blank: bool },
     /// Left out as off screen, with its subtree.
-    Skipped,
+    Skipped { header: bool, window: Option<Rect>, screen: Option<Rect> },
     /// Unreadable, or past a limit.
     Nothing,
+}
+
+/// Lists with more children than this are read one child at a time, as far as
+/// needed: asked for all of them, an app creates an object for every row.
+const WHOLE_LIST: usize = 256;
+/// How many children to fetch at once from such a list.
+const CHILD_BATCH: usize = 32;
+/// How many rows must be left to look for the visible ones, not read them all.
+const SEARCH_FROM: usize = 32;
+
+/// Containers whose children come in order down the view.
+fn is_ordered(role: Role) -> bool {
+    matches!(role, Role::List | Role::ListBox | Role::Table | Role::Tree | Role::TreeTable)
+}
+
+fn is_row(role: Role) -> bool {
+    matches!(role, Role::ListItem | Role::TreeItem | Role::TableRow | Role::TableCell)
+}
+
+fn is_header(role: Role) -> bool {
+    matches!(role, Role::ColumnHeader | Role::RowHeader | Role::TableColumnHeader | Role::TableRowHeader)
+}
+
+fn floats(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Menu | Role::PopupMenu | Role::Dialog | Role::Alert | Role::FileChooser | Role::Window | Role::ToolTip
+    )
+}
+
+fn to_ref(object: &atspi::ObjectRefOwned) -> ElementRef {
+    ElementRef {
+        bus: object.name().map(|name| name.to_string()).unwrap_or_default(),
+        path: object.path().to_string(),
+    }
+}
+
+/// Await every future at once, so their requests share a round trip.
+async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut slots: Vec<_> = futures.into_iter().map(|future| (Box::pin(future), None)).collect();
+    poll_fn(move |context| {
+        let mut waiting = false;
+        for (future, output) in slots.iter_mut().filter(|(_, output)| output.is_none()) {
+            match future.as_mut().poll(context) {
+                Poll::Ready(value) => *output = Some(value),
+                Poll::Pending => waiting = true,
+            }
+        }
+        if waiting {
+            return Poll::Pending;
+        }
+        Poll::Ready(slots.iter_mut().filter_map(|(_, output)| output.take()).collect())
+    })
+    .await
+}
+
+/// The children of one element: the whole list, or a long list's children as
+/// they are asked for.
+struct Children {
+    list: Option<Vec<ElementRef>>,
+    total: usize,
+    fetched: HashMap<usize, ElementRef>,
+    /// Children a search has read, for the walk to list.
+    nodes: HashMap<usize, Node>,
+}
+
+/// What one element read as.
+struct Node {
+    name: String,
+    role: Role,
+    count: Option<usize>,
+    /// `None` when the app refused, or for a long list to read by index.
+    children: Option<Vec<ElementRef>>,
+    state: Option<atspi::StateSet>,
+    window: Option<Rect>,
+    screen: Option<Rect>,
+}
+
+impl Node {
+    fn unwrap(mut self) -> Self {
+        self.window = self.window.map(linux_rows::unwrap);
+        self.screen = self.screen.map(linux_rows::unwrap);
+        self
+    }
+
+    /// Whether a child of a list shows, by the same rule as `walk`.
+    fn look(&self, view: &View, clip: Option<Bounds>) -> Look {
+        if is_header(self.role) {
+            return Look::Header;
+        }
+        let not_showing = self.state.is_some_and(|state| !state.contains(State::Showing));
+        if outline::is_off_screen(self.window.map(to_bounds), clip, not_showing, floats(self.role), is_row(self.role)) {
+            Look::Hidden(view.place(self.window, self.screen))
+        } else {
+            Look::Visible
+        }
+    }
+}
+
+fn to_bounds((x, y, width, height): Rect) -> Bounds {
+    Bounds::new(f64::from(x), f64::from(y), f64::from(width), f64::from(height))
 }
 
 /// Running totals of one `get_app_state` walk.
@@ -91,11 +198,20 @@ struct Walk {
     /// The last printed table cell: its line, its row's top and height, and
     /// the names already on that line, so the rest of its row joins it.
     cell_row: Option<(usize, i32, i32, Vec<String>)>,
+    /// Inside a GTK3 viewport that says it is not showing, where positions
+    /// wrap around (`linux_rows::unwrap`).
+    wraps: bool,
+}
+
+impl Children {
+    fn get(&self, index: usize) -> Option<ElementRef> {
+        self.list.as_ref().map_or_else(|| self.fetched.get(&index), |list| list.get(index)).cloned()
+    }
 }
 
 impl Walk {
     fn new(options: StateOptions, find_dialogs: bool) -> Self {
-        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None }
+        Self { options, next_id: 0, visited: 0, rows: Vec::new(), skipped: 0, find_dialogs, dialogs: Vec::new(), frames: 0, cell_row: None, wraps: false }
     }
 
     /// A modal dialog blocks something only when there is something behind
@@ -432,14 +548,7 @@ impl LinuxDesktop {
     /// The children of an element on the bus.
     fn children_of(&self, element: &ElementRef) -> Vec<ElementRef> {
         let Ok(proxy) = self.proxy(element) else { return Vec::new() };
-        block_on(proxy.get_children())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|child| ElementRef {
-                bus: child.name().map(|name| name.to_string()).unwrap_or_default(),
-                path: child.path().to_string(),
-            })
-            .collect()
+        block_on(proxy.get_children()).unwrap_or_default().iter().map(to_ref).collect()
     }
 
     fn role_and_name(&self, element: &ElementRef) -> (Role, String) {
@@ -818,77 +927,44 @@ impl LinuxDesktop {
     /// around `element`, in window coordinates (which native Wayland clients
     /// report too). Off-screen nodes are skipped with their subtrees unless
     /// `offscreen` asked for everything; nothing in a minimized window is.
-    fn walk(&mut self, walk: &mut Walk, element: &ElementRef, depth: usize, clip: Option<Bounds>, iconified: bool) -> Visit {
+    /// `node` is what `element` read as, when a search has read it already.
+    fn walk(
+        &mut self, walk: &mut Walk, element: &ElementRef, node: Option<Node>, depth: usize, clip: Option<Bounds>, iconified: bool,
+    ) -> Visit {
         let limits = walk.options;
         // Count every node we inspect — unnamed non-interactive parents still
         // cost D-Bus round-trips and must not bypass `max_elements`.
         if depth > limits.max_depth || walk.visited >= limits.max_elements {
             return Visit::Nothing;
         }
-        // Read everything the proxy can tell us, then drop it: it borrows
-        // `self`, and the registry below needs that borrow released.
-        // The five requests go out together and their answers are awaited
-        // together: one round trip per element instead of five. The rectangle
-        // is asked for whether or not it is used below; asking costs the app
-        // little, waiting for it separately cost a round trip.
-        let component = (depth > 0)
-            .then(|| self.component(element))
-            .flatten();
-        let Some((name, role, children, state, extents, screen)) = ({
-            match self.proxy(element) {
-                Ok(proxy) => {
-                    let component = component.as_ref();
-                    let rect = |coords| async move {
-                        match component {
-                            Some(component) => component.get_extents(coords).await.ok(),
-                            None => None,
-                        }
-                    };
-                    let ((name, role), ((children, state), (extents, screen))) = block_on(zip(
-                        zip(proxy.name(), proxy.get_role()),
-                        zip(
-                            zip(proxy.get_children(), proxy.get_state()),
-                            zip(rect(CoordType::Window), rect(CoordType::Screen)),
-                        ),
-                    ));
-                    Some((
-                        name.unwrap_or_default(),
-                        role.unwrap_or(Role::Invalid),
-                        children.ok(),
-                        state.ok(),
-                        extents,
-                        screen,
-                    ))
-                }
-                Err(_) => None,
-            }
-        }) else {
+        let Some(node) = node.or_else(|| block_on(self.read(element, depth > 0, limits.offscreen || iconified))) else {
             return Visit::Nothing;
         };
-        drop(component);
+        let Node { name, role, count, children, state, window: extents, screen } = if walk.wraps { node.unwrap() } else { node };
         walk.visited += 1;
 
         let has = |flag: State| state.is_some_and(|state| state.contains(flag));
         let iconified = iconified || has(State::Iconified);
-        let floats = matches!(
-            role,
-            Role::Menu | Role::PopupMenu | Role::Dialog | Role::Alert | Role::FileChooser | Role::Window | Role::ToolTip
-        );
+        let floats = floats(role);
         // SHOWING is VISIBLE with every ancestor visible too, which toolkits
         // clear for content scrolled out of view. An unreadable state says
         // nothing either way.
         let not_showing = state.is_some() && !has(State::Showing);
-        let row = matches!(role, Role::ListItem | Role::TreeItem | Role::TableRow | Role::TableCell);
+        let row = is_row(role);
         // A showing leaf that is not a row is not checked against the view:
         // its container already was, and leaves are most of a tree.
         let bounds = if depth > 0 && (children.as_ref().is_none_or(|children| !children.is_empty()) || row || floats || not_showing) {
-            extents.map(|(x, y, width, height)| Bounds::new(f64::from(x), f64::from(y), f64::from(width), f64::from(height)))
+            // GTK3 says a viewport scrolled far enough is not showing, and has
+            // no place, while its content shows: look inside.
+            extents
+                .filter(|rect| !(role == Role::Viewport && rect.0 == i32::MIN || walk.wraps && linux_rows::is_too_tall(*rect)))
+                .map(to_bounds)
         } else {
             None
         };
         if depth > 0 && !limits.offscreen && !iconified && outline::is_off_screen(bounds, clip, not_showing, floats, row) {
             walk.skipped += 1;
-            return Visit::Skipped;
+            return Visit::Skipped { header: is_header(role), window: extents, screen };
         }
         // Only windows on screen (or minimized) count as something a dialog
         // could block.
@@ -981,32 +1057,33 @@ impl LinuxDesktop {
         };
         // Rows of a list come in order, so once they run past the bottom of
         // the view the rest are off screen too: count them without a D-Bus
-        // round trip per row.
-        let ordered = matches!(role, Role::List | Role::ListBox | Role::Table | Role::Tree | Role::TreeTable);
+        // round trip per row. The rows above the view are found by asking for
+        // the visible ones instead (`rows_in_view`).
+        let ordered = is_ordered(role);
+        let view = View::of(extents, screen, clip, walk.wraps);
+        let listed = Visit::Listed { header: is_header(role), blank: role == Role::Panel && name.is_empty() && count == Some(0) };
         let mut seen_visible = false;
+        let mut searched = false;
+        // The children still to list, once a search has found them.
+        let mut found: Option<std::vec::IntoIter<usize>> = None;
         // AT-SPI refuses GetChildren past 65,536 children (a 20,000-file
         // folder in a four-column tree view). Those are walked one index at a
         // time instead, which stops at the bottom of the view like the rest.
-        let by_index = match &children {
-            Some(_) => None,
-            None => self
-                .proxy(element)
-                .ok()
-                .and_then(|proxy| block_on(proxy.child_count()).ok())
-                .map(|count| count.max(0) as usize)
-                .filter(|count| *count > 0),
-        };
-        let mut children = children.unwrap_or_default().into_iter();
-        let total = by_index.unwrap_or(children.len());
-        for index in 0..total {
-            let child = match by_index {
-                Some(_) => self
-                    .proxy(element)
-                    .ok()
-                    .and_then(|proxy| block_on(proxy.get_child_at_index(index as i32)).ok()),
-                None => children.next(),
+        let total = children.as_ref().map_or(count.unwrap_or(0), Vec::len);
+        let mut children = Children { list: children, total, fetched: HashMap::new(), nodes: HashMap::new() };
+        let mut next = 0;
+        let wrapped = walk.wraps;
+        walk.wraps |= role == Role::Viewport && extents.is_some_and(|(x, ..)| x == i32::MIN);
+        loop {
+            let index = match &mut found {
+                Some(found) => match found.next() {
+                    Some(index) => index,
+                    None => break,
+                },
+                None if next < total => next,
+                None => break,
             };
-            let Some(child) = child else { break };
+            next = index + 1;
             if walk.visited >= limits.max_elements {
                 walk.rows.push(format!(
                     "{}… truncated at {} elements — raise max_elements or target a child",
@@ -1015,20 +1092,210 @@ impl LinuxDesktop {
                 ));
                 break;
             }
-            let reference = ElementRef {
-                bus: child.name().map(|name| name.to_string()).unwrap_or_default(),
-                path: child.path().to_string(),
-            };
-            match self.walk(walk, &reference, depth + 1, clip, iconified) {
-                Visit::Skipped if ordered && seen_visible => {
-                    walk.skipped += total - index - 1;
-                    break;
+            if children.list.is_none() && !children.fetched.contains_key(&index) {
+                self.fetch(element, &mut children, &(index..total.min(index + CHILD_BATCH)).collect::<Vec<_>>());
+                // An app that counts children but does not give them by index.
+                if children.fetched.is_empty() {
+                    children.list = self.proxy(element).ok().and_then(|proxy| {
+                        Some(block_on(proxy.get_children()).ok()?.iter().map(to_ref).collect())
+                    });
                 }
-                Visit::Listed => seen_visible = true,
+            }
+            let Some(reference) = children.get(index) else { break };
+            let node = children.nodes.remove(&index);
+            match self.walk(walk, &reference, node, depth + 1, clip, iconified) {
+                // Hidden headers say nothing about where the rows are.
+                Visit::Skipped { header: false, window, screen } if ordered && found.is_none() => {
+                    let place = view.place(window, screen);
+                    // A table's row can go on past its right edge.
+                    let beside = seen_visible
+                        && !searched
+                        && match place {
+                            Place::Beside => true,
+                            Place::Unknown => self.columns(element) > 1,
+                            _ => false,
+                        };
+                    // A header row that stays put is followed by rows above
+                    // the view.
+                    let above = !searched && total - next > SEARCH_FROM && (!seen_visible || place == Place::Above);
+                    if beside || above {
+                        searched = true;
+                        let budget = limits.max_elements.saturating_sub(walk.visited);
+                        if let Some(rows) = self.rows_in_view(element, &mut children, next, beside, place == Place::Unknown, walk.wraps, &view, clip, budget) {
+                            // Every other row is off screen; those found are
+                            // counted as they are walked.
+                            walk.skipped += total - next - rows.len();
+                            found = Some(rows.into_iter());
+                            continue;
+                        }
+                        // No answer to trust: read the rows in order after all.
+                    }
+                    if seen_visible {
+                        walk.skipped += total - next;
+                        break;
+                    }
+                }
+                Visit::Listed { header, blank } => seen_visible |= !header && !(blank && index == 0),
                 _ => {}
             }
         }
-        Visit::Listed
+        walk.wraps = wrapped;
+        listed
+    }
+
+    /// Read everything the walk needs of one element. The requests go out
+    /// together and their answers are awaited together: one round trip per
+    /// element instead of five. The rectangle is asked for whether or not it
+    /// is used; asking costs the app little, waiting for it separately cost a
+    /// round trip. Only the children wait for the role and count, which are
+    /// answered first: a leaf has none to ask for, and a long list is read as
+    /// far as needed, unless `everything` is to be listed.
+    async fn read(&self, element: &ElementRef, component: bool, everything: bool) -> Option<Node> {
+        let component = component.then(|| self.component(element)).flatten();
+        let component = component.as_ref();
+        let proxy = self.proxy(element).ok()?;
+        let rect = |coords| async move {
+            match component {
+                Some(component) => component.get_extents(coords).await.ok(),
+                None => None,
+            }
+        };
+        let family = async {
+            let (role, count) = zip(proxy.get_role(), proxy.child_count()).await;
+            let role = role.unwrap_or(Role::Invalid);
+            let count = count.ok().map(|count| count.max(0) as usize);
+            let children = match count {
+                Some(0) => Some(Vec::new()),
+                Some(count) if count > WHOLE_LIST && is_ordered(role) && !everything => None,
+                _ => proxy.get_children().await.ok().map(|list| list.iter().map(to_ref).collect()),
+            };
+            (role, count, children)
+        };
+        let ((role, count, children), ((name, state), (window, screen))) = zip(
+            family,
+            zip(zip(proxy.name(), proxy.get_state()), zip(rect(CoordType::Window), rect(CoordType::Screen))),
+        )
+        .await;
+        Some(Node { name: name.unwrap_or_default(), role, count, children, state: state.ok(), window, screen })
+    }
+
+    /// Fetch children of a long list by index, in one round trip.
+    fn fetch(&self, element: &ElementRef, children: &mut Children, indexes: &[usize]) {
+        let Ok(proxy) = self.proxy(element) else { return };
+        let wanted: Vec<usize> = indexes.iter().copied().filter(|index| !children.fetched.contains_key(index)).collect();
+        let objects = block_on(join_all(wanted.iter().map(|index| proxy.get_child_at_index(*index as i32))));
+        for (index, object) in wanted.into_iter().zip(objects) {
+            if let Some(child) = object.ok().map(|object| to_ref(&object)).filter(|child| !child.path.ends_with("/null")) {
+                children.fetched.insert(index, child);
+            }
+        }
+    }
+
+    /// How many columns a table says it has; 1 for a plain list.
+    fn columns(&self, element: &ElementRef) -> usize {
+        let Ok(connection) = self.bus() else { return 1 };
+        block_on(async {
+            let proxy = atspi::proxy::table::TableProxy::builder(connection.connection())
+                .destination(element.bus.clone())
+                .ok()?
+                .path(element.path.clone())
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .ok()?;
+            proxy.n_columns().await.ok()
+        })
+        .map_or(1, |columns| columns.max(1) as usize)
+    }
+
+    /// The children of an ordered container that are on screen, from index
+    /// `from` on: `onward` from there, or wherever the list is scrolled to.
+    /// `blind` when hidden rows have no place (GTK3), so that their rectangle
+    /// alone tells them apart. `None` when the app's answers do not add up to
+    /// a visible row.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_in_view(
+        &self, element: &ElementRef, children: &mut Children, from: usize, onward: bool, blind: bool, wraps: bool, view: &View,
+        clip: Option<Bounds>, budget: usize,
+    ) -> Option<Vec<usize>> {
+        let gap = self.columns(element);
+        let total = children.total;
+        // A widget taller than its view holds a widget per row, and GTK3 then
+        // hit-tests them one by one, in quadratic time.
+        let hits = if onward || view.share.is_some() { Vec::new() } else { self.hits(element, view) };
+        let look = |indexes: &[usize]| {
+            if children.list.is_none() {
+                self.fetch(element, children, indexes);
+            }
+            let mut some: Vec<_> = indexes.iter().map(|index| children.get(*index)).collect();
+            if blind {
+                let rects = block_on(join_all(some.iter().map(|child| async move {
+                    self.component(child.as_ref()?)?.get_extents(CoordType::Window).await.ok()
+                })));
+                for (child, rect) in some.iter_mut().zip(rects) {
+                    child.take_if(|_| rect.is_some_and(|(x, ..)| x == i32::MIN));
+                }
+            }
+            let reads = some.into_iter().map(|child| async move {
+                let node = self.read(&child?, true, false).await?;
+                Some(if wraps { node.unwrap() } else { node })
+            });
+            let nodes = block_on(join_all(reads));
+            let looks = nodes.iter().map(|node| node.as_ref().map_or(Look::Hidden(Place::Unknown), |node| node.look(view, clip))).collect();
+            children.nodes.extend(indexes.iter().copied().zip(nodes).filter_map(|(index, node)| Some((index, node?))));
+            looks
+        };
+        // Looks share round trips, but a table can be wider than any view:
+        // they are bounded too.
+        let mut looker = Looker { look, left: (budget * 4).max(1024) };
+        if onward {
+            return linux_rows::onward(&mut looker, from, total, gap);
+        }
+        for (index, hit) in hits {
+            // Read back: the child at that index is what was hit, and shows.
+            let there = index >= from
+                && index < total
+                && self
+                    .proxy(element)
+                    .ok()
+                    .and_then(|proxy| block_on(proxy.get_child_at_index(index as i32)).ok())
+                    .is_some_and(|child| to_ref(&child) == hit);
+            if there && (looker.look)(&[index]) == [Look::Visible] {
+                return linux_rows::around(&mut looker, index, from, total, gap);
+            }
+        }
+        let first = linux_rows::guess(&mut looker, view.share.as_ref(), from, total).or_else(|| linux_rows::seek(&mut looker, from, total))?;
+        linux_rows::around(&mut looker, first, from, total, gap)
+    }
+
+    /// Children of `element` the app's own hit test finds in the view, each
+    /// with the index it gives. Not every toolkit answers, and a covered
+    /// window can answer for something else.
+    fn hits(&self, element: &ElementRef, view: &View) -> Vec<(usize, ElementRef)> {
+        let Some(component) = self.component(element) else { return Vec::new() };
+        let points = view.points().into_iter().map(|(x, y)| component.get_accessible_at_point(x, y, CoordType::Screen));
+        let mut under: Vec<ElementRef> = Vec::new();
+        for object in block_on(join_all(points)).into_iter().flatten() {
+            let hit = to_ref(&object);
+            if !hit.path.ends_with("/null") && hit != *element && !under.contains(&hit) {
+                under.push(hit);
+            }
+        }
+        // The hit is often inside a row: climb to the child of `element`.
+        let climbs = under.into_iter().map(|mut hit| async move {
+            for _ in 0..4 {
+                let proxy = self.proxy(&hit).ok()?;
+                let (parent, index) = zip(proxy.parent(), proxy.get_index_in_parent()).await;
+                let parent = to_ref(&parent.ok()?);
+                if parent == *element {
+                    return Some((usize::try_from(index.ok()?).ok()?, hit));
+                }
+                hit = parent;
+            }
+            None
+        });
+        block_on(join_all(climbs)).into_iter().flatten().collect()
     }
 
     /// Top-level application objects on the a11y bus, with their pids.
@@ -1480,7 +1747,7 @@ impl Desktop for LinuxDesktop {
         let (reference, name, pid) = self.find_responding(app)?;
 
         let mut walk = Walk::new(*options, true);
-        self.walk(&mut walk, &reference, 0, None, false);
+        self.walk(&mut walk, &reference, None, 0, None, false);
         // A modal dialog blocks the window behind it: list only the dialog,
         // since nothing else takes input until it is dismissed.
         let dialogs = walk.blocking_dialogs();
@@ -1496,7 +1763,7 @@ impl Desktop for LinuxDesktop {
                     let role = block_on(proxy.get_role()).map(|role| format!("{role:?}")).unwrap_or_else(|_| "Dialog".into());
                     blockers.push(outline::dialog_label(&role, &title, None));
                 }
-                self.walk(&mut walk, &dialog, 0, None, false);
+                self.walk(&mut walk, &dialog, None, 0, None, false);
             }
         }
         // Part of a tree would read as all of it.

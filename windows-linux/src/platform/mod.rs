@@ -13,6 +13,8 @@ pub use crate::desktop_extra::{Button, ElementAction, Mods};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+mod linux_rows;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod agent_cursor;
 #[cfg(target_os = "linux")]
