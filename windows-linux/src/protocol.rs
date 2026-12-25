@@ -194,9 +194,10 @@ mod tests {
 
     #[test]
     fn legacy_negotiation_echoes_only_legacy_versions() {
-        for version in LEGACY_PROTOCOL_VERSIONS {
+        for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
             assert_eq!(negotiate_legacy_version(&json!({ "protocolVersion": version })), version);
         }
+        assert_eq!(negotiate_legacy_version(&json!({ "protocolVersion": "2099-01-01" })), "2024-11-05");
         assert_eq!(negotiate_legacy_version(&json!({ "protocolVersion": "2026-07-28" })), "2024-11-05");
         assert_eq!(negotiate_legacy_version(&json!({})), "2024-11-05");
     }

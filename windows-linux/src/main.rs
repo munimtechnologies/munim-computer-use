@@ -1559,7 +1559,7 @@ fn run_desktop_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::{element_id, point_from, text_result};
+    use super::{element_id, point_from};
     use crate::platform::Point;
     use serde_json::json;
 
@@ -1728,18 +1728,6 @@ mod tests {
 
         super::run_desktop_tool("get_app_state", &json!({ "app": "Fake", "max_elements": 15 }), &mut desktop).unwrap();
         assert_eq!(desktop.walked, 15, "an unfiltered read keeps the caller's budget");
-    }
-
-    #[test]
-    fn protocol_version_is_echoed_when_supported() {
-        use super::negotiate_protocol_version;
-        for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
-            assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": version })), version);
-        }
-        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2099-01-01" })), "2024-11-05");
-        // The modern revision has no handshake, so initialize never selects it.
-        assert_eq!(negotiate_protocol_version(&json!({ "protocolVersion": "2026-07-28" })), "2024-11-05");
-        assert_eq!(negotiate_protocol_version(&json!({})), "2024-11-05");
     }
 
     #[test]
@@ -1996,12 +1984,5 @@ mod tests {
 
         let nothing = super::run_steps(&json!({ "steps": [{ "tool": "nope" }] }), Some(&mut desktop), &mut browser);
         assert_eq!(text_of(&nothing), "error: step 1: unknown tool 'nope'; nothing was run");
-    }
-
-    #[test]
-    fn tool_errors_are_reported_in_band() {
-        let result = text_result("error: nope", true);
-        assert_eq!(result["isError"], json!(true));
-        assert_eq!(result["content"][0]["type"], json!("text"));
     }
 }

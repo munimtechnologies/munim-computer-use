@@ -586,14 +586,9 @@ async function callVia(host, command, params) {
   return post(host, command, params)();
 }
 
-test("every configured host is connected, not just the first that answers", async () => {
-  // MT Code's bundled server and a standalone server are separate bridges;
-  // connecting to one only left the other without a browser.
-  assert.ok(portFor(MT_HOST));
-  assert.ok(portFor(STANDALONE_HOST));
-});
-
-test("each bridge is answered on its own port and keeps its own tabs", async () => {
+// MT Code's bundled server and a standalone server are separate bridges;
+// connecting to one only left the other without a browser.
+test("every configured host is connected, answered on its own port and keeps its own tabs", async () => {
   const mine = await callVia(STANDALONE_HOST, "open_tab", { url: "https://standalone.example", clientId: "standalone-proc" });
   assert.ok(mine.ok);
   assert.ok(!portFor(MT_HOST).sent.some((message) => message.id === mine.id), "reply stayed on its port");

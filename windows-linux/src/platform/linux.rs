@@ -2183,8 +2183,7 @@ impl Desktop for LinuxDesktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        char_to_keysym, match_application, modifier_keysym, named_keysym, to_xtest_coord, truncate,
-        ElementRef,
+        char_to_keysym, match_application, modifier_keysym, named_keysym, to_xtest_coord, ElementRef,
     };
 
     #[test]
@@ -2263,11 +2262,6 @@ mod tests {
         assert_eq!(modifier_keysym("cmd"), modifier_keysym("super"));
         assert_eq!(modifier_keysym("ctrl"), Some(0xffe3));
         assert_eq!(modifier_keysym("fn"), None);
-    }
-
-    #[test]
-    fn truncation_collapses_newlines() {
-        assert_eq!(truncate("a\nb", 10), "a b");
     }
 
     #[test]

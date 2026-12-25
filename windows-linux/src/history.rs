@@ -1037,7 +1037,6 @@ mod tests {
         let outline = "Firefox\n[e1] frame  Example - Mozilla Firefox\n[e2] link  https://blocked.example/path";
         let title = window_title_from_outline(outline, "Firefox").expect("title");
         assert_eq!(title, "frame  Example - Mozilla Firefox");
-        assert!(!title.contains("blocked.example"));
     }
 
     /// The document row carries the page's real URL, so it beats the frame title.
@@ -1046,13 +1045,6 @@ mod tests {
         let outline = "Firefox\n[e1] frame  Example - Mozilla Firefox\n[e2] document  https://site.example/path";
         let title = window_title_from_outline(outline, "Firefox").expect("title");
         assert_eq!(title, "https://site.example/path");
-    }
-
-    #[test]
-    fn window_title_falls_back_to_first_non_header_line() {
-        let outline = "Firefox\n[e1] frame  Example - Mozilla Firefox";
-        let title = window_title_from_outline(outline, "Firefox").expect("title");
-        assert_eq!(title, "frame  Example - Mozilla Firefox");
     }
 
     #[test]
