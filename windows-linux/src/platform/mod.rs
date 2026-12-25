@@ -187,12 +187,21 @@ pub fn unescape_app_field(value: &str) -> String {
 /// name alone is ambiguous: each such row also carries its main window title,
 /// and a closing note says to pick by pid (#29). FRONTMOST stays the last token.
 pub fn format_app_list(apps: Vec<AppInfo>) -> String {
-    format_app_list_with(apps, |app| crate::policy::listing_note(app.pid, &app.name, &app.id))
+    format_app_list_with(
+        apps,
+        |app| crate::policy::listing_note(app.pid, &app.name, &app.id),
+        |app| crate::policy::read_only_note(app.pid, &[&app.name, &app.id]),
+    )
 }
 
 /// `note` is what the user's rules say about an app they keep from the agent:
-/// its line then has that and none of its windows (#126).
-fn format_app_list_with(mut apps: Vec<AppInfo>, note: impl Fn(&AppInfo) -> Option<&'static str>) -> String {
+/// its line then has that and none of its windows (#126). `read_only` is what
+/// they say about one it may only look at, added to its ordinary line (#140).
+fn format_app_list_with(
+    mut apps: Vec<AppInfo>,
+    note: impl Fn(&AppInfo) -> Option<&'static str>,
+    read_only: impl Fn(&AppInfo) -> Option<&'static str>,
+) -> String {
     if apps.is_empty() {
         return "no running applications with windows".to_string();
     }
@@ -216,11 +225,12 @@ fn format_app_list_with(mut apps: Vec<AppInfo>, note: impl Fn(&AppInfo) -> Optio
                 String::new()
             };
             format!(
-                "{}  [{}]  pid={}  windows={}{window}{}",
+                "{}  [{}]  pid={}  windows={}{window}{}{}",
                 escape_app_field(&app.name),
                 escape_app_field(&app.id),
                 app.pid,
                 app.windows,
+                read_only(app).map(|note| format!("  ({note})")).unwrap_or_default(),
                 if app.frontmost { "  FRONTMOST" } else { "" }
             )
         })
@@ -355,6 +365,12 @@ pub trait Desktop {
         let _ = at;
         None
     }
+    /// The app whose elements the current ids stand for, for the user's app
+    /// rules: its pid, and what get_app_state was asked for. None when there
+    /// are no ids.
+    fn snapshot_app(&self) -> Option<(u32, String)> {
+        None
+    }
     /// Bring `apps::accessible_name` up to date before app rules are matched.
     fn learn_names(&mut self) {}
     /// How long an app may take to answer at all, for a call with a timeout of
@@ -396,12 +412,15 @@ mod tests {
             frontmost,
             title: format!("{name} secret {pid}"),
         };
-        let rendered = format_app_list_with(vec![app("Bank", 1, true), app("Bank", 2, false), app("Notes", 3, false)], |app| {
-            (app.id == "bank").then_some("blocked by the user's rules")
-        });
+        let rendered = format_app_list_with(
+            vec![app("Bank", 1, true), app("Bank", 2, false), app("Notes", 3, false), app("Slack", 4, true)],
+            |app| (app.id == "bank").then_some("blocked by the user's rules"),
+            |app| (app.id == "slack").then_some("read-only by the user's rules"),
+        );
         assert!(rendered.contains("Bank  [bank]  pid=1  (blocked by the user's rules)  FRONTMOST"), "{rendered}");
         assert!(!rendered.contains("secret"), "{rendered}");
-        assert!(rendered.contains("Notes  [notes]  pid=3  windows=2"), "{rendered}");
+        assert!(rendered.contains("Notes  [notes]  pid=3  windows=2\n"), "{rendered}");
+        assert!(rendered.contains("Slack  [slack]  pid=4  windows=2  (read-only by the user's rules)  FRONTMOST"), "{rendered}");
     }
 
     #[test]

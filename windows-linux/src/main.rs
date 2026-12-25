@@ -48,6 +48,7 @@ use serde_json::{Value, json};
 
 use platform::outline::OcrMode;
 use platform::{Desktop, DesktopError, InputAt, Point, ScrollDirection, StateOptions};
+use policy::Access;
 
 const SERVER_NAME: &str = "mt-desktop";
 const SERVER_TITLE: &str = "Munim Computer Use";
@@ -603,6 +604,10 @@ fn call_tool(
     }
     // Launching reads the system's app list, not the accessibility tree.
     if name == "launch_app" {
+        // The rules may name a running app the way its accessibility tree does.
+        if let Some(desktop) = desktop.as_deref_mut().filter(|_| policy::current().has_app_rules()) {
+            desktop.learn_names();
+        }
         return reply(launch_app(&args));
     }
     // Window listing and changes, and quitting, go through the system's
@@ -649,8 +654,9 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
     let app = launch::choose(query, &installed)?;
     let running = apps::list_apps().unwrap_or_default();
     if let Some(info) = launch::already_running(app, query, &running) {
+        policy::refuse_named(info.pid, &info.name, &[&info.id, &app.name, &app.id])?;
         if !open.is_empty() {
-            policy::check_app(&app.name, &app.id)?;
+            policy::check_app(&app.name, &app.id, Access::Act)?;
             // A single-instance app hands the items to the copy that is running.
             launch::start(app, &open)?;
             return Ok(format!(
@@ -667,7 +673,7 @@ fn launch_app(args: &Value) -> Result<String, DesktopError> {
             info.name, info.pid, info.pid
         ));
     }
-    policy::check_app(&app.name, &app.id)?;
+    policy::check_app(&app.name, &app.id, Access::Act)?;
     // A new app's first window usually comes to the front.
     policy::check_foreground(&format!("open {}, whose first window may come to the front", app.name))?;
     let extra: Vec<String> = extra_args.into_iter().chain(open).collect();
@@ -722,7 +728,7 @@ fn window_tool(name: &str, args: &Value) -> Result<String, DesktopError> {
                     }
                 }
             };
-            policy::check_running(pid, &label, &app_id)?;
+            policy::check_running(pid, &label, &app_id, Access::Act)?;
             desktop_extra::quit_app(pid, &label, hint, force)
         }
         other => Err(DesktopError::new(format!("unknown tool '{other}'"))),
@@ -1056,23 +1062,35 @@ fn resolve_app_query(app: &str) -> Result<String, DesktopError> {
         .ok_or_else(|| DesktopError::new("no app is frontmost right now — call list_apps and pass one by name"))
 }
 
-/// Apply the user's app rules before reading, capturing or activating an app.
+/// Apply the user's app rules before a call reads the app it names or acts in it.
 /// Enumerates windows only when there are rules to apply.
-fn check_app_policy(desktop: &mut dyn Desktop, app: &str) -> Result<(), DesktopError> {
+fn check_app_policy(desktop: &mut dyn Desktop, app: &str, access: Access) -> Result<(), DesktopError> {
     let current = policy::current();
     if !current.has_app_rules() {
         return Ok(());
     }
     desktop.learn_names();
     let pid = desktop.resolve_pid(app)?;
+    check_pid(pid, app, access)
+}
+
+/// The same for a process; `label` names it when it has no listed window.
+fn check_pid(pid: u32, label: &str, access: Access) -> Result<(), DesktopError> {
     match apps::list_apps().ok().and_then(|list| list.into_iter().find(|info| info.pid == pid)) {
-        Some(info) => policy::check_running(pid, &info.name, &info.id),
-        None => policy::check_running(pid, app, app),
+        Some(info) => policy::check_running(pid, &info.name, &info.id, access),
+        None => policy::check_running(pid, label, label, access),
     }
 }
 
-/// Where an action sends input that no element id aims. An element comes from
-/// a snapshot the app rules allowed, so it needs no second check.
+/// Whether a tool acts on an element id. The id came from a snapshot the rules
+/// allowed, but being allowed to read an app is not being allowed to act in it
+/// (#140). point_at only shows where the element is.
+fn acts_on_element(name: &str, args: &Value) -> bool {
+    name != "point_at"
+        && ["element_id", "from_element_id", "to_element_id"].iter().any(|key| arg_str(args, key).is_some())
+}
+
+/// Where an action sends input that no element id aims.
 fn unaimed_input(name: &str, args: &Value) -> Vec<InputAt> {
     let point = |id: &str, x: &str, y: &str| match point_from(args, id, x, y) {
         Ok(Point::Screen(x, y)) => vec![InputAt::Screen(x, y)],
@@ -1089,11 +1107,20 @@ fn unaimed_input(name: &str, args: &Value) -> Vec<InputAt> {
     }
 }
 
-/// Apply the user's app rules to the app that input without an element would
-/// reach (#126). Remote control is exempt: there the user is the one driving.
+/// Apply the user's app rules to the app an action would reach: the one its
+/// element ids belong to, and whatever is where the rest of its input lands
+/// (#126). Remote control is exempt: there the user is the one driving.
 fn check_receivers(desktop: &mut dyn Desktop, name: &str, args: &Value) -> Result<(), DesktopError> {
     if identity::remote_control() || !policy::current().has_app_rules() {
         return Ok(());
+    }
+    if acts_on_element(name, args)
+        && let Some((pid, app)) = desktop.snapshot_app()
+    {
+        desktop.learn_names();
+        // The bus does not always say whose an app is.
+        let pid = if pid == 0 { desktop.resolve_pid(&app)? } else { pid };
+        check_pid(pid, &app, Access::Act)?;
     }
     let mut pids: Vec<u32> = unaimed_input(name, args).into_iter().filter_map(|at| desktop.receiver(at)).collect();
     pids.dedup();
@@ -1104,10 +1131,10 @@ fn check_receivers(desktop: &mut dyn Desktop, name: &str, args: &Value) -> Resul
     let running = apps::list_apps().unwrap_or_default();
     for pid in pids {
         match running.iter().find(|info| info.pid == pid) {
-            Some(info) => policy::check_running(pid, &info.name, &info.id)?,
+            Some(info) => policy::check_running(pid, &info.name, &info.id, Access::Act)?,
             None => {
                 let label = format!("the app there (pid {pid})");
-                policy::check_running(pid, &label, &label)?;
+                policy::check_running(pid, &label, &label, Access::Act)?;
             }
         }
     }
@@ -1265,7 +1292,7 @@ fn wait_for(desktop: &mut dyn Desktop, args: &Value) -> Result<String, DesktopEr
             .ok_or_else(|| DesktopError::new("timeout_ms must be a whole number from 0 to 30000"))?,
     };
     let app = resolve_app_query(app)?;
-    check_app_policy(desktop, &app)?;
+    check_app_policy(desktop, &app, Access::Read)?;
     let options = StateOptions {
         max_depth: max_depth_arg(args).unwrap_or(18),
         max_elements: 800,
@@ -1330,7 +1357,7 @@ fn run_desktop_tool(
         "get_app_state" => {
             let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
-            check_app_policy(desktop, &app)?;
+            check_app_policy(desktop, &app, Access::Read)?;
             let options = StateOptions {
                 max_depth: max_depth_arg(args).unwrap_or(18),
                 max_elements: arg_i64(args, "max_elements").unwrap_or(800).clamp(1, 5000) as usize,
@@ -1344,7 +1371,7 @@ fn run_desktop_tool(
         "activate_app" => {
             let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
-            check_app_policy(desktop, &app)?;
+            check_app_policy(desktop, &app, Access::Act)?;
             match args.get("window_id").filter(|value| !value.is_null()) {
                 None => desktop.activate_app(&app)?,
                 Some(value) => {
@@ -1389,7 +1416,7 @@ fn run_desktop_tool(
         "invoke_menu" => {
             let app = required(args, "app")?;
             let app = resolve_app_query(app)?;
-            check_app_policy(desktop, &app)?;
+            check_app_policy(desktop, &app, Access::Act)?;
             let path = desktop_extra::menu_path(args.get("path"))?;
             desktop.invoke_menu(&app, &path)?
         }
@@ -1478,7 +1505,8 @@ fn run_desktop_tool(
                 DesktopError::new("provide 'app' to capture a window, or 'display' for a whole screen")
             })?;
             let app = resolve_app_query(app)?;
-            check_app_policy(desktop, &app)?;
+            // Capturing takes a window as it is: a minimized one is refused, not restored.
+            check_app_policy(desktop, &app, Access::Read)?;
             let pid = desktop.resolve_pid(&app)?;
             let (capture, title) = capture::capture_app_window(pid, max_width, format)?;
             let text = capture::caption(&capture, &format!("window of {app} \"{title}\""));
@@ -1835,6 +1863,26 @@ mod tests {
         }
         assert_eq!(at("scroll", json!({ "direction": "down" })), vec![Pointer]);
         assert_eq!(at("get_app_state", json!({ "app": "x" })), vec![]);
+    }
+
+    #[test]
+    fn every_tool_that_takes_an_element_acts_on_it_but_point_at() {
+        let defs = crate::tools::all_tool_defs();
+        for tool in defs.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            for key in ["element_id", "from_element_id", "to_element_id"] {
+                if tool["inputSchema"]["properties"].get(key).is_some() {
+                    assert_eq!(super::acts_on_element(name, &json!({ key: "e1" })), name != "point_at", "{name} {key}");
+                }
+            }
+            // An id under any other name would slip past the rules.
+            let properties = tool["inputSchema"]["properties"].as_object();
+            let ids = properties.into_iter().flatten().map(|(key, _)| key).filter(|key| key.contains("element"));
+            for key in ids {
+                assert!(["element_id", "from_element_id", "to_element_id", "max_elements"].contains(&key.as_str()), "{name} {key}");
+            }
+        }
+        assert!(!super::acts_on_element("click", &json!({ "x": 1, "y": 2 })));
     }
 
     #[test]

@@ -9,6 +9,8 @@
 use std::time::{Duration, Instant};
 
 use crate::platform::{DesktopError, NOT_RESPONDING, Result};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::policy::Access;
 
 // ── Buttons and modifiers ──────────────────────────────────────────────────
 
@@ -514,7 +516,7 @@ pub fn list_windows(app: Option<&str>) -> Result<String> {
     let before = rows.len();
     // Naming an app may prompt for it; listing everything never does.
     rows.retain(|row| match app {
-        Some(_) => crate::policy::check_running(row.pid, &row.app, &row.app_id).is_ok(),
+        Some(_) => crate::policy::check_running(row.pid, &row.app, &row.app_id, Access::Read).is_ok(),
         None => crate::policy::listing_note(row.pid, &row.app, &row.app_id).is_none(),
     });
     let hidden = before - rows.len();
@@ -534,7 +536,7 @@ pub fn window_row(id: u64) -> Result<WindowRow> {
 #[cfg(any(windows, target_os = "linux"))]
 pub fn set_window(id: u64, change: &WindowChange) -> Result<String> {
     let row = window_row(id)?;
-    crate::policy::check_running(row.pid, &row.app, &row.app_id)?;
+    crate::policy::check_running(row.pid, &row.app, &row.app_id, Access::Act)?;
     sys::set_window(id, &row, change)
 }
 

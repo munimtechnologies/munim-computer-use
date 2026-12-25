@@ -60,6 +60,8 @@ pub struct LinuxDesktop {
     x11: Option<(RustConnection, usize)>,
     /// Elements from the latest `get_app_state`, with what each was when listed.
     registry: HashMap<u32, (ElementRef, Fingerprint)>,
+    /// The app they belong to (`Desktop::snapshot_app`).
+    snapshot_app: Option<(u32, String)>,
     /// Apps that have not answered since they were asked their name, by bus name.
     silent: HashMap<String, Greeting>,
     /// How long an app a call is about may take to answer at all.
@@ -251,6 +253,7 @@ impl LinuxDesktop {
             accessibility: None,
             x11,
             registry: HashMap::new(),
+            snapshot_app: None,
             silent: HashMap::new(),
             patience: linux_bus::PATIENCE,
         })
@@ -1692,6 +1695,7 @@ fn format_linux_app_list(accessible: Vec<(String, u32)>, windows: Vec<super::App
             let (class, id) = class.map_or(("", ""), |app| (&app.name, &app.id));
             let note = crate::policy::listing_note(*pid, name, id)
                 .or_else(|| crate::policy::listing_note(*pid, class, id))
+                .or_else(|| crate::policy::read_only_note(*pid, &[name, class, id]))
                 .map(|note| format!("  ({note})"))
                 .unwrap_or_default();
             let name = super::escape_app_field(name);
@@ -1745,6 +1749,10 @@ impl Desktop for LinuxDesktop {
         self.patience = limit.unwrap_or(linux_bus::PATIENCE).clamp(linux_bus::GREETING, linux_bus::PATIENCE);
     }
 
+    fn snapshot_app(&self) -> Option<(u32, String)> {
+        self.snapshot_app.clone()
+    }
+
     fn receiver(&mut self, at: InputAt) -> Option<u32> {
         match at {
             InputAt::Keyboard => self
@@ -1776,7 +1784,9 @@ impl Desktop for LinuxDesktop {
     fn get_app_state(&mut self, app: &str, options: &StateOptions) -> Result<String> {
         // Invalidate prior snapshot IDs even if this refresh fails to find `app`.
         self.registry.clear();
+        self.snapshot_app = None;
         let (reference, name, pid) = self.find_responding(app)?;
+        self.snapshot_app = Some((pid, app.to_string()));
 
         let mut walk = Walk::new(*options, true);
         self.walk(&mut walk, &reference, None, 0, None, false);
@@ -2664,7 +2674,7 @@ mod tests {
             });
         });
         let accessibility = super::Bus::at(address.trim()).unwrap();
-        let mut desktop = super::LinuxDesktop { accessibility: Some(accessibility), x11: None, registry: Default::default(), silent: Default::default(), patience: super::linux_bus::PATIENCE };
+        let mut desktop = super::LinuxDesktop { accessibility: Some(accessibility), x11: None, registry: Default::default(), snapshot_app: None, silent: Default::default(), patience: super::linux_bus::PATIENCE };
         let options = super::StateOptions { max_depth, max_elements, offscreen, ocr: super::OcrMode::Never };
         let mut walk = super::Walk::new(options, true);
         calls.store(0, Ordering::SeqCst);

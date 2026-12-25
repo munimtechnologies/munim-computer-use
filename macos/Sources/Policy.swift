@@ -6,7 +6,7 @@ import Foundation
 // A JSON file — COMPUTER_USE_POLICY if set, else policy.json in the support
 // directory — shaped like
 //
-//   { "apps":  { "Keychain Access": "block", "com.apple.MobileSMS": "ask" },
+//   { "apps":  { "Keychain Access": "block", "com.apple.MobileSMS": "ask", "Slack": "read" },
 //     "sites": { "bank.example": "block", "mail.google.com": "ask", "*": "allow" } }
 //
 // "foreground" (one rule, not a map) says whether the agent may take the
@@ -15,7 +15,8 @@ import Foundation
 // runs in the background still goes ahead; a tool argument cannot override it.
 //
 // Each rule is allow, ask (the user approves once per server process) or
-// block. Apps match their name or bundle id exactly, ignoring case; sites match
+// block. An app can also be read: the agent may look at it but never act in it,
+// so every check says which of the two the call is (AppAccess). Apps match their name or bundle id exactly, ignoring case; sites match
 // a host and its subdomains, and the most specific pattern wins. "*" sets the
 // default, which is otherwise allow. The file is re-read whenever it changes.
 //
@@ -27,6 +28,33 @@ import Foundation
 
 enum PolicyRule: String {
     case allow, ask, block
+    /// Apps only: reading is allowed, acting is not (#140).
+    case read
+
+    init?(text: Any?, forApp: Bool = false) {
+        guard let text = text as? String,
+              let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased()),
+              forApp || rule != .read else { return nil }
+        self = rule
+    }
+
+    /// How much a rule holds back a call, to pick between rules that disagree.
+    func strictness(_ access: AppAccess) -> Int {
+        switch self {
+        case .allow: return 0
+        case .read: return access == .read ? 1 : 3
+        case .ask: return 2
+        case .block: return 4
+        }
+    }
+}
+
+/// What a call does to the app it names or reaches.
+enum AppAccess {
+    /// Reads or captures it and leaves it, its windows included, as it is.
+    case read
+    /// Anything else: input, window changes, menus, activating, quitting, launching.
+    case act
 }
 
 struct Policy {
@@ -48,17 +76,12 @@ struct Policy {
         }
         var policy = Policy()
         if let value = object["foreground"], !(value is NSNull) {
-            guard let text = value as? String,
-                  let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased())
-            else { return .failure("\"foreground\" must be \"allow\", \"ask\" or \"block\"") }
+            guard let rule = PolicyRule(text: value) else { return .failure("\"foreground\" must be \"allow\", \"ask\" or \"block\"") }
             policy.foreground = rule
         }
         if let value = object["evaluate"], !(value is NSNull) {
             // No ask: a prompt cannot show the user what the code will do.
-            guard let text = value as? String,
-                  let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased()),
-                  rule != .ask
-            else { return .failure("\"evaluate\" must be \"allow\" or \"block\"") }
+            guard let rule = PolicyRule(text: value), rule != .ask else { return .failure("\"evaluate\" must be \"allow\" or \"block\"") }
             policy.evaluate = rule
         }
         for key in ["apps", "sites"] {
@@ -68,10 +91,9 @@ struct Policy {
             }
             var rules: [(pattern: String, rule: PolicyRule)] = []
             for (pattern, raw) in map {
-                guard let text = raw as? String,
-                      let rule = PolicyRule(rawValue: text.trimmingCharacters(in: .whitespaces).lowercased())
-                else {
-                    return .failure("\"\(key)\".\"\(pattern)\" must be \"allow\", \"ask\" or \"block\"")
+                guard let rule = PolicyRule(text: raw, forApp: key == "apps") else {
+                    return .failure("\"\(key)\".\"\(pattern)\" must be "
+                        + (key == "apps" ? "\"allow\", \"ask\", \"read\" or \"block\"" : "\"allow\", \"ask\" or \"block\""))
                 }
                 rules.append((pattern.trimmingCharacters(in: .whitespaces).lowercased(), rule))
             }
@@ -80,13 +102,13 @@ struct Policy {
         return .success(policy)
     }
 
-    /// The rule for an app, matched on its name or bundle id.
-    func appRule(name: String, id: String) -> PolicyRule {
+    /// The rule for an app, matched on its name or bundle id. When rules for
+    /// the two disagree, the one stricter about this access holds.
+    func appRule(name: String, id: String, _ access: AppAccess) -> PolicyRule {
         if error != nil { return .block }
         let name = name.lowercased(), id = id.lowercased()
-        if let exact = apps.first(where: { $0.pattern != "*" && ($0.pattern == name || $0.pattern == id) }) {
-            return exact.rule
-        }
+        let named = apps.filter { $0.pattern != "*" && ($0.pattern == name || $0.pattern == id) }.map(\.rule)
+        if let strictest = named.max(by: { $0.strictness(access) < $1.strictness(access) }) { return strictest }
         return apps.first(where: { $0.pattern == "*" })?.rule ?? .allow
     }
 
@@ -162,8 +184,8 @@ enum PolicyStore {
     /// Whether the app may be read without asking: allowed outright, or already
     /// approved this session. For listings, which must not put up prompts.
     static func quietlyAllowed(name: String, id: String) -> Bool {
-        switch current().appRule(name: name, id: id) {
-        case .allow: return true
+        switch current().appRule(name: name, id: id, .read) {
+        case .allow, .read: return true
         case .block: return false
         case .ask:
             lock.lock()
@@ -176,7 +198,23 @@ enum PolicyStore {
     /// them from being read; nil when they may be.
     static func listingNote(name: String, id: String) -> String? {
         if quietlyAllowed(name: name, id: id) { return nil }
-        return current().appRule(name: name, id: id) == .ask ? "the user's rules ask before it is used" : "blocked by the user's rules"
+        return current().appRule(name: name, id: id, .read) == .ask ? "the user's rules ask before it is used" : "blocked by the user's rules"
+    }
+
+    /// Whether the rules let the agent read this app and nothing more.
+    static func isReadOnly(_ app: NSRunningApplication) -> Bool {
+        let name = app.localizedName ?? "this app"
+        return current().appRule(name: name, id: app.bundleIdentifier ?? name, .act) == .read
+    }
+
+    /// The refusal for a call that names a running app the agent may not act
+    /// in, though it would change nothing there; nil otherwise. Never prompts.
+    static func refuseNamed(_ app: NSRunningApplication) -> String? {
+        let name = app.localizedName ?? "this app"
+        switch current().appRule(name: name, id: app.bundleIdentifier ?? name, .act) {
+        case .allow, .ask: return nil
+        case .read, .block: return checkApp(app)
+        }
     }
 
     /// checkApp for the process about to receive input, by pid. A process that
@@ -191,21 +229,50 @@ enum PolicyStore {
         return checkApp(app)
     }
 
+    /// checkApp for acting on element ids: they came from a snapshot the rules
+    /// allowed, but being allowed to read an app is not being allowed to act in
+    /// it (#140). Checks the app that was read and, for an element another
+    /// process draws in its window, that process. point_at only shows where the
+    /// element is; in remote control the user is the one driving.
+    static func checkElements(_ tool: String, _ args: [String: Any]) -> String? {
+        guard tool != "point_at", !RemoteControl.isEnabled, current().hasAppRules else { return nil }
+        let ids = ["element_id", "from_element_id", "to_element_id"].compactMap { args[$0] as? String }
+        guard !ids.isEmpty else { return nil }
+        if let refusal = checkSnapshotApp() { return refusal }
+        for id in ids {
+            let owner = Registry.text(id)?.pid ?? Registry.get(id).flatMap { pidOf($0) }
+            if let owner, owner != Registry.targetPid, let refusal = checkReceiver(owner) { return refusal }
+        }
+        return nil
+    }
+
+    /// checkApp for the app get_app_state last read, which input that names no
+    /// app goes to.
+    static func checkSnapshotApp() -> String? {
+        guard let pid = Registry.targetPid, let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        return checkApp(app)
+    }
+
     /// nil when the app may be used; otherwise the error line for the model.
-    static func checkApp(_ app: NSRunningApplication) -> String? {
+    /// A call that only reads says so: one that forgets to is held to `act`.
+    static func checkApp(_ app: NSRunningApplication, _ access: AppAccess = .act) -> String? {
         let name = app.localizedName ?? "this app"
-        return checkApp(name: name, id: app.bundleIdentifier ?? name)
+        return checkApp(name: name, id: app.bundleIdentifier ?? name, access)
     }
 
     /// The same check by name and bundle id, for an app that is not running
     /// yet (launch_app).
-    static func checkApp(name: String, id: String) -> String? {
+    static func checkApp(name: String, id: String, _ access: AppAccess = .act) -> String? {
         let policy = current()
         guard policy.hasAppRules else { return nil }
         if let error = policy.error { return "error: \(error) — fix it before using apps" }
-        switch policy.appRule(name: name, id: id) {
+        switch policy.appRule(name: name, id: id, access) {
         case .allow:
             return nil
+        case .read:
+            if access == .read { return nil }
+            return "error: \(name) is read-only under the user's Computer Use policy: you may look at it (get_app_state, wait_for, "
+                + "list_windows, screenshot) but not act in it, and nothing was done — do not try to reach it another way"
         case .block:
             return "error: \(name) is blocked by the user's Computer Use policy — do not try to reach it another way"
         case .ask:
@@ -242,7 +309,8 @@ enum PolicyStore {
         switch policy.foregroundRule {
         case .allow:
             return nil
-        case .block:
+        // Parsing never gives this one read.
+        case .block, .read:
             return foregroundRequired(action, broken: policy.error)
         case .ask:
             // The NUL keeps this key apart from every bundle id.

@@ -81,6 +81,8 @@ pub struct WindowsDesktop {
     /// Entries from the most recent `get_app_state`, keyed by the numeric
     /// part of the `e12` ids handed to the model.
     registry: HashMap<u32, Entry>,
+    /// The app they belong to (`Desktop::snapshot_app`).
+    snapshot_app: Option<(u32, String)>,
     /// Fetches a parent's children with every property the walk reads in one
     /// cross-process call, instead of a round trip per property per element.
     /// `None` if the request could not be built; the walk then reads live.
@@ -137,6 +139,7 @@ impl WindowsDesktop {
         Ok(Self {
             automation,
             registry: HashMap::new(),
+            snapshot_app: None,
             batch,
             input_window: None,
         })
@@ -2062,6 +2065,10 @@ impl Desktop for WindowsDesktop {
         apps::resolve_pid(app)
     }
 
+    fn snapshot_app(&self) -> Option<(u32, String)> {
+        self.snapshot_app.clone()
+    }
+
     fn receiver(&mut self, at: InputAt) -> Option<u32> {
         let window = match at {
             // Where type_text and press_key send keys: the window last clicked
@@ -2086,7 +2093,9 @@ impl Desktop for WindowsDesktop {
         // Ids are per-snapshot, so previous handles must not resolve — clear
         // before resolve_pid so a failed lookup cannot leave stale ids.
         self.registry.clear();
+        self.snapshot_app = None;
         let pid = apps::resolve_pid(app)?;
+        self.snapshot_app = Some((pid, app.to_string()));
         // Hooked from here on, so return_state can tell background events apart.
         crate::settle::observe(pid);
         let all = Self::top_level_windows(pid);

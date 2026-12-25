@@ -60,7 +60,7 @@ pub fn tool_defs() -> Value {
     )
 }
 
-fn all_tool_defs() -> Value {
+pub(crate) fn all_tool_defs() -> Value {
     json!([
         {
             "name": "list_apps",

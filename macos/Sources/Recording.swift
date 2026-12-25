@@ -153,7 +153,7 @@ final class Recorder: @unchecked Sendable {
         }
         let query = (args["app"] as? String) ?? (lastAppStateArgs?["app"] as? String)
         guard let query, let resolved = resolveApp(query) else { return nil }
-        if PolicyStore.checkApp(resolved.app) != nil { return nil }
+        if PolicyStore.checkApp(resolved.app, .read) != nil { return nil }
         guard let shot = captureWindow(pid: resolved.app.processIdentifier, maxWidth: shotWidth, encoding: .png) else {
             return .failure("could not capture \(resolved.app.localizedName ?? query)")
         }
