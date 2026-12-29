@@ -4434,7 +4434,8 @@ function visibleSelectorInPage(selector, visible, dom) {
   } catch {
     return { error: "invalid CSS selector" };
   }
-  if (matches.some(visible)) return { met: true };
+  // Not some(visible): its other arguments would be taken for `why` and `seen`.
+  if (matches.some((el) => visible(el))) return { met: true };
   return { met: false, shown: document.visibilityState === "visible" };
 }
 
