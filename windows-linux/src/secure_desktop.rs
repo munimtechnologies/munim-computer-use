@@ -22,7 +22,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -65,6 +65,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
+use crate::browser::write_message;
 use crate::platform::ScrollDirection;
 use crate::platform::session::session_of;
 use crate::platform::windows::raw;
@@ -607,7 +608,7 @@ fn serve_client(stream: File) {
             other => text_result(format!("error: unsupported method {other:?}"), true),
         };
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+        if write_message(&mut writer, &response).is_err() {
             break;
         }
     }
@@ -733,7 +734,7 @@ fn call_helper(params: &Value) -> Result<Value, HelperError> {
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params });
         let answer = PIPE.with_borrow_mut(|pipe| -> Result<Value, String> {
             let (reader, writer) = pipe.as_mut().ok_or("not connected")?;
-            writeln!(writer, "{request}").and_then(|()| writer.flush()).map_err(|error| error.to_string())?;
+            write_message(writer, &request).map_err(|error| error.to_string())?;
             let mut line = String::new();
             if reader.read_line(&mut line).map_err(|error| error.to_string())? == 0 {
                 return Err("the helper closed the connection".into());
