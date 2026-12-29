@@ -446,10 +446,30 @@ fn window_pixels(window: &Window) -> Result<(RgbaImage, CaptureFrame)> {
         width: f64::from(window.width().unwrap_or(0)),
         height: f64::from(window.height().unwrap_or(0)),
     };
-    let image = window
-        .capture_image()
-        .map_err(|error| DesktopError::new(format!("failed to capture window: {error}")))?;
+    let image = window_image(window)?.map_err(|error| DesktopError::new(format!("failed to capture window: {error}")))?;
     Ok((image, frame))
+}
+
+#[cfg(not(windows))]
+fn window_image(window: &Window) -> Result<xcap::XCapResult<RgbaImage>> {
+    Ok(window.capture_image())
+}
+
+/// The window draws itself for a capture, so one that is frozen would hold up
+/// the server for as long as it is.
+#[cfg(windows)]
+fn window_image(window: &Window) -> Result<xcap::XCapResult<RgbaImage>> {
+    use crate::platform::windows::{in_time, is_hung};
+    let id = window.id().unwrap_or(0);
+    let drawing = window.clone();
+    let image = if is_hung(id) { None } else { in_time(std::time::Duration::from_secs(4), || is_hung(id), move || drawing.capture_image()) };
+    image.ok_or_else(|| {
+        DesktopError::new(format!(
+            "the window {} — it is frozen, or too busy to draw itself, so it cannot be captured. Wait and try again, or \
+             capture the whole display to see it",
+            crate::platform::NOT_RESPONDING
+        ))
+    })
 }
 
 #[cfg(test)]

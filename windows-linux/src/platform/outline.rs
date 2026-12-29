@@ -200,7 +200,7 @@ pub fn silent_note(windows: &[usize]) -> String {
     let list: Vec<String> = windows.iter().map(usize::to_string).collect();
     format!(
         "{SILENT_NOTE} {NOT_RESPONDING} in window{} {} — it is frozen, or too busy to answer, so the controls there \
-         are not listed. Wait and try again, or take a screenshot to see it",
+         are not listed. Wait and try again, or take a screenshot of the display to see it",
         if list.len() == 1 { "" } else { "s" },
         list.join(", ")
     )
@@ -217,7 +217,7 @@ pub fn has_silent_window(listing: &str) -> bool {
 pub fn silent_error(what: &str) -> DesktopError {
     DesktopError::new(format!(
         "{what} {NOT_RESPONDING} — it is frozen, or too busy to answer, so nothing was done. Wait and try again, or \
-         take a screenshot to see it"
+         take a screenshot of the display to see it"
     ))
 }
 

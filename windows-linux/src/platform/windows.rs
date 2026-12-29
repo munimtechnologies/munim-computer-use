@@ -1613,7 +1613,7 @@ fn act_on<T: 'static>(window: HWND, call: impl FnOnce() -> T + 'static) -> Optio
 
 /// Runs `call` on its own thread, and gives up waiting for it after `limit`, or
 /// after a moment once `dialog` is true. The thread ends when the call does.
-fn in_time<T: 'static>(limit: std::time::Duration, dialog: impl Fn() -> bool, call: impl FnOnce() -> T + 'static) -> Option<T> {
+pub(crate) fn in_time<T: 'static>(limit: std::time::Duration, dialog: impl Fn() -> bool, call: impl FnOnce() -> T + 'static) -> Option<T> {
     use std::sync::mpsc::RecvTimeoutError;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     /// UI Automation's client objects live in the multithreaded apartment,
@@ -1726,6 +1726,11 @@ impl SilentWindows {
         }
         ask
     }
+}
+
+/// Whether the system calls a window hung: no messages handled for 5 s.
+pub(crate) fn is_hung(window: u32) -> bool {
+    unsafe { IsHungAppWindow(HWND(window as usize as *mut _)) }.as_bool()
 }
 
 fn window_thread(window: HWND) -> u32 {
@@ -2522,7 +2527,7 @@ impl Desktop for WindowsDesktop {
         let run_ocr = match options.ocr {
             OcrMode::Always => true,
             OcrMode::Never => false,
-            OcrMode::Auto => !walk.app_control && !walk.cut_short,
+            OcrMode::Auto => !walk.app_control && !walk.cut_short && unread.is_empty(),
         };
         if run_ocr {
             // Any of the app's windows identifies the pid for the covered check.

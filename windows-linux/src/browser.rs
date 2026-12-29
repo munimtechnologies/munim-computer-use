@@ -2528,6 +2528,10 @@ fn describe_snapshot(result: &Value) -> String {
         if let Some(empty) = result.get("empty").and_then(Value::as_str) {
             lines.push(format!("note: {empty}"));
         }
+        // A search says how much of the page it looked through.
+        if let Some(note) = result.get("note").and_then(Value::as_str) {
+            lines.push(format!("note: {note}"));
+        }
     }
     for element in result
         .get("elements")
