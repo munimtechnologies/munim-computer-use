@@ -68,6 +68,18 @@ try {
     }
   }
 
+  // Rules of the same length, one right after the other: file times may not
+  // tell them apart, and the later one must still hold at once.
+  const twin = { darwin: "com.apple.TextEdit", win32: "Notepad" }[process.platform];
+  for (let round = 0; twin && round < 20; round++) {
+    writeFileSync(policy, JSON.stringify({ apps: { "*": "allow" } }));
+    await call("list_windows", { app: 7 });
+    await call("list_apps");
+    writeFileSync(policy, JSON.stringify({ apps: { "*": "block" } }));
+    const refused = await call("launch_app", { app: twin });
+    assert.ok(refused.isError && refused.text.includes("is blocked by"), `round ${round}: ${refused.text}`);
+  }
+
   // read (#140): the agent may look, and nothing it can call acts. The file is
   // re-read when its size or time changes.
   writeFileSync(policy, JSON.stringify({ apps: { "*": "read" } }, null, 2));

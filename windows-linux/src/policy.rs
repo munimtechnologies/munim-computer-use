@@ -224,10 +224,17 @@ fn policy_path() -> Option<PathBuf> {
     crate::identity::get().support_dir().map(|dir| dir.join("policy.json"))
 }
 
+/// A file this new may be written again without its time or size moving: file
+/// times advance in steps of milliseconds, on some disks of 2 s. It is read
+/// again every time until it is older.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
 struct Cached {
     path: Option<PathBuf>,
     stamp: Option<(SystemTime, u64)>,
     policy: Arc<Policy>,
+    /// Read when the file was old enough for its stamp to tell.
+    settled: bool,
 }
 
 /// The current policy, re-read only when the file's path, size or mtime moved.
@@ -239,7 +246,10 @@ pub fn current() -> Arc<Policy> {
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|meta| (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()));
     let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|poison| poison.into_inner());
+    let settled = stamp.is_none_or(|(modified, _)| modified.elapsed().is_ok_and(|age| age > SETTLED));
     if let Some(cached) = cache.as_ref()
+        && settled
+        && cached.settled
         && cached.path == path
         && cached.stamp == stamp
     {
@@ -259,7 +269,7 @@ pub fn current() -> Arc<Policy> {
         _ => Policy::default(),
     };
     let policy = Arc::new(policy);
-    *cache = Some(Cached { path, stamp, policy: Arc::clone(&policy) });
+    *cache = Some(Cached { path, stamp, policy: Arc::clone(&policy), settled });
     policy
 }
 

@@ -136,6 +136,11 @@ enum PolicyStore {
     private static var cachedPath: String?
     private static var cachedStamp: (Date, Int)?
     private static var cached = Policy()
+    /// Read when the file was old enough for its stamp to tell.
+    private static var cachedSettled = false
+    /// A file this new may be written again without its time or size moving, so
+    /// it is read again every time until it is older.
+    private static let settledAfter: TimeInterval = 3
     private static var approved: Set<String> = []
 
     static var path: String {
@@ -154,7 +159,8 @@ enum PolicyStore {
         let stamp = attributes.map {
             (($0[.modificationDate] as? Date) ?? .distantPast, ($0[.size] as? NSNumber)?.intValue ?? 0)
         }
-        if path == cachedPath, stamp?.0 == cachedStamp?.0, stamp?.1 == cachedStamp?.1 { return cached }
+        let settled = stamp.map { Date().timeIntervalSince($0.0) > settledAfter } ?? true
+        if settled, cachedSettled, path == cachedPath, stamp?.0 == cachedStamp?.0, stamp?.1 == cachedStamp?.1 { return cached }
         var policy = Policy()
         if stamp != nil {
             if let data = FileManager.default.contents(atPath: path) {
@@ -169,6 +175,7 @@ enum PolicyStore {
         }
         cachedPath = path
         cachedStamp = stamp
+        cachedSettled = settled
         cached = policy
         return policy
     }

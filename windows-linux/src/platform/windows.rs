@@ -6,7 +6,7 @@
 //! Coordinates remain available as a fallback for canvas-style UIs that expose
 //! nothing useful.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uiautomation::UIAutomation;
 use uiautomation::UIElement;
@@ -36,11 +36,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, MOUSEINPUT, MapVirtualKeyW, SendInput, SetKeyboardState, VIRTUAL_KEY, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumWindows, GW_OWNER, GetClassNameW,
+    BM_CLICK, ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, EnumChildWindows, EnumWindows, GW_OWNER, GetClassNameW,
     GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible,
-    GetCursorPos, GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    GetCursorPos, GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_RESTORE,
     SendMessageTimeoutW, WM_NULL,
     SetForegroundWindow, ShowWindow, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, GWL_STYLE,
@@ -212,7 +212,19 @@ impl WindowsDesktop {
             Entry::Element { element, fingerprint, window } => {
                 // A destroyed window's controls can still answer from a
                 // proxy's cache, so check the window itself first.
+                let mut silent = outline::Silent::default();
+                let hung = || outline::silent_error(&format!("e{id}'s window {}", describe_window(*window)));
+                if !may_ask(&mut silent, *window) {
+                    return Err(hung());
+                }
                 let current = if unsafe { IsWindow(Some(*window)) }.as_bool() { Self::fingerprint(element) } else { None };
+                if current.is_none() {
+                    // Gone, or it froze too recently for the check above.
+                    silent.suspect(window_thread(*window));
+                    if !may_ask(&mut silent, *window) {
+                        return Err(hung());
+                    }
+                }
                 outline::check_fresh(id, fingerprint, current.as_ref())?;
                 Ok(Target::Element {
                     element: element.clone(),
@@ -469,29 +481,70 @@ impl WindowsDesktop {
     /// is the control's own click handler. A minimized window cannot take a
     /// pointer click at all, so there Toggle and SelectionItem stand in for
     /// the click on checkboxes, list rows and tabs.
-    fn press_through_patterns(id: u32, element: &UIElement, minimized: bool) -> Option<String> {
+    fn press_through_patterns(id: u32, element: &UIElement, window: HWND, minimized: bool) -> Option<String> {
+        let report = |verb: &str, answer: Option<uiautomation::Result<()>>| match answer {
+            Some(Ok(())) => Some(format!("{verb} e{id}")),
+            Some(Err(_)) => None,
+            None => Some(format!("{verb} e{id}{STILL_BUSY}")),
+        };
         if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
             // Wait for the agent pointer to land before invoking, matching Mac.
             if !minimized && let Ok((x, y)) = Self::center(element) {
                 AgentCursor::shared().press(x, y);
             }
-            if invoke.invoke().is_ok() {
-                return Some(format!("pressed e{id}"));
+            if let Some(done) = report("pressed", Self::invoke(element, window, invoke)) {
+                return Some(done);
             }
         }
         if minimized {
             if let Ok(toggle) = element.get_pattern::<UITogglePattern>()
-                && toggle.toggle().is_ok()
+                && let Some(done) = report("toggled", act_on(window, move || toggle.toggle()))
             {
-                return Some(format!("toggled e{id}"));
+                return Some(done);
             }
             if let Ok(item) = element.get_pattern::<UISelectionItemPattern>()
-                && item.select().is_ok()
+                && let Some(done) = report("selected", act_on(window, move || item.select()))
             {
-                return Some(format!("selected e{id}"));
+                return Some(done);
             }
         }
         None
+    }
+
+    /// Invoke `element`, or press it the way a mouse would where Invoke is not
+    /// safe; None as for `act_on`.
+    fn invoke(element: &UIElement, window: HWND, invoke: UIInvokePattern) -> Option<uiautomation::Result<()>> {
+        if Self::press_by_message(element, window) {
+            return Some(Ok(()));
+        }
+        act_on(window, move || invoke.invoke())
+    }
+
+    /// Press a Windows Forms control by posting it a click. Its Invoke runs the
+    /// Click handler inside the request, and while a dialog that opened is up
+    /// the app answers no other request, so the dialog could not be read or
+    /// closed either (#144). False when this is not one, or cannot be reached.
+    fn press_by_message(element: &UIElement, window: HWND) -> bool {
+        let forms = |hwnd: HWND| Self::class_name(hwnd).starts_with("WindowsForms10.");
+        if !forms(window) || !element.is_enabled().unwrap_or(false) {
+            return false;
+        }
+        let own: isize = element.get_native_window_handle().map(Into::into).unwrap_or_default();
+        let own = HWND(own as *mut _);
+        if !own.0.is_null() {
+            // Its buttons answer BM_CLICK with PerformClick, in front or not.
+            return forms(own)
+                && Self::class_name(own).to_ascii_uppercase().contains(".BUTTON.")
+                && unsafe { PostMessageW(Some(own), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_ok();
+        }
+        // A toolbar or menu item has no window of its own: click it where it is,
+        // if it is the app's window that shows there.
+        if unsafe { IsIconic(window) }.as_bool() || element.is_offscreen().unwrap_or(true) {
+            return false;
+        }
+        let Ok((x, y)) = Self::center(element) else { return false };
+        Self::root_at(x, y).is_some_and(|root| forms(root) && window_pid(root) == window_pid(window))
+            && Self::background_button(x, y, Button::Left, Mods::default())
     }
 
     /// The control keystrokes will reach: the focused element, once the
@@ -820,7 +873,12 @@ impl WindowsDesktop {
             .map_err(|error| DesktopError::new(format!("UI Automation refused a query: {error}")))
     }
 
-    fn menu_items_under(&self, container: &UIElement) -> Vec<UIElement> {
+    /// The menu items directly under `container`; `stepped` as for a walk.
+    fn menu_items_under(&self, container: &UIElement, stepped: bool) -> Vec<UIElement> {
+        if stepped {
+            let items = self.step_children(container).into_iter().filter(|node| node.control_type == "MenuItem");
+            return items.map(|node| node.element).collect();
+        }
         let Ok(items) = self.control_condition(ControlType::MenuItem) else { return Vec::new() };
         container.find_all(TreeScope::Children, &items).unwrap_or_default()
     }
@@ -828,15 +886,20 @@ impl WindowsDesktop {
     /// The menu a menu item opened: the item itself when its entries are its
     /// children (WinForms, WPF), a menu under it, or a menu window the app
     /// opened at the top level (classic Win32 menus), not one already walked.
-    fn submenu_of(&self, item: &UIElement, pid: u32, title: &str, seen: &[Vec<i32>]) -> Option<UIElement> {
+    fn submenu_of(&self, item: &UIElement, pid: u32, title: &str, seen: &[Vec<i32>], stepped: bool) -> Option<UIElement> {
         let menus = self.control_condition(ControlType::Menu).ok()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         loop {
-            if !self.menu_items_under(item).is_empty() {
+            if !self.menu_items_under(item, stepped).is_empty() {
                 return Some(item.clone());
             }
-            if let Ok(menu) = item.find_first(TreeScope::Children, &menus)
-                && !self.menu_items_under(&menu).is_empty()
+            let menu = if stepped {
+                self.step_children(item).into_iter().find(|node| node.control_type == "Menu").map(|node| node.element)
+            } else {
+                item.find_first(TreeScope::Children, &menus).ok()
+            };
+            if let Some(menu) = menu
+                && !self.menu_items_under(&menu, stepped).is_empty()
             {
                 return Some(menu);
             }
@@ -847,7 +910,7 @@ impl WindowsDesktop {
                     .into_iter()
                     .filter(|popup| popup.get_process_id().ok() == Some(pid))
                     .filter(|popup| popup.get_runtime_id().map_or(true, |id| !seen.contains(&id)))
-                    .filter(|popup| !self.menu_items_under(popup).is_empty())
+                    .filter(|popup| !self.menu_items_under(popup, stepped).is_empty())
                     .collect();
                 if let Some(named) = popups.iter().find(|popup| popup.get_name().is_ok_and(|name| menu_matches(&name, title))) {
                     return Some(named.clone());
@@ -1092,6 +1155,25 @@ impl WindowsDesktop {
         Ok(())
     }
 
+    /// The children of an element one at a time, up to the first that repeats.
+    fn step_children(&self, element: &UIElement) -> Vec<Node> {
+        let (Some(batch), Ok(walker)) = (&self.batch, self.automation.get_control_view_walker()) else {
+            return Vec::new();
+        };
+        let mut nodes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut child = walker.get_first_child_build_cache(element, &batch.request).ok();
+        while let Some(current) = child {
+            // Without an id there is no telling: stop rather than risk going round.
+            if !current.get_runtime_id().is_ok_and(|id| !id.is_empty() && seen.insert(id)) {
+                break;
+            }
+            child = walker.get_next_sibling_build_cache(&current, &batch.request).ok();
+            nodes.push(Node::stepped(current));
+        }
+        nodes
+    }
+
     /// The children of `node`, with their properties: from the cache when
     /// its window's tree was fetched whole, otherwise one request. In that
     /// case, with `skip_hidden_rows`, rows UIA reports scrolled away are left
@@ -1099,7 +1181,10 @@ impl WindowsDesktop {
     /// count.
     fn children(&self, node: &Node, skip_hidden_rows: bool) -> (Vec<Node>, usize) {
         let element = &node.element;
-        if node.in_tree {
+        if node.fetch == Fetch::Stepped {
+            return (self.step_children(element), 0);
+        }
+        if node.fetch == Fetch::InTree {
             // Fetched with the window. Hidden rows are among them, and the
             // walk skips and counts them one by one.
             let found = element.get_cached_children().map(|found| found.into_iter().map(Node::in_tree).collect());
@@ -1127,8 +1212,12 @@ impl WindowsDesktop {
             return (Vec::new(), 0);
         };
         let mut nodes = Vec::new();
+        let mut seen = HashSet::new();
         let mut child = walker.get_first_child(element).ok();
         while let Some(current) = child {
+            if current.get_runtime_id().is_ok_and(|id| !id.is_empty() && !seen.insert(id)) {
+                break;
+            }
             child = walker.get_next_sibling(&current).ok();
             nodes.push(Node::live(current));
         }
@@ -1136,15 +1225,31 @@ impl WindowsDesktop {
     }
 
     /// A top-level window as the root of a walk, with its whole tree when
-    /// the provider can hand it over in one go.
-    fn window_node(&self, window: HWND) -> Option<Node> {
+    /// the provider can hand it over in one go. A window that does not answer
+    /// is noted in `silent`: each request to it takes about 3 s to fail.
+    fn window_node(&self, window: HWND, silent: &mut SilentWindows) -> Option<Node> {
+        if !silent.may_ask(window) {
+            return None;
+        }
         let handle = Handle::from(window.0 as isize);
         if let Some(batch) = &self.batch {
+            if steps_through(window) {
+                return self.automation.element_from_handle_build_cache(handle, &batch.request).ok().map(Node::stepped);
+            }
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.tree) {
                 return Some(Node::in_tree(element));
             }
+            // Not yet a reason to give up on an app that is only slow, unless
+            // the system calls it hung by now.
+            if !silent.may_ask(window) {
+                return None;
+            }
             if let Ok(element) = self.automation.element_from_handle_build_cache(handle, &batch.request) {
                 return Some(Node::cached(element));
+            }
+            silent.threads.suspect(window_thread(window));
+            if !silent.may_ask(window) {
+                return None;
             }
         }
         self.automation.element_from_handle(Handle::from(window.0 as isize)).ok().map(Node::live)
@@ -1344,8 +1449,18 @@ struct Node {
     scrolls: bool,
     /// A modal window or dialog: blocks the window it is in.
     dialog: bool,
-    /// Fetched with its window's whole tree: its children are in the cache.
-    in_tree: bool,
+    fetch: Fetch,
+}
+
+/// How to get at a node's children.
+#[derive(Clone, Copy, PartialEq)]
+enum Fetch {
+    /// It came with its window's whole tree: they are in the cache.
+    InTree,
+    /// One request for all of them.
+    AtOnce,
+    /// One at a time (see `steps_through`).
+    Stepped,
 }
 
 /// Whether an element inside a window blocks the rest of it. A modal window
@@ -1400,14 +1515,18 @@ impl Node {
             bounds: bounds_of(element.get_cached_bounding_rectangle()),
             scrolls: variant_bool(element.get_cached_property_value(UIProperty::IsScrollPatternAvailable)),
             dialog,
-            in_tree: false,
+            fetch: Fetch::AtOnce,
             control_type,
             element,
         }
     }
 
     fn in_tree(element: UIElement) -> Self {
-        Self { in_tree: true, ..Self::cached(element) }
+        Self { fetch: Fetch::InTree, ..Self::cached(element) }
+    }
+
+    fn stepped(element: UIElement) -> Self {
+        Self { fetch: Fetch::Stepped, ..Self::cached(element) }
     }
 
     fn live(element: UIElement) -> Self {
@@ -1433,7 +1552,7 @@ impl Node {
             bounds: bounds_of(element.get_bounding_rectangle()),
             scrolls: variant_bool(element.get_property_value(UIProperty::IsScrollPatternAvailable)),
             dialog,
-            in_tree: false,
+            fetch: Fetch::AtOnce,
             control_type,
             element,
         }
@@ -1466,6 +1585,167 @@ mod dialog_tests {
         assert!(is_blocking_dialog("Pane", false, false, true));
         assert!(!is_blocking_dialog("Pane", false, false, false));
     }
+}
+
+/// Added to what a press did when the app has not returned from it.
+const STILL_BUSY: &str = " — the app is still handling it, as it is while a dialog this opened is up; call get_app_state to see";
+
+/// How long an app may take to handle an action before the call answers anyway,
+/// and how soon it may answer once a dialog is seen.
+const ACTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+const DIALOG_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs a UI Automation call that makes an app do something. None when the app
+/// has not returned from it: such a call lasts as long as the app's handler,
+/// and one that opens a modal dialog returns only when that is closed, which
+/// takes the agent, whose next call would never be read (#144).
+fn act_on<T: 'static>(window: HWND, call: impl FnOnce() -> T + 'static) -> Option<T> {
+    let pid = window_pid(window);
+    let before = WindowsDesktop::top_level_windows(pid);
+    // A dialog is a new window, and a modal one disables the window it is over.
+    let disabled = || !unsafe { IsWindowEnabled(window) }.as_bool();
+    let was_disabled = disabled();
+    let dialog = || {
+        !was_disabled && disabled() || WindowsDesktop::top_level_windows(pid).iter().any(|now| !before.contains(now))
+    };
+    in_time(ACTION_LIMIT, dialog, call)
+}
+
+/// Runs `call` on its own thread, and gives up waiting for it after `limit`, or
+/// after a moment once `dialog` is true. The thread ends when the call does.
+pub(crate) fn in_time<T: 'static>(limit: std::time::Duration, dialog: impl Fn() -> bool, call: impl FnOnce() -> T + 'static) -> Option<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    /// UI Automation's client objects live in the multithreaded apartment,
+    /// which this thread joins, so using them there is allowed.
+    struct Carried<T>(T);
+    unsafe impl<T> Send for Carried<T> {}
+    impl<T> Carried<T> {
+        fn take(self) -> T {
+            self.0
+        }
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let call = Carried(call);
+    std::thread::spawn(move || {
+        let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let _ = sender.send(Carried(call.take()()));
+        if joined {
+            unsafe { CoUninitialize() };
+        }
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(answer) => return Some(answer.take()),
+            // The call panicked; as good as no answer.
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                let waited = started.elapsed();
+                if waited >= limit || waited >= DIALOG_GRACE && dialog() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::{DIALOG_GRACE, in_time};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_action_that_returns_is_waited_for() {
+        assert_eq!(in_time(Duration::from_secs(5), || false, || 7), Some(7));
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(400));
+            "done"
+        };
+        assert_eq!(in_time(Duration::from_secs(5), || false, slow), Some("done"), "a slow handler is not cut off");
+    }
+
+    #[test]
+    fn an_action_held_up_by_a_dialog_does_not_hold_up_the_server() {
+        let held = || std::thread::sleep(Duration::from_secs(4));
+        let start = Instant::now();
+        assert_eq!(in_time(Duration::from_secs(4), || true, held), None);
+        assert!(start.elapsed() >= DIALOG_GRACE && start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        let start = Instant::now();
+        assert_eq!(in_time(Duration::from_millis(300), || false, held), None, "nor one that shows nothing");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+/// Whether a window's elements must be asked for one at a time. In XAML apps a
+/// list can hold the same element several times, and then the element's next
+/// sibling is itself: the sixteen empty custom colours in Paint's Edit colours
+/// dialog are one. A request for a list's children, or for the whole tree, never
+/// ends there. The app answers it on its UI thread, so giving up on it does not
+/// help: the app stays frozen until it is ended (#144).
+fn steps_through(window: HWND) -> bool {
+    const XAML: [&str; 5] = [
+        "Microsoft.UI.Content.",
+        "WinUIDesktopWin32WindowClass",
+        "Windows.UI.Composition.DesktopWindowContentBridge",
+        "Windows.UI.Core.CoreWindow",
+        "ApplicationFrameWindow",
+    ];
+    unsafe extern "system" fn visit(child: HWND, found: LPARAM) -> BOOL {
+        let class = WindowsDesktop::class_name(child);
+        let xaml = XAML.iter().any(|prefix| class.starts_with(prefix));
+        if xaml {
+            // SAFETY: `found` is the `&mut bool` below, which outlives the enumeration.
+            unsafe { *(found.0 as *mut bool) = true };
+        }
+        (!xaml).into()
+    }
+    let mut found = false;
+    let result = LPARAM(&mut found as *mut bool as isize);
+    unsafe {
+        if visit(window, result).as_bool() {
+            let _ = EnumChildWindows(Some(window), Some(visit), result);
+        }
+    }
+    found
+}
+
+/// The windows of one read that did not answer.
+#[derive(Default)]
+struct SilentWindows {
+    threads: outline::Silent,
+    windows: Vec<HWND>,
+}
+
+impl SilentWindows {
+    fn may_ask(&mut self, window: HWND) -> bool {
+        let ask = may_ask(&mut self.threads, window);
+        self.windows.retain(|other| *other != window);
+        if !ask {
+            self.windows.push(window);
+        }
+        ask
+    }
+}
+
+/// Whether the system calls a window hung: no messages handled for 5 s.
+pub(crate) fn is_hung(window: u32) -> bool {
+    unsafe { IsHungAppWindow(HWND(window as usize as *mut _)) }.as_bool()
+}
+
+fn window_thread(window: HWND) -> u32 {
+    unsafe { GetWindowThreadProcessId(window, None) }
+}
+
+/// `Silent::may_ask` for a window. A thread that is blocked but still answers
+/// sent messages can be read, so the probe is one (and does not abort early
+/// when the window counts as hung).
+fn may_ask(silent: &mut outline::Silent, window: HWND) -> bool {
+    let hung = unsafe { IsHungAppWindow(window) }.as_bool();
+    silent.may_ask(window_thread(window), hung, || {
+        unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 250, None) }.0 != 0
+            || !unsafe { IsWindow(Some(window)) }.as_bool()
+    })
 }
 
 /// The top-level window a walk is in.
@@ -2019,10 +2299,20 @@ fn describe_window(window: HWND) -> String {
     if window.0.is_null() {
         return "no window".to_string();
     }
+    format!("\"{}\" (window_id {})", truncate(&window_title(window), 80), window_id(window))
+}
+
+/// The title as the system has it, without asking the window.
+fn window_title(window: HWND) -> String {
     let mut buffer = [0u16; 256];
     let len = unsafe { GetWindowTextW(window, &mut buffer) }.max(0) as usize;
-    let title = String::from_utf16_lossy(&buffer[..len]);
-    format!("\"{}\" (window_id {})", truncate(&title, 80), window_id(window))
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+/// The section header of a window that did not answer.
+fn silent_header(window: &WindowInfo) -> String {
+    let (title, id) = (window_title(window.hwnd), window_id(window.hwnd));
+    format!("── window {}: \"{title}\"  window_id={id} — not responding", window.index)
 }
 
 /// Whether a screen point is on an attached display. The real cursor is
@@ -2124,10 +2414,16 @@ impl Desktop for WindowsDesktop {
         // whole outline, not each window.
         let mut walk = Walk::new(*options, !scoped);
         let mut sections: Vec<(String, usize)> = Vec::new();
+        let mut silent = SilentWindows::default();
         // Which dialogs scoped the read, named in the note (#44).
         let mut blockers: Vec<String> = Vec::new();
         for window in &windows {
-            let Some(root) = self.window_node(window.hwnd) else { continue };
+            let Some(root) = self.window_node(window.hwnd, &mut silent) else {
+                if silent.windows.contains(&window.hwnd) {
+                    sections.push((silent_header(window), walk.rows.len()));
+                }
+                continue;
+            };
             let window = WindowInfo { title: root.name.clone(), ..window.clone() };
             if scoped {
                 blockers.push(outline::dialog_label(
@@ -2163,7 +2459,12 @@ impl Desktop for WindowsDesktop {
                 let in_window: Vec<&(WindowInfo, UIElement)> =
                     dialogs.iter().filter(|(owner, _)| owner.hwnd == window.hwnd).collect();
                 if in_window.is_empty() {
-                    let Some(root) = self.window_node(window.hwnd) else { continue };
+                    let Some(root) = self.window_node(window.hwnd, &mut silent) else {
+                        if silent.windows.contains(&window.hwnd) {
+                            sections.push((silent_header(window), walk.rows.len()));
+                        }
+                        continue;
+                    };
                     let window = WindowInfo { title: root.name.clone(), ..window.clone() };
                     sections.push((
                         format!("── window {}: \"{}\"  window_id={}", window.index, window.title, window_id(window.hwnd)),
@@ -2175,6 +2476,11 @@ impl Desktop for WindowsDesktop {
                 for (window, dialog) in in_window {
                     let dialog = dialog.clone();
                     let root = match &self.batch {
+                        Some(batch) if steps_through(window.hwnd) => match dialog.build_updated_cache(&batch.request) {
+                            Ok(dialog) => Node::stepped(dialog),
+                            // Gone since the first read.
+                            Err(_) => continue,
+                        },
                         Some(batch) => {
                             dialog
                                 .build_updated_cache(&batch.tree)
@@ -2212,11 +2518,16 @@ impl Desktop for WindowsDesktop {
         if scoped {
             notes.push(outline::dialog_note(&blockers));
         }
+        let unread: Vec<usize> =
+            windows.iter().filter(|window| silent.windows.contains(&window.hwnd)).map(|window| window.index).collect();
+        if !unread.is_empty() {
+            notes.push(outline::silent_note(&unread));
+        }
         let mut ocr_rows = Vec::new();
         let run_ocr = match options.ocr {
             OcrMode::Always => true,
             OcrMode::Never => false,
-            OcrMode::Auto => !walk.app_control && !walk.cut_short,
+            OcrMode::Auto => !walk.app_control && !walk.cut_short && unread.is_empty(),
         };
         if run_ocr {
             // Any of the app's windows identifies the pid for the covered check.
@@ -2259,7 +2570,8 @@ impl Desktop for WindowsDesktop {
             lines.extend(ocr_rows);
         }
 
-        if walk.next_id == 0 {
+        // Nothing listed because nothing answered: the note says so.
+        if walk.next_id == 0 && unread.is_empty() {
             lines.push(String::new());
             // A sandboxed or other-desktop process gets this same empty tree
             // for every app; say why instead of suggesting a screenshot that
@@ -2315,10 +2627,10 @@ impl Desktop for WindowsDesktop {
                 // landing on the right pixel. Remote control skips it: the
                 // viewer is aiming at a pixel they can see, and an Invoke would
                 // fire a different control than the one under them.
-                if let Target::Element { element, minimized, .. } = &resolved
+                if let Target::Element { element, window, minimized } = &resolved
                     && !identity::remote_control()
                     && click_count == 1
-                    && let Some(done) = Self::press_through_patterns(id, element, *minimized)
+                    && let Some(done) = Self::press_through_patterns(id, element, *window, *minimized)
                 {
                     return Ok(done);
                 }
@@ -2485,22 +2797,28 @@ impl Desktop for WindowsDesktop {
         };
         let failed = |error: uiautomation::Error| DesktopError::new(format!("{} e{id} failed: {error}", action.name()));
         let done = |detail: String| format!("{} e{id}{detail}", action.past());
+        // Whether the app finished handling the action.
+        let finished = |answer: Option<uiautomation::Result<()>>| answer.transpose().map(|answer| answer.is_some()).map_err(failed);
+        let busy = || Ok(done(STILL_BUSY.to_string()));
         match action {
             ElementAction::Press => {
-                if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
-                    invoke.invoke().map_err(failed)?;
+                let answer = if let Ok(invoke) = element.get_pattern::<UIInvokePattern>() {
+                    Self::invoke(&element, window, invoke)
                 } else if let Ok(toggle) = element.get_pattern::<UITogglePattern>() {
-                    toggle.toggle().map_err(failed)?;
+                    act_on(window, move || toggle.toggle())
                 } else if let Ok(item) = element.get_pattern::<UISelectionItemPattern>() {
-                    item.select().map_err(failed)?;
+                    act_on(window, move || item.select())
                 } else {
                     return Err(unsupported());
-                }
-                Ok(done(String::new()))
+                };
+                if finished(answer)? { Ok(done(String::new())) } else { busy() }
             }
             ElementAction::Toggle => {
                 let toggle = element.get_pattern::<UITogglePattern>().map_err(|_| unsupported())?;
-                toggle.toggle().map_err(failed)?;
+                let press = toggle.clone();
+                if !finished(act_on(window, move || press.toggle()))? {
+                    return busy();
+                }
                 let now = toggle.get_toggle_state().map(|state| format!(" (now {})", format!("{state:?}").to_lowercase()));
                 Ok(done(now.unwrap_or_default()))
             }
@@ -2510,12 +2828,13 @@ impl Desktop for WindowsDesktop {
                 if pattern.get_state().map(|state| format!("{state:?}")).is_ok_and(|state| state == want) {
                     return Ok(format!("e{id} is already {}", want.to_lowercase()));
                 }
-                if action == ElementAction::Expand { pattern.expand() } else { pattern.collapse() }.map_err(failed)?;
-                Ok(done(String::new()))
+                let pattern = pattern.clone();
+                let answer = act_on(window, move || if action == ElementAction::Expand { pattern.expand() } else { pattern.collapse() });
+                if finished(answer)? { Ok(done(String::new())) } else { busy() }
             }
             ElementAction::Select => {
-                element.get_pattern::<UISelectionItemPattern>().map_err(|_| unsupported())?.select().map_err(failed)?;
-                Ok(done(String::new()))
+                let item = element.get_pattern::<UISelectionItemPattern>().map_err(|_| unsupported())?;
+                if finished(act_on(window, move || item.select()))? { Ok(done(String::new())) } else { busy() }
             }
             ElementAction::ScrollIntoView => {
                 element.get_pattern::<UIScrollItemPattern>().map_err(|_| unsupported())?.scroll_into_view().map_err(failed)?;
@@ -2549,7 +2868,10 @@ impl Desktop for WindowsDesktop {
                 let low = range.get_minimum().unwrap_or(f64::MIN);
                 let high = range.get_maximum().unwrap_or(f64::MAX);
                 let target = target.clamp(low.min(high), high.max(low));
-                range.set_value(target).map_err(failed)?;
+                let setter = range.clone();
+                if !finished(act_on(window, move || setter.set_value(target)))? {
+                    return busy();
+                }
                 let now = range.get_value().unwrap_or(target);
                 Ok(done(format!(" to {}", trim_number(now))))
             }
@@ -2572,14 +2894,38 @@ impl Desktop for WindowsDesktop {
         let bars = self.control_condition(ControlType::MenuBar)?;
         // A classic window has two menu bars: its title bar's system menu and
         // the app's own. Only the app's counts.
+        let mut silent = SilentWindows::default();
         let bar = Self::top_level_windows(pid).into_iter().find_map(|window| {
+            if !silent.may_ask(window) {
+                return None;
+            }
             let root = self.automation.element_from_handle(Handle::from(window.0 as isize)).ok()?;
-            root.find_all(TreeScope::Descendants, &bars)
-                .ok()?
+            let found = if steps_through(window) {
+                let mut found = Vec::new();
+                let mut level = vec![(root, 0)];
+                while let Some((element, depth)) = level.pop() {
+                    for node in self.step_children(&element) {
+                        if node.control_type == "MenuBar" {
+                            found.push(node.element);
+                        } else if depth < 12 {
+                            level.push((node.element, depth + 1));
+                        }
+                    }
+                }
+                found
+            } else {
+                root.find_all(TreeScope::Descendants, &bars).ok()?
+            };
+            found
                 .into_iter()
                 .find(|bar| !bar.get_name().unwrap_or_default().to_lowercase().contains("system"))
+                .map(|bar| (window, bar))
         });
-        let mut container = bar.ok_or_else(|| {
+        let stepped = bar.as_ref().is_some_and(|(window, _)| steps_through(*window));
+        let (window, mut container) = bar.ok_or_else(|| {
+            if !silent.windows.is_empty() {
+                return outline::silent_error(app);
+            }
             DesktopError::new(format!(
                 "{app} exposes no menu bar to UI Automation — use press_key with the item's keyboard shortcut, or click it"
             ))
@@ -2594,7 +2940,7 @@ impl Desktop for WindowsDesktop {
         let mut opened: Vec<UIElement> = Vec::new();
         let mut seen: Vec<Vec<i32>> = Vec::new();
         for (index, wanted) in path.iter().enumerate() {
-            let items = self.menu_items_under(&container);
+            let items = self.menu_items_under(&container, stepped);
             let names: Vec<String> = items.iter().map(|item| item.get_name().unwrap_or_default()).collect();
             let Some(at) = names.iter().position(|name| menu_matches(name, wanted)) else {
                 close(&opened);
@@ -2610,19 +2956,23 @@ impl Desktop for WindowsDesktop {
             }
             if index + 1 == path.len() {
                 let chosen = if let Ok(invoke) = item.get_pattern::<UIInvokePattern>() {
-                    invoke.invoke().is_ok()
+                    Self::invoke(&item, window, invoke).map(|answer| answer.is_ok())
                 } else if let Ok(toggle) = item.get_pattern::<UITogglePattern>() {
-                    toggle.toggle().is_ok()
+                    act_on(window, move || toggle.toggle().is_ok())
                 } else if let Ok(pattern) = item.get_pattern::<UIExpandCollapsePattern>() {
-                    pattern.expand().is_ok()
+                    act_on(window, move || pattern.expand().is_ok())
                 } else {
-                    false
+                    Some(false)
                 };
-                if !chosen {
-                    close(&opened);
-                    return Err(DesktopError::new(format!("\"{}\" could not be chosen", names[at])));
-                }
-                return Ok(format!("chose {}", menu_trail(path)));
+                return match chosen {
+                    Some(true) => Ok(format!("chose {}", menu_trail(path))),
+                    // A command that opens a dialog, as most ending in … do.
+                    None => Ok(format!("chose {}{STILL_BUSY}", menu_trail(path))),
+                    Some(false) => {
+                        close(&opened);
+                        Err(DesktopError::new(format!("\"{}\" could not be chosen", names[at])))
+                    }
+                };
             }
             let expanded = item.get_pattern::<UIExpandCollapsePattern>().and_then(|pattern| pattern.expand()).is_ok()
                 || item.get_pattern::<UIInvokePattern>().and_then(|pattern| pattern.invoke()).is_ok();
@@ -2634,7 +2984,7 @@ impl Desktop for WindowsDesktop {
             if let Ok(id) = container.get_runtime_id() {
                 seen.push(id);
             }
-            container = match self.submenu_of(&item, pid, &names[at], &seen) {
+            container = match self.submenu_of(&item, pid, &names[at], &seen, stepped) {
                 Some(menu) => menu,
                 None => {
                     close(&opened);
@@ -2807,7 +3157,7 @@ impl Desktop for WindowsDesktop {
     }
 
     fn set_value(&mut self, element: u32, value: &str) -> Result<String> {
-        let Target::Element { element: target, .. } = self.resolve(element)? else {
+        let Target::Element { element: target, window, .. } = self.resolve(element)? else {
             return Err(outline::ocr_id_error(element));
         };
         if Self::refuses_secure_input(&target) {
@@ -2819,10 +3169,11 @@ impl Desktop for WindowsDesktop {
                 "e{element} does not accept a value directly — click it and use type_text"
             ))
         })?;
-        pattern
-            .set_value(value)
+        let text = value.to_string();
+        let answer = act_on(window, move || pattern.set_value(&text))
+            .transpose()
             .map_err(|error| DesktopError::new(format!("could not set e{element}: {error}")))?;
-        Ok(format!("set e{element} to \"{}\"", truncate(value, 80)))
+        Ok(format!("set e{element} to \"{}\"{}", truncate(value, 80), if answer.is_some() { "" } else { STILL_BUSY }))
     }
 
     fn select_text(&mut self, element: u32, start: usize, length: Option<usize>) -> Result<String> {

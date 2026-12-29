@@ -4017,6 +4017,8 @@ func describeSnapshot(_ payload: [String: Any]) -> String {
             lines.append(framesNote(frames, blocked: payload["framesBlocked"] as? Int ?? 0))
         }
         if let empty = payload["empty"] as? String { lines.append("note: \(empty)") }
+        // A search says how much of the page it looked through.
+        if let note = payload["note"] as? String { lines.append("note: \(note)") }
     }
     for element in elements {
         let index = element["i"] as? Int ?? -1
